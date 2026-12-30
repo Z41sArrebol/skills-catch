@@ -1,5 +1,6 @@
-import { config, httpJson, sleep } from "../env.mjs";
+import { httpJson, sleep } from "../env.mjs";
 import { getGithubToken } from "../github.mjs";
+import { SourceRequestTracker, isAbortError } from "./common.mjs";
 
 const QUERIES = [
   '"SKILL.md" in:body type:issue',
@@ -8,8 +9,9 @@ const QUERIES = [
   '"share my skill" claude in:title,body type:issue',
 ];
 
-export async function crawlGithubIssues(signal) {
+export async function crawlGithubIssues(signal, onLog = () => {}) {
   const posts = new Map();
+  const tracker = new SourceRequestTracker("github-issues");
   for (const q of QUERIES) {
     if (signal?.aborted) break;
     const headers = { accept: "application/vnd.github+json" };
@@ -18,6 +20,7 @@ export async function crawlGithubIssues(signal) {
     const url = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&sort=updated&per_page=30`;
     try {
       const data = await httpJson(url, { proxy: false, headers, timeoutMs: 20000, signal });
+      tracker.ok();
       for (const item of data.items || []) {
         if (item.pull_request) continue;
         const id = `ghissue:${item.id}`;
@@ -35,7 +38,13 @@ export async function crawlGithubIssues(signal) {
         }
       }
       await sleep(1500, signal);
-    } catch {}
+    } catch (e) {
+      tracker.fail(e);
+      if (isAbortError(e, signal)) throw e;
+      onLog(`GitHub issues query failed: ${String(e.message || e).slice(0, 140)}`);
+    }
   }
+  if (signal?.aborted) return [];
+  tracker.throwIfAllFailed();
   return [...posts.values()];
 }

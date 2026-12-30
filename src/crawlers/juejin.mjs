@@ -1,4 +1,5 @@
 import { httpJson, httpText, sleep } from "../env.mjs";
+import { isAbortError, SourceRequestTracker } from "./common.mjs";
 
 const KEYWORDS = ["claude skill", "SKILL.md", "claude code 技能", "agent skills"];
 
@@ -19,6 +20,7 @@ function htmlToText(html) {
 
 export async function crawlJuejin(signal, onLog = () => {}) {
   const found = new Map();
+  const tracker = new SourceRequestTracker("juejin");
 
   for (const kw of KEYWORDS) {
     if (signal?.aborted) break;
@@ -30,6 +32,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
         body: JSON.stringify({ key_word: kw, id_type: 0, cursor: "0", limit: 20, search_type: 0 }),
         timeoutMs: 15000, signal,
       });
+      tracker.ok();
       for (const item of res.data || []) {
         const info = item.result_model?.article_info || item.result_model || {};
         const id = String(info.article_id || "");
@@ -47,6 +50,8 @@ export async function crawlJuejin(signal, onLog = () => {}) {
       }
       onLog(`Juejin search "${kw}": cumulative ${found.size} articles`);
     } catch (e) {
+      tracker.fail(e);
+      if (isAbortError(e, signal)) throw e;
       onLog(`Juejin search error "${kw}": ${e.message}`);
     }
     await sleep(700, signal);
@@ -58,6 +63,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
     if (signal?.aborted) break;
     try {
       const html = await httpText(p.url, { proxy: false, timeoutMs: 15000, signal });
+      tracker.ok();
       const m = html.match(/<article[^>]*>([\s\S]*?)<\/article>/) || html.match(/id="article_root"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/);
       const body = m ? htmlToText(m[1]) : htmlToText(p.content);
       const hrefs = [...html.matchAll(/href="(https?:\/\/github\.com\/[^"]+)"/g)].map((x) => x[1].replace(/&amp;.*/g, ""));
@@ -65,11 +71,15 @@ export async function crawlJuejin(signal, onLog = () => {}) {
       p.content = full;
       if (full.includes("github.com") || /SKILL\.md/i.test(full)) out.push(p);
     } catch (e) {
+      tracker.fail(e);
+      if (isAbortError(e, signal)) throw e;
       onLog(`Juejin detail error ${p.url}: ${e.message}`);
     }
     await sleep(450, signal);
   }
 
-  onLog(`Juejin finished: ${out.length} articles with skill/GitHub content`);
+  if (signal?.aborted) return [];
+  tracker.throwIfAllFailed();
+  onLog(`Juejin finished: ${out.length} articles with skill/GitHub content${tracker.summary() ? " (failures: " + tracker.summary() + ")" : ""}`);
   return out;
 }

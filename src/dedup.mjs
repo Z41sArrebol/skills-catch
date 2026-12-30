@@ -91,7 +91,7 @@ export function relinkMentionsFromPosts(skill) {
 
 // Deterministic, idempotent dedup pass: separates false historical merges and merges
 // true mirror copies in canonical path order. Safe to run before LLM semantic dedup.
-export function reconcileSkillMerges({ runId = null } = {}) {
+export function reconcileSkillMerges({ runId = null, preserve = null } = {}) {
   const all = db.prepare("SELECT id, repo, path, name, stars, skill_md, duplicate_of FROM skills").all();
   const byId = new Map(all.map((s) => [s.id, s]));
   // Union-Find ensures transitive components so repeated runs never oscillate.
@@ -112,6 +112,12 @@ export function reconcileSkillMerges({ runId = null } = {}) {
   for (const s of all) {
     if (s.duplicate_of && byId.has(s.duplicate_of) && canMergePair(byId.get(s.duplicate_of), s)) {
       union(s.id, s.duplicate_of);
+    }
+  }
+  if (preserve) {
+    const entries = preserve instanceof Map ? preserve.entries() : Object.entries(preserve);
+    for (const [loserId, winnerId] of entries) {
+      if (loserId !== winnerId && byId.has(loserId) && byId.has(winnerId)) union(loserId, winnerId);
     }
   }
   const groups = new Map();
@@ -144,10 +150,32 @@ export function reconcileSkillMerges({ runId = null } = {}) {
     const winner = members[0];
     for (const loser of members.slice(1)) desiredParent.set(loser.id, winner.id);
   }
+  if (preserve) {
+    const entries = preserve instanceof Map ? preserve.entries() : Object.entries(preserve);
+    for (const [loserId, winnerId] of entries) {
+      if (loserId !== winnerId && byId.has(loserId) && byId.has(winnerId)) desiredParent.set(loserId, winnerId);
+    }
+    const resolveWant = (id) => {
+      let cur = desiredParent.get(id);
+      const seen = new Set([id]);
+      while (cur && desiredParent.has(cur) && !seen.has(cur)) {
+        seen.add(cur);
+        cur = desiredParent.get(cur);
+      }
+      return cur || null;
+    };
+    for (const id of [...desiredParent.keys()]) {
+      const target = resolveWant(id);
+      if (target && target !== id) desiredParent.set(id, target);
+      else desiredParent.delete(id);
+    }
+  }
   let mergedCount = 0;
+  let newlyMerged = 0;
   for (const s of all) {
     const want = desiredParent.get(s.id) || null;
     if (want && s.duplicate_of !== want) mergedCount++;
+    if (want && s.duplicate_of !== want) newlyMerged++;
   }
 
   inTransaction(() => {
@@ -170,17 +198,9 @@ export function reconcileSkillMerges({ runId = null } = {}) {
     }
     for (const s of toRelink) relinkMentionsFromPosts(s);
 
-    if (runId) {
-      // Also apply to staged skills in this run
-      const staged = db.prepare("SELECT id, repo, path, name, stars, skill_md, duplicate_of FROM skills_stage WHERE run_id = ?").all(runId);
-      for (const st of staged) {
-        const parentInDb = desiredParent.get(st.id);
-        if (parentInDb) db.prepare("UPDATE skills_stage SET duplicate_of = ? WHERE run_id = ? AND id = ?").run(parentInDb, runId, st.id);
-      }
-    }
     db.prepare(`INSERT INTO meta_kv (key, value) VALUES ('index_epoch', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`).run();
     db.prepare(`INSERT INTO meta_kv (key, value) VALUES ('list_epoch', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)`).run();
   });
 
-  return { mergedCount, unmergedCount: Math.max(0, all.filter((s) => s.duplicate_of).length - desiredParent.size), totalDuplicates: desiredParent.size };
+  return { mergedCount, newlyMerged, unmergedCount: Math.max(0, all.filter((s) => s.duplicate_of).length - desiredParent.size), totalDuplicates: desiredParent.size };
 }

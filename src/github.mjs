@@ -104,14 +104,15 @@ async function ghFetch(endpoint, raw = false, signal) {
   try {
     res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: false, headers, timeoutMs: 14000, signal });
   } catch (e) {
-    if (signal?.aborted) throw e;
+    if (signal?.aborted || e.code === "ABORTED" || e.name === "AbortError") throw Object.assign(e, { code: "ABORTED" });
     res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: true, headers, timeoutMs: 18000, signal });
   }
   const text = await res.text();
   return { status: res.status, text, headers: res.headers };
 }
 
-export async function fetchRawReadme(fullName, filePath) {
+export async function fetchRawReadme(fullName, filePath, options = {}) {
+  const signal = options.signal;
   const encoded = filePath.split("/").map(encodeURIComponent).join("/");
   const urls = [
     `https://raw.githubusercontent.com/${fullName}/HEAD/${encoded}`,
@@ -119,11 +120,18 @@ export async function fetchRawReadme(fullName, filePath) {
     `https://raw.githubusercontent.com/${fullName}/master/${encoded}`,
   ];
   for (const u of urls) {
+    if (signal?.aborted) throw Object.assign(new Error("GitHub readme fetch aborted"), { code: "ABORTED" });
     for (const proxy of [false, true]) {
+      if (signal?.aborted) throw Object.assign(new Error("GitHub readme fetch aborted"), { code: "ABORTED" });
       try {
-        const r = await httpRequest(u, { proxy, timeoutMs: 9000 });
+        const r = await httpRequest(u, { proxy, timeoutMs: 9000, signal });
         if (r.ok) return await r.text();
-      } catch {}
+      } catch (e) {
+        if (signal?.aborted || e.code === "ABORTED" || e.name === "AbortError") {
+          throw Object.assign(new Error("GitHub readme fetch aborted"), { code: "ABORTED" });
+        }
+        options.onError?.(e, { url: u, proxy });
+      }
     }
   }
   return "";
@@ -157,7 +165,7 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
   };
 
   if (!force) {
-    const cached = getRepoCache(repo);
+    const cached = options.cache ? options.cache.get(repo) : getRepoCache(repo);
     if (cached) {
       return { ...cached, skillPaths: orderByHint(cached.skillPaths), cached: true };
     }
@@ -199,7 +207,8 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
 
   const finalPaths = orderByHint(skillPaths);
 
-  setRepoCache(repo, meta, skillPaths, readmeLinks);
+  if (options.cache) options.cache.set(repo, meta, skillPaths, readmeLinks);
+  else setRepoCache(repo, meta, skillPaths, readmeLinks);
   return { meta, skillPaths: finalPaths, allSkillPaths: skillPaths, readmeLinks, cached: false };
 }
 
@@ -213,6 +222,7 @@ export async function fetchSkillMd(repo, branch, filePath, options = {}) {
 export async function searchSkillCode(filenameQuery = "filename:SKILL.md", perPage = 60, options = {}) {
   const since = Date.now() - lastCodeSearchAt;
   if (since < 2400) await sleep(2400 - since, options.signal);
+  if (options.signal?.aborted) throw Object.assign(new Error("Code search aborted"), { code: "ABORTED" });
   lastCodeSearchAt = Date.now();
   const res = await ghFetch(`/search/code?q=${encodeURIComponent(filenameQuery)}&per_page=${perPage}`, false, options.signal);
   if (res.status !== 200) throw new Error(`Code search HTTP ${res.status}`);

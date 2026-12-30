@@ -1,7 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { extractGithubUrls, parseGithubRepoUrl } from "../src/github.mjs";
-import { parseFrontmatter, skillIdOf, pickRepresentativePaths } from "../src/pipeline.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sc-core-"));
+process.env.SKILLS_CATCH_DATA_DIR = tmp;
+test.after(async () => {
+  const { default: db } = await import("../src/db.mjs");
+  db.close();
+  await new Promise((r) => setTimeout(r, 150));
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const { extractGithubUrls, parseGithubRepoUrl } = await import("../src/github.mjs");
+const { parseFrontmatter, skillIdOf, pickRepresentativePaths } = await import("../src/pipeline.mjs");
 import { parseJsonLoose } from "../src/kimi.mjs";
 import { extractCapabilities, redactPersonalInfo, redactDeep } from "../src/capabilities.mjs";
 

@@ -1,0 +1,129 @@
+import { db, inTransaction } from "./connection.mjs";
+import { isPidAlive } from "./schema.mjs";
+import { computeSourceHealthRow, clearRunStaging, STAGING_TABLES } from "./staging.mjs";
+import { bumpDataEpoch, bumpIndexEpoch, upsertPost } from "./skills.mjs";
+import { reconcilePipelineTasks } from "./tasks.mjs";
+
+export function reconcileRuns() {
+  const running = db.prepare("SELECT id, pid, started_at FROM runs WHERE status = 'running'").all();
+  for (const r of running) {
+    const alive = r.pid ? isPidAlive(r.pid) : (Date.now() - new Date(r.started_at).getTime() < 60 * 60 * 1000);
+    if (!alive) {
+      const now = new Date().toISOString();
+      db.prepare("UPDATE runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE id = ?").run(now, r.id);
+      clearRunStaging(r.id);
+    }
+  }
+  reconcilePipelineTasks();
+}
+
+reconcileRuns();
+
+export function recordSourceResult(source, info) {
+  const prev = db.prepare("SELECT * FROM source_health WHERE source = ?").get(source);
+  const next = computeSourceHealthRow(prev, info);
+  db.prepare(`
+    INSERT INTO source_health (source, last_attempt_at, last_success_at, last_count, fail_count, consecutive_failures, next_retry_at, last_error, last_duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source) DO UPDATE SET
+      last_attempt_at = excluded.last_attempt_at,
+      last_success_at = excluded.last_success_at,
+      last_count = excluded.last_count,
+      fail_count = excluded.fail_count,
+      consecutive_failures = excluded.consecutive_failures,
+      next_retry_at = excluded.next_retry_at,
+      last_error = excluded.last_error,
+      last_duration_ms = excluded.last_duration_ms
+  `).run(
+    source, next.last_attempt_at, next.last_success_at, next.last_count, next.fail_count,
+    next.consecutive_failures, next.next_retry_at, next.last_error, next.last_duration_ms,
+  );
+  return { consecutiveFailures: next.consecutive_failures, nextRetryAt: next.next_retry_at };
+}
+
+export function getSourceHealth() {
+  return db.prepare("SELECT * FROM source_health ORDER BY source").all();
+}
+
+export function markSkillAvailability(repo, availability) {
+  const now = new Date().toISOString();
+  db.prepare("UPDATE skills SET availability = ?, last_verified_at = ? WHERE repo = ?")
+    .run(availability, now, String(repo).toLowerCase());
+  bumpDataEpoch();
+}
+
+export function markSkillsMissingPaths(repo, presentPaths) {
+  const repoLow = String(repo).toLowerCase();
+  const present = new Set(presentPaths);
+  const now = new Date().toISOString();
+  const rows = db.prepare("SELECT id, path FROM skills WHERE repo = ?").all(repoLow);
+  const upd = db.prepare("UPDATE skills SET availability = ?, last_verified_at = ? WHERE id = ?");
+  for (const r of rows) {
+    upd.run(present.has(r.path) ? "active" : "missing_path", now, r.id);
+  }
+  bumpDataEpoch();
+}
+
+export function pruneOldData() {
+  const now = Date.now();
+  const isoDaysAgo = (days) => new Date(now - days * 86400_000).toISOString();
+  const out = inTransaction(() => {
+    const searchDeleted = db.prepare("DELETE FROM search_cache WHERE expires_at < ?").run(now).changes;
+    const attemptsDeleted = db.prepare("DELETE FROM llm_receipt_attempts WHERE started_at < ? OR receipt_key NOT IN (SELECT receipt_key FROM llm_receipts)").run(now - 30 * 86400_000).changes;
+    const receiptsDeleted = db.prepare("DELETE FROM llm_receipts WHERE updated_at < ?").run(now - 30 * 86400_000).changes;
+    db.prepare("DELETE FROM daily_counters WHERE day_key < ?").run(isoDaysAgo(10).slice(0, 10));
+    db.prepare("DELETE FROM llm_usage WHERE day < ?").run(isoDaysAgo(30).slice(0, 10));
+    db.prepare("DELETE FROM rate_limit_buckets WHERE updated_at < ?").run(now - 2 * 3600_000);
+    db.prepare("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)");
+    // Never delete posts referenced by unfinished persisted tasks.
+    const postsDeleted = db.prepare(`
+      DELETE FROM posts WHERE processed = 1
+        AND fetched_at < ?
+        AND NOT EXISTS (SELECT 1 FROM mentions m WHERE m.post_id = posts.id)
+        AND NOT EXISTS (SELECT 1 FROM pipeline_task_posts tp JOIN pipeline_tasks t ON t.kind = tp.kind AND t.target_key = tp.target_key WHERE tp.post_id = posts.id AND t.status IN ('pending', 'failed'))
+    `).run(isoDaysAgo(45));
+    db.prepare("DELETE FROM vote_records WHERE created_at < ?").run(isoDaysAgo(180));
+    for (const table of STAGING_TABLES) {
+      db.prepare(`DELETE FROM ${table} WHERE run_id NOT IN (SELECT id FROM runs WHERE status = 'running')`).run();
+    }
+    return { searchDeleted, attemptsDeleted, receiptsDeleted, postsDeleted: postsDeleted.changes };
+  });
+  db.prepare("PRAGMA optimize").run();
+  db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+  const lastVacuum = Number(db.prepare("SELECT value FROM meta_kv WHERE key = 'last_vacuum_at'").get()?.value || 0);
+  if (now - lastVacuum > 7 * 86400_000) {
+    try {
+      db.exec("VACUUM");
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.prepare("INSERT INTO meta_kv (key, value) VALUES ('last_vacuum_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(now));
+      out.vacuumed = true;
+    } catch {}
+  }
+  return out;
+}
+
+export function createRun() {
+  const info = db.prepare("INSERT INTO runs (started_at, status, pid) VALUES (?, 'running', ?)").run(new Date().toISOString(), process.pid);
+  return Number(info.lastInsertRowid);
+}
+
+export function appendRunLog(id, logs) {
+  db.prepare("UPDATE runs SET log = ? WHERE id = ?").run(JSON.stringify(logs.slice(-200)), id);
+}
+
+export function getActiveExternalRun() {
+  const row = db.prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY id DESC LIMIT 1").get();
+  if (!row || !isPidAlive(row.pid)) return null;
+  return row;
+}
+
+export function finishRun(id, status, stats, logs) {
+  db.prepare("UPDATE runs SET finished_at = ?, status = ?, stats = ?, log = ? WHERE id = ?")
+    .run(new Date().toISOString(), status, JSON.stringify(stats), JSON.stringify(logs.slice(-200)), id);
+}
+
+export function getLastRun() {
+  return db.prepare("SELECT * FROM runs ORDER BY id DESC LIMIT 1").get() || null;
+}
+
+export { bumpDataEpoch, bumpIndexEpoch, upsertPost };

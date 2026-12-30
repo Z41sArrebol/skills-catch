@@ -1,0 +1,405 @@
+import { db, inTransaction } from "./connection.mjs";
+import { extractCapabilities } from "../capabilities.mjs";
+import { computeQualityScore } from "../scoring.mjs";
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS posts (
+  id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  score INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT,
+  fetched_at TEXT NOT NULL,
+  processed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_posts_platform ON posts(platform);
+CREATE INDEX IF NOT EXISTS idx_posts_processed ON posts(processed);
+
+CREATE TABLE IF NOT EXISTS skills (
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  path TEXT NOT NULL,
+  name TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'dev',
+  tags TEXT NOT NULL DEFAULT '[]',
+  needs TEXT NOT NULL DEFAULT '[]',
+  install_cmd TEXT NOT NULL DEFAULT '',
+  clients TEXT NOT NULL DEFAULT '[]',
+  deps TEXT NOT NULL DEFAULT '[]',
+  security TEXT NOT NULL DEFAULT '',
+  runtime TEXT NOT NULL DEFAULT 'prompt',
+  skill_md TEXT NOT NULL DEFAULT '',
+  stars INTEGER NOT NULL DEFAULT 0,
+  repo_desc TEXT NOT NULL DEFAULT '',
+  pushed_at TEXT,
+  discovery TEXT NOT NULL DEFAULT 'social',
+  duplicate_of TEXT,
+  updated_at TEXT NOT NULL,
+  UNIQUE(repo, path)
+);
+CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
+CREATE INDEX IF NOT EXISTS idx_skills_dup ON skills(duplicate_of);
+
+CREATE TABLE IF NOT EXISTS mentions (
+  skill_id TEXT NOT NULL,
+  post_id TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (skill_id, post_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mentions_skill ON mentions(skill_id);
+CREATE INDEX IF NOT EXISTS idx_mentions_post ON mentions(post_id);
+
+CREATE TABLE IF NOT EXISTS repo_cache (
+  repo TEXT PRIMARY KEY,
+  meta TEXT NOT NULL,
+  skill_paths TEXT NOT NULL,
+  readme_links TEXT NOT NULL DEFAULT '[]',
+  fetched_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS votes (
+  skill_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (skill_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  status TEXT NOT NULL,
+  stats TEXT NOT NULL DEFAULT '{}',
+  log TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS vote_records (
+  ip_hash TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (ip_hash, skill_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS daily_counters (
+  day_key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS search_cache (
+  cache_key TEXT PRIMARY KEY,
+  result TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS llm_receipts (
+  receipt_key TEXT PRIMARY KEY,
+  lane TEXT NOT NULL,
+  model TEXT NOT NULL,
+  status TEXT NOT NULL,
+  content TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  retryable INTEGER NOT NULL DEFAULT 1,
+  auto_released INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_receipts_status ON llm_receipts(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS llm_receipt_attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  receipt_key TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  lane TEXT NOT NULL,
+  model TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error_code TEXT NOT NULL DEFAULT '',
+  auto_released INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  UNIQUE(receipt_key, attempt)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_attempts_time ON llm_receipt_attempts(lane, started_at);
+
+CREATE TABLE IF NOT EXISTS skill_index (
+  cache_key TEXT PRIMARY KEY,
+  epoch INTEGER NOT NULL,
+  schema_version TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta_kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`);
+
+function tableColumns(table) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+}
+
+function addColumnIfMissing(table, column, definition) {
+  if (!tableColumns(table).includes(column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
+export const SCHEMA_VERSION = 6;
+
+function runMigrations() {
+  let version = Number(db.prepare("PRAGMA user_version").get().user_version || 0);
+  if (version === 0) {
+    inTransaction(() => {
+      addColumnIfMissing("llm_receipts", "auto_released", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing("runs", "pid", "INTEGER");
+      const siCols = tableColumns("skill_index");
+      if (siCols.length && !siCols.includes("cache_key")) {
+        db.exec("DROP TABLE skill_index");
+        db.exec(`
+          CREATE TABLE skill_index (
+            cache_key TEXT PRIMARY KEY,
+            epoch INTEGER NOT NULL,
+            schema_version TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+          )
+        `);
+      }
+      db.exec("PRAGMA user_version = 1");
+    });
+    version = 1;
+  }
+  if (version < 2) {
+    inTransaction(() => {
+      db.exec("DROP TABLE IF EXISTS skills_fts");
+      addColumnIfMissing("skills", "capabilities_json", "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing("skills", "md_quality", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing("skills", "availability", "TEXT NOT NULL DEFAULT 'active'");
+      addColumnIfMissing("skills", "last_verified_at", "TEXT");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS source_health (
+          source TEXT PRIMARY KEY,
+          last_attempt_at TEXT,
+          last_success_at TEXT,
+          last_count INTEGER NOT NULL DEFAULT 0,
+          fail_count INTEGER NOT NULL DEFAULT 0,
+          consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          next_retry_at TEXT,
+          last_error TEXT NOT NULL DEFAULT '',
+          last_duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+      `);
+      db.exec("PRAGMA user_version = 2");
+    });
+    version = 2;
+  }
+  if (version < 3) {
+    inTransaction(() => {
+      addColumnIfMissing("runs", "staging_published", "INTEGER NOT NULL DEFAULT 1");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS skills_stage (
+          run_id INTEGER NOT NULL,
+          id TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          path TEXT NOT NULL,
+          name TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT 'dev',
+          tags TEXT NOT NULL DEFAULT '[]',
+          needs TEXT NOT NULL DEFAULT '[]',
+          install_cmd TEXT NOT NULL DEFAULT '',
+          clients TEXT NOT NULL DEFAULT '[]',
+          deps TEXT NOT NULL DEFAULT '[]',
+          security TEXT NOT NULL DEFAULT '',
+          runtime TEXT NOT NULL DEFAULT 'prompt',
+          skill_md TEXT NOT NULL DEFAULT '',
+          stars INTEGER NOT NULL DEFAULT 0,
+          repo_desc TEXT NOT NULL DEFAULT '',
+          pushed_at TEXT,
+          discovery TEXT NOT NULL DEFAULT 'social',
+          duplicate_of TEXT,
+          updated_at TEXT NOT NULL,
+          capabilities_json TEXT NOT NULL DEFAULT '',
+          md_quality INTEGER NOT NULL DEFAULT 0,
+          availability TEXT NOT NULL DEFAULT 'active',
+          last_verified_at TEXT,
+          PRIMARY KEY (run_id, id)
+        );
+        CREATE TABLE IF NOT EXISTS mentions_stage (
+          run_id INTEGER NOT NULL,
+          skill_id TEXT NOT NULL,
+          post_id TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (run_id, skill_id, post_id)
+        );
+        CREATE TABLE IF NOT EXISTS dedup_stage (
+          run_id INTEGER NOT NULL,
+          loser_id TEXT NOT NULL,
+          winner_id TEXT NOT NULL,
+          PRIMARY KEY (run_id, loser_id)
+        );
+      `);
+      db.exec("PRAGMA user_version = 3");
+    });
+    version = 3;
+  }
+  if (version < 4) {
+    inTransaction(() => {
+      db.prepare("INSERT INTO meta_kv (key, value) VALUES ('list_epoch', '1') ON CONFLICT(key) DO NOTHING").run();
+      db.exec("CREATE INDEX IF NOT EXISTS idx_skills_stars ON skills(stars)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_skills_runtime ON skills(runtime)");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_posts_fetched ON posts(fetched_at)");
+      const pending = db.prepare("SELECT id, skill_md, deps, security, summary, tags, needs, install_cmd FROM skills WHERE capabilities_json = '' OR md_quality = 0").all();
+      const upd = db.prepare("UPDATE skills SET capabilities_json = ?, md_quality = ?, last_verified_at = COALESCE(last_verified_at, updated_at) WHERE id = ?");
+      for (const r of pending) {
+        let deps = [];
+        try { deps = JSON.parse(r.deps || "[]"); } catch {}
+        upd.run(JSON.stringify(extractCapabilities(r.skill_md, deps, r.security)), computeQualityScore(r), r.id);
+      }
+      db.exec("PRAGMA user_version = 4");
+    });
+    version = 4;
+  }
+  if (version < 5) {
+    inTransaction(() => {
+      addColumnIfMissing("runs", "pid", "INTEGER");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS pipeline_tasks (
+          kind TEXT NOT NULL,
+          target_key TEXT NOT NULL,
+          repo TEXT NOT NULL DEFAULT '',
+          path TEXT NOT NULL DEFAULT '',
+          stage TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          priority INTEGER NOT NULL DEFAULT 0,
+          max_paths INTEGER NOT NULL DEFAULT 8,
+          hints_json TEXT NOT NULL DEFAULT '[]',
+          discovery TEXT NOT NULL DEFAULT 'social',
+          meta_json TEXT NOT NULL DEFAULT '{}',
+          mentions_json TEXT NOT NULL DEFAULT '{}',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_retry_at INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          last_run_id INTEGER,
+          PRIMARY KEY (kind, target_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_tasks_status ON pipeline_tasks(status, next_retry_at, priority);
+
+        CREATE TABLE IF NOT EXISTS pipeline_task_posts (
+          kind TEXT NOT NULL,
+          target_key TEXT NOT NULL,
+          post_id TEXT NOT NULL,
+          PRIMARY KEY (kind, target_key, post_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_pipeline_task_posts_post ON pipeline_task_posts(post_id);
+
+        CREATE TABLE IF NOT EXISTS pipeline_task_outcomes (
+          run_id INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          target_key TEXT NOT NULL,
+          outcome TEXT NOT NULL,
+          next_retry_at INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT NOT NULL DEFAULT '',
+          finished_at INTEGER NOT NULL,
+          PRIMARY KEY (run_id, kind, target_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS posts_stage (
+          run_id INTEGER NOT NULL,
+          id TEXT NOT NULL,
+          platform TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          url TEXT NOT NULL,
+          author TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          score INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT,
+          fetched_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, id)
+        );
+        CREATE TABLE IF NOT EXISTS processed_posts_stage (
+          run_id INTEGER NOT NULL,
+          post_id TEXT NOT NULL,
+          PRIMARY KEY (run_id, post_id)
+        );
+        CREATE TABLE IF NOT EXISTS repo_cache_stage (
+          run_id INTEGER NOT NULL,
+          repo TEXT NOT NULL,
+          meta TEXT NOT NULL,
+          skill_paths TEXT NOT NULL,
+          readme_links TEXT NOT NULL DEFAULT '[]',
+          fetched_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, repo)
+        );
+        CREATE TABLE IF NOT EXISTS availability_stage (
+          run_id INTEGER NOT NULL,
+          target_kind TEXT NOT NULL,
+          target_key TEXT NOT NULL,
+          availability TEXT NOT NULL,
+          last_verified_at TEXT NOT NULL,
+          PRIMARY KEY (run_id, target_kind, target_key)
+        );
+        CREATE TABLE IF NOT EXISTS source_health_stage (
+          run_id INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          last_attempt_at TEXT,
+          last_success_at TEXT,
+          last_count INTEGER NOT NULL DEFAULT 0,
+          fail_count INTEGER NOT NULL DEFAULT 0,
+          consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          next_retry_at TEXT,
+          last_error TEXT NOT NULL DEFAULT '',
+          last_duration_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (run_id, source)
+        );
+        CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+          key TEXT PRIMARY KEY,
+          tokens REAL NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.exec("PRAGMA user_version = 5");
+    });
+    version = 5;
+  }
+  if (version < 6) {
+    inTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS pipeline_task_stage (
+          run_id INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          target_key TEXT NOT NULL,
+          task_json TEXT NOT NULL,
+          PRIMARY KEY (run_id, kind, target_key)
+        );
+      `);
+      addColumnIfMissing("availability_stage", "present_paths_json", "TEXT");
+      db.exec("PRAGMA user_version = 6");
+    });
+  }
+}
+
+runMigrations();
+
+export function isPidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}

@@ -4,6 +4,7 @@ import net from "node:net";
 import dns from "node:dns/promises";
 import { fileURLToPath } from "node:url";
 import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
+import { chromium } from "playwright-core";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -27,6 +28,7 @@ export const config = {
   port: Number(process.env.PORT || 5190),
   host: process.env.HOST || "127.0.0.1",
   trustProxy: process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true",
+  trustedProxyCidrs: (process.env.TRUSTED_PROXY_CIDRS || "127.0.0.1/32,::1/128").split(",").map((s) => s.trim()).filter(Boolean),
   adminToken: process.env.ADMIN_TOKEN || "",
   allowLocalAdmin: process.env.ALLOW_LOCAL_ADMIN !== "0",
   searchDailyPerIp: Number(process.env.SEARCH_DAILY_PER_IP || 60),
@@ -155,6 +157,10 @@ export const sleep = (ms, signal) => new Promise((resolve) => {
 
 export function findChromeExecutable() {
   if (config.chromePath && fs.existsSync(config.chromePath)) return config.chromePath;
+  try {
+    const bundled = chromium.executablePath();
+    if (bundled && fs.existsSync(bundled)) return bundled;
+  } catch {}
   const candidates = [
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",

@@ -1,5 +1,6 @@
 import { chromium } from "playwright-core";
 import { config, findChromeExecutable, sleep } from "../env.mjs";
+import { isAbortError, makeAbortError, sleepOrAbort, throwIfAborted } from "./common.mjs";
 
 const SUBREDDIT_FEEDS = [
   { path: "/r/claudeskills/top?t=all", label: "r/claudeskills top all" },
@@ -18,10 +19,11 @@ const SUBREDDIT_FEEDS = [
   { path: "/search?q=codex+skills+github&type=posts&sort=relevance&t=year", label: "Reddit global codex skills github" },
 ];
 
-async function passGandalfIfNeeded(page, maxMs = 20000) {
+async function passGandalfIfNeeded(page, maxMs = 20000, signal) {
   const t0 = Date.now();
   let confirmClicked = false;
   while (Date.now() - t0 < maxMs) {
+    throwIfAborted(signal);
     try {
       const st = await page.evaluate(() => {
         const posts = document.querySelectorAll(".post, .comment").length;
@@ -32,14 +34,21 @@ async function passGandalfIfNeeded(page, maxMs = 20000) {
         const confirmVisible = confirmBox && getComputedStyle(confirmBox).display !== "none" && confirmBox.getAttribute("aria-hidden") !== "true";
         return { posts, isGandalf, hasForm: !!form, confirmVisible, bodyLen };
       });
+      throwIfAborted(signal);
       if (st.posts > 0 || (!st.isGandalf && st.bodyLen > 300 && Date.now() - t0 > 2500)) return true;
       if (st.isGandalf && st.hasForm && st.confirmVisible && !confirmClicked) {
         confirmClicked = true;
-        await page.click('form[action="/.gandalf/confirm"] button[type="submit"]').catch(() => {});
-        await page.waitForTimeout(1500);
+        try {
+          await page.click('form[action="/.gandalf/confirm"] button[type="submit"]', { timeout: 5000 });
+        } catch (e) {
+          if (signal?.aborted) throw makeAbortError();
+        }
+        await sleepOrAbort(1500, signal);
       }
-    } catch {}
-    await page.waitForTimeout(800);
+    } catch (e) {
+      if (isAbortError(e, signal)) throw makeAbortError();
+    }
+    await sleepOrAbort(800, signal);
   }
   return false;
 }
@@ -72,6 +81,17 @@ export async function crawlReddit(signal, onLog = () => {}) {
   const detailQueue = [];
   const feedDeadline = Date.now() + 165000;
   const detailDeadline = Date.now() + 265000;
+  let feedAttempts = 0;
+  let feedFailures = 0;
+  const failureKinds = new Map();
+  const noteFailure = (scope, label, e) => {
+    if (isAbortError(e, signal)) throw makeAbortError();
+    const msg = String(e?.message || e);
+    const kind = e?.name === "TimeoutError" || /timeout/i.test(msg) ? "timeout"
+      : /ERR_|ECONN|net::|proxy/i.test(msg) ? "network" : "browser";
+    failureKinds.set(kind, (failureKinds.get(kind) || 0) + 1);
+    onLog(`${scope} error [${kind}] (${label}): ${msg.slice(0, 140)}`);
+  };
 
   try {
     const context = await browser.newContext({
@@ -82,10 +102,18 @@ export async function crawlReddit(signal, onLog = () => {}) {
 
     for (const feed of SUBREDDIT_FEEDS) {
       if (signal?.aborted || Date.now() > feedDeadline) break;
+      feedAttempts++;
       try {
-        await page.goto(base + feed.path, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
-        const ok = await passGandalfIfNeeded(page, 20000);
+        try {
+          await page.goto(base + feed.path, { waitUntil: "domcontentloaded", timeout: 30000 });
+        } catch (e) {
+          if (isAbortError(e, signal) || signal?.aborted) throw makeAbortError();
+          onLog(`Reddit navigation warning (${feed.label}): ${String(e.message || e).slice(0, 100)}`);
+        }
+        const ok = await passGandalfIfNeeded(page, 20000, signal);
         if (!ok) {
+          feedFailures++;
+          failureKinds.set("challenge_timeout", (failureKinds.get("challenge_timeout") || 0) + 1);
           onLog(`Reddit ${feed.label}: challenge timeout`);
           continue;
         }
@@ -107,6 +135,7 @@ export async function crawlReddit(signal, onLog = () => {}) {
           }
           return out;
         });
+        throwIfAborted(signal);
         let count = 0;
         for (const it of items) {
           const idMatch = (it.href || "").match(/\/comments\/([a-z0-9]+)\//i);
@@ -138,7 +167,8 @@ export async function crawlReddit(signal, onLog = () => {}) {
         }
         onLog(`Reddit ${feed.label}: ${items.length} posts (+${count} new, queue ${detailQueue.length})`);
       } catch (e) {
-        onLog(`Reddit feed error (${feed.label}): ${e.message}`);
+        feedFailures++;
+        noteFailure("Reddit feed", feed.label, e);
       }
       await sleep(500, signal);
     }
@@ -146,14 +176,19 @@ export async function crawlReddit(signal, onLog = () => {}) {
     const queue = detailQueue.slice(0, 60);
     let cursor = 0;
     const workers = Array.from({ length: 3 }, async () => {
+      if (signal?.aborted) return;
       const tab = await context.newPage();
       try {
         while (cursor < queue.length) {
           if (signal?.aborted || Date.now() > detailDeadline) break;
           const c = queue[cursor++];
           try {
-            await tab.goto(base + c.href, { waitUntil: "domcontentloaded", timeout: 25000 }).catch(() => {});
-            const ok = await passGandalfIfNeeded(tab, 10000);
+            try {
+              await tab.goto(base + c.href, { waitUntil: "domcontentloaded", timeout: 25000 });
+            } catch (e) {
+              if (isAbortError(e, signal) || signal?.aborted) throw makeAbortError();
+            }
+            const ok = await passGandalfIfNeeded(tab, 10000, signal);
             if (!ok) continue;
             const detail = await tab.evaluate(() => {
               const postBody = document.querySelector(".post_body")?.innerText?.trim() || "";
@@ -178,7 +213,7 @@ export async function crawlReddit(signal, onLog = () => {}) {
             }
             await sleep(400, signal);
           } catch (e) {
-            onLog(`Reddit detail error ${c.href}: ${e.message}`);
+            noteFailure("Reddit detail", c.href, e);
           }
         }
       } finally {
@@ -192,6 +227,9 @@ export async function crawlReddit(signal, onLog = () => {}) {
   }
 
   if (signal?.aborted) return [];
+  if (feedAttempts > 0 && feedFailures === feedAttempts) {
+    throw new Error(`Reddit feeds all failed (${[...failureKinds.entries()].map(([k, n]) => `${k}:${n}`).join(", ")})`);
+  }
   const posts = [...postsMap.values()];
   onLog(`Reddit finished: ${posts.length} posts collected`);
   return posts;
