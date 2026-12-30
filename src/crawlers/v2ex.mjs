@@ -1,0 +1,83 @@
+import { httpJson, sleep } from "../env.mjs";
+
+const SOV2EX_QUERIES = ["SKILL.md", "claude skill", "claude code skill", "agent skills", "skills 推荐"];
+const V2EX_NODES = ["claude", "ai", "programmer", "opensource"];
+
+export async function crawlV2ex(signal, onLog = () => {}) {
+  const topics = new Map();
+
+  for (const q of SOV2EX_QUERIES) {
+    if (signal?.aborted) break;
+    try {
+      const data = await httpJson(`https://www.sov2ex.com/api/search?q=${encodeURIComponent(q)}&size=40&sort=created`, { proxy: false, timeoutMs: 15000 });
+      const list = Array.isArray(data.hits) ? data.hits : (data.hits?.hits || []);
+      for (const hit of list) {
+        const s = hit._source || hit;
+        if (!s || !s.id) continue;
+        const content = String(s.content || "");
+        if (!/skill/i.test(`${s.title || ""} ${content}`)) continue;
+        if (!content.includes("github.com") && !/SKILL\.md/i.test(content)) continue;
+        topics.set(Number(s.id), {
+          id: `v2ex:${s.id}`,
+          topicId: Number(s.id),
+          platform: "v2ex",
+          title: String(s.title || "").replace(/<[^>]+>/g, "").slice(0, 250),
+          url: `https://www.v2ex.com/t/${s.id}`,
+          author: s.member || "",
+          content: `${s.title || ""}\n\n${content}`.slice(0, 16000),
+          score: Number(s.replies || 0),
+          created_at: s.created ? new Date(s.created + "Z").toISOString() : null,
+        });
+      }
+      onLog(`V2EX search "${q}": cumulative ${topics.size} topics`);
+    } catch (e) {
+      onLog(`V2EX search error "${q}": ${e.message}`);
+    }
+    await sleep(600);
+  }
+
+  for (const node of V2EX_NODES) {
+    if (signal?.aborted) break;
+    try {
+      const list = await httpJson(`https://www.v2ex.com/api/topics/show.json?node_name=${encodeURIComponent(node)}`, { proxy: true, timeoutMs: 15000 });
+      if (!Array.isArray(list)) continue;
+      for (const t of list) {
+        const content = t.content || "";
+        if (!/skill/i.test(`${t.title} ${content}`)) continue;
+        if (topics.has(Number(t.id))) continue;
+        topics.set(Number(t.id), {
+          id: `v2ex:${t.id}`,
+          topicId: Number(t.id),
+          platform: "v2ex",
+          title: t.title || "",
+          url: t.url || `https://www.v2ex.com/t/${t.id}`,
+          author: t.member?.username || "",
+          content: `${t.title || ""}\n\n${content}`.slice(0, 16000),
+          score: Number(t.replies || 0),
+          created_at: t.created ? new Date(Number(t.created) * 1000).toISOString() : null,
+        });
+      }
+    } catch {}
+    await sleep(500);
+  }
+
+  const list = [...topics.values()].slice(0, 70);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: 3 }, async () => {
+    while (cursor < list.length && !signal?.aborted) {
+      const item = list[cursor++];
+      try {
+        const replies = await httpJson(`https://www.v2ex.com/api/replies/show.json?topic_id=${item.topicId}&page=1`, { proxy: true, timeoutMs: 12000 });
+        if (Array.isArray(replies) && replies.length) {
+          const extra = replies.slice(0, 20).map((r) => r.content || "").filter((c) => c.includes("github.com") || /skill/i.test(c));
+          if (extra.length) item.content = (item.content + "\n\n" + extra.join("\n")).slice(0, 22000);
+        }
+      } catch {}
+      delete item.topicId;
+      await sleep(300);
+    }
+  }));
+
+  onLog(`V2EX finished: ${list.length} relevant topics`);
+  return list;
+}

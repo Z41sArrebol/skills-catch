@@ -1,0 +1,21 @@
+{
+  "name": "skills-catch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Discover, verify and search SKILL.md agent skills from social platforms.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "crawl": "node scripts/run-pipeline.mjs",
+    "icons:sync": "node scripts/sync-icons.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@neaticons/react": "^2.18.1",
+    "playwright-core": "^1.66.1",
+    "undici": "^8.14.1"
+  }
+}

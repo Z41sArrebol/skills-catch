@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>skills.catch</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='8' fill='%2319191c'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='white' stroke-width='2.5'/%3E%3Ccircle cx='19' cy='13' r='2' fill='%234f46e5'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/fonts.css" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" id="brandHome" title="返回全部技能">
+      <span class="brand-mark" id="brandIcon"></span>
+      <span class="brand-name">skills<span class="brand-dot">.</span>catch</span>
+    </div>
+
+    <nav class="seg-nav" id="mainNav">
+      <button class="seg-btn active" data-view="skills">技能库</button>
+      <button class="seg-btn" data-view="posts">推荐帖子流</button>
+      <button class="seg-btn" data-view="sources">数据源状态</button>
+    </nav>
+
+    <div class="top-search" id="topSearchWrap">
+      <span class="ts-icon" id="tsIcon"></span>
+      <input id="topSearchInput" type="text" placeholder="描述需求，例如：把 PDF 表格提取成 Excel" autocomplete="off" />
+      <kbd class="ts-kbd" id="tsKbd">Ctrl K</kbd>
+      <button class="ts-go" id="aiSearchBtn" title="AI 需求检索">检索</button>
+    </div>
+
+    <div class="top-actions">
+      <a class="icon-btn" href="https://github.com/Z41sArrebol/skills-catch" target="_blank" rel="noopener" title="GitHub 仓库" id="ghLinkBtn"></a>
+      <button class="crawl-btn" id="openCrawlBtn" title="查看抓取状态或立即运行">
+        <span id="crawlBtnIcon"></span>
+        <span id="crawlBtnText">抓取状态</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-group">
+        <div class="side-title">分类目录</div>
+        <div id="categoryList" class="side-list"></div>
+      </div>
+
+      <div class="side-group">
+        <div class="side-title">推荐来源</div>
+        <div id="platformList" class="side-list"></div>
+      </div>
+
+      <div class="side-group">
+        <div class="side-title">运行形态</div>
+        <div id="runtimeList" class="side-list compact"></div>
+      </div>
+
+      <div class="side-foot">
+        <div class="sync-row">
+          <span class="status-dot ok" id="sideStatusDot"></span>
+          <span id="sideLastSync">尚未同步</span>
+        </div>
+        <button class="side-crawl-btn" id="sideCrawlBtn">立即运行抓取流水线</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <!-- SKILLS VIEW -->
+      <section id="view-skills" class="view active">
+        <div class="feed-head">
+          <div class="feed-eyebrow">
+            <span class="eyebrow-code">//</span> <span id="feedEyebrowText">SKILL FEED</span>
+            <span class="feed-inline-title" id="feedInlineTitle">全部技能</span>
+          </div>
+          <div class="feed-metrics" id="inlineMetrics"></div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-bar" id="activeFiltersBar"></div>
+          <div class="toolbar-right">
+            <div class="mini-search" id="miniSearchBox">
+              <input id="keywordFilterInput" type="text" placeholder="按名称 / 标签过滤" autocomplete="off" />
+            </div>
+            <div class="sort-tabs" id="sortTabs">
+              <button class="sort-btn active" data-sort="hot">推荐</button>
+              <button class="sort-btn" data-sort="mentions">来源数</button>
+              <button class="sort-btn" data-sort="stars">Stars</button>
+              <button class="sort-btn" data-sort="recent">新近更新</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="search-banner hidden" id="searchBanner">
+          <div class="sb-top">
+            <span class="sb-badge" id="sbModeBadge">AI 检索</span>
+            <span class="sb-query" id="sbQuery"></span>
+            <button class="sb-clear" id="sbClearBtn">清除</button>
+          </div>
+          <div class="sb-meta" id="sbMeta"></div>
+        </div>
+
+        <div class="hot-needs" id="hotNeeds"></div>
+
+        <div class="card-grid" id="cardGrid"></div>
+        <div class="search-extra hidden" id="searchExtraRow"></div>
+        <div class="empty-state hidden" id="emptyState">
+          <div class="empty-icon" id="emptyIcon"></div>
+          <div class="empty-title">未找到匹配的技能</div>
+          <div class="empty-desc">试试更具体的需求描述，或清除筛选条件</div>
+          <button class="pill-btn" id="resetFiltersBtn">重置筛选</button>
+        </div>
+      </section>
+
+      <!-- POSTS VIEW -->
+      <section id="view-posts" class="view">
+        <div class="feed-head">
+          <div class="feed-eyebrow"><span class="eyebrow-code">//</span> POST STREAM <span class="feed-inline-title">推荐帖子</span></div>
+          <div class="feed-metrics" id="postsInlineMetrics"></div>
+        </div>
+        <div class="toolbar">
+          <div class="filter-bar" id="postPlatformBar"></div>
+          <div class="toolbar-right"><span class="muted-inline" id="postsTotalLabel"></span></div>
+        </div>
+        <div class="post-list" id="postList"></div>
+        <div class="load-more-row"><button class="pill-btn ghost" id="postsMoreBtn">加载更多帖子</button></div>
+      </section>
+
+      <!-- SOURCES VIEW -->
+      <section id="view-sources" class="view">
+        <div class="feed-head">
+          <div class="feed-eyebrow"><span class="eyebrow-code">//</span> PIPELINE <span class="feed-inline-title">抓取流水线</span></div>
+          <div class="feed-metrics" id="sourceInlineMetrics"></div>
+        </div>
+        <div class="source-summary" id="sourceSummaryGrid"></div>
+        <div class="source-runbar">
+          <div id="sourceRunLabel" class="source-run-label">定时任务每日自动执行，也可手动立即抓取</div>
+          <button class="pill-btn" id="sourceRunBtn">立即抓取</button>
+        </div>
+        <div class="log-box" id="sourceLogBox"></div>
+
+        <div class="pipeline-steps">
+          <div class="pstep"><span class="pstep-no">01</span><div><b>抓取推荐帖</b><span>X / Reddit / HN / V2EX / 掘金 / dev.to 采集</span></div></div>
+          <div class="pstep"><span class="pstep-no">02</span><div><b>模型提炼链接</b><span>正则提取候选仓库 + Kimi 过滤 MCP 与无关库</span></div></div>
+          <div class="pstep"><span class="pstep-no">03</span><div><b>阅读 SKILL.md</b><span>拉取仓库源码本体，按实现与用途生成档案</span></div></div>
+          <div class="pstep"><span class="pstep-no">04</span><div><b>去重入库</b><span>同名与模型语义合并，保留各平台推荐出处</span></div></div>
+        </div>
+
+        <div class="runs-section">
+          <div class="side-title" style="margin-left:0">运行批次历史</div>
+          <table class="runs-table">
+            <thead><tr><th>批次</th><th>开始时间</th><th>耗时</th><th>状态</th><th>采集帖</th><th>分析技能</th><th>合并重复</th><th>库内技能</th></tr></thead>
+            <tbody id="runsTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- SKILL DETAIL DRAWER -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="skillDrawer" aria-label="Skill 详情">
+    <div class="drawer-head" id="drawerHead"></div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- CRAWL STATUS MODAL -->
+  <div class="modal-backdrop hidden" id="crawlModalBackdrop">
+    <div class="crawl-modal">
+      <div class="cm-head">
+        <div class="cm-title"><span id="cmIcon"></span> 抓取流水线</div>
+        <button class="icon-btn" id="cmCloseBtn" title="关闭"></button>
+      </div>
+      <div class="cm-stage" id="cmStage"></div>
+      <div class="cm-sources" id="cmSources"></div>
+      <div class="cm-logs" id="cmLogs"></div>
+      <div class="cm-foot">
+        <button class="pill-btn ghost" id="cmStopBtn" style="display:none">中止</button>
+        <button class="pill-btn ghost" id="cmRefreshDataBtn">刷新页面数据</button>
+        <button class="pill-btn" id="cmRunBtn">立即运行</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/icons-data.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
