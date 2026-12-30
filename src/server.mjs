@@ -1,11 +1,13 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { config, ROOT } from "./env.mjs";
-import db, { getStats, rowToSkill, getMentionsForSkill, getVotesMap, getUserVotes, toggleVote, getSkillSocialMetrics, getCachedSearch, setCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns } from "./db.mjs";
+import db, { getStats, rowToSkill, getMentionsForSkill, getVotesMap, getUserVotes, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData } from "./db.mjs";
 import { CATEGORIES } from "./categories.mjs";
 import { naturalSearch, applySearchQuery } from "./search.mjs";
 import { runPipeline, crawlState, cancelPipeline } from "./pipeline.mjs";
+import { nextCronOccurrence } from "./cron.mjs";
 import {
   getClientIp, hashIp, hashIpStable, rateLimit, checkDailySearchQuota, checkDailyVoteQuota,
   isSameOrigin, isAuthorizedAdmin, cleanUntrustedText,
@@ -75,7 +77,7 @@ function decorateSkills(rows) {
       trust: computeTrustScore(r.stars, r.path),
       social: computeSocialScore({ ...s, votesUp: v.up }),
       maintain: computeMaintainScore(r.pushed_at),
-      quality: computeQualityScore(r),
+      quality: r.md_quality || computeQualityScore(r),
     };
     return rowToSkill(r, {
       mentionsCount: s.mentionsCount || 0,
@@ -87,45 +89,57 @@ function decorateSkills(rows) {
   });
 }
 
-function listSkills(params) {
-  const category = params.get("category") || "";
-  const platform = params.get("platform") || "";
-  const runtime = params.get("runtime") || "";
-  const discovery = params.get("discovery") || "";
-  const sort = params.get("sort") || "hot";
-  const q = (params.get("q") || "").trim().toLowerCase();
-  const minStars = Math.max(0, parseInt(params.get("minStars") || "0", 10) || 0);
-  const offset = Math.max(0, parseInt(params.get("offset") || "0", 10) || 0);
-  const limit = Math.min(100, Math.max(1, parseInt(params.get("limit") || "60", 10) || 60));
+function listSkills(searchParams) {
+  const obj = {};
+  for (const [k, v] of searchParams.entries()) obj[k] = v;
+  return querySkillList(obj);
+}
 
-  let rows = db.prepare("SELECT * FROM skills WHERE duplicate_of IS NULL").all();
-  if (category) rows = rows.filter((r) => r.category === category);
-  if (runtime) rows = rows.filter((r) => r.runtime === runtime);
-  if (discovery) rows = rows.filter((r) => r.discovery === discovery);
-  if (q) {
-    rows = rows.filter((r) => {
-      const hay = `${r.name} ${r.summary} ${r.repo} ${r.tags} ${r.needs}`.toLowerCase();
-      return q.split(/\s+/).every((token) => hay.includes(token));
-    });
+function getScheduleInfo() {
+  try {
+    const next = nextCronOccurrence(config.crawlCron);
+    return { cron: config.crawlCron, nextRunAt: next ? next.toISOString() : null };
+  } catch {
+    return { cron: config.crawlCron, nextRunAt: null, cronError: "CRAWL_CRON 表达式格式错误，应为 5 段（分 时 日 月 周）" };
   }
+}
 
-  let items = decorateSkills(rows);
-  if (platform) items = items.filter((s) => s.platforms.includes(platform));
-  if (minStars) items = items.filter((s) => (s.stars || 0) >= minStars);
-
-  const voteUp = (s) => s.votes?.up || 0;
-  if (sort === "stars") items.sort((a, b) => b.stars - a.stars || b.mentionsCount - a.mentionsCount);
-  else if (sort === "mentions") items.sort((a, b) => b.mentionsCount - a.mentionsCount || voteUp(b) - voteUp(a) || b.stars - a.stars);
-  else if (sort === "recent") items.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
-  else if (sort === "top") items.sort((a, b) => voteUp(b) - voteUp(a) || b.stars - a.stars);
-  else items.sort((a, b) => b.baseScore - a.baseScore || b.mentionsCount - a.mentionsCount || b.stars - a.stars);
-  if (sort === "hot") items = diversifyRepoWindow(items, { windowSize: 24, maxPerRepo: 4 });
-
-  const tagCounts = new Map();
-  for (const s of items) for (const t of s.tags) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-  const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 28).map(([t, c]) => ({ tag: t, count: c }));
-
-  return { items: items.slice(offset, offset + limit), total: items.length, tags };
+function getSourceOverview() {
+  const health = new Map(getSourceHealth().map((h) => [h.source, h]));
+  const sched = getScheduleInfo();
+  const platforms = [
+    { key: "x", label: "X (Twitter)" },
+    { key: "reddit", label: "Reddit" },
+    { key: "github", label: "GitHub Issues & Topics" },
+    { key: "hackernews", label: "Hacker News" },
+    { key: "devto", label: "dev.to" },
+    { key: "v2ex", label: "V2EX" },
+    { key: "juejin", label: "掘金" },
+  ];
+  const postStats = db.prepare("SELECT platform, COUNT(*) AS posts, MAX(fetched_at) AS last_post_at FROM posts GROUP BY platform").all();
+  const postMap = new Map(postStats.map((r) => [r.platform, r]));
+  return {
+    ...sched,
+    dataUpdatedAt: db.prepare("SELECT MAX(updated_at) AS m FROM skills WHERE duplicate_of IS NULL").get()?.m || null,
+    sources: platforms.map((p) => {
+      const h = health.get(p.key) || {};
+      const ps = postMap.get(p.key) || {};
+      return {
+        key: p.key,
+        label: p.label,
+        lastSuccessAt: h.last_success_at || null,
+        lastAttemptAt: h.last_attempt_at || null,
+        lastCount: h.last_count || 0,
+        failCount: h.fail_count || 0,
+        consecutiveFailures: h.consecutive_failures || 0,
+        nextRetryAt: h.next_retry_at || null,
+        lastError: h.last_error || "",
+        lastPostAt: ps.last_post_at || null,
+        totalPosts: ps.posts || 0,
+        nextRunAt: sched.nextRunAt,
+      };
+    }),
+  };
 }
 
 function getCategoryCounts() {
@@ -203,9 +217,15 @@ async function handleApi(req, res, url, ctx) {
       })),
       lastRun: lastRun ? { startedAt: lastRun.started_at, finishedAt: lastRun.finished_at, status: lastRun.status, stats: JSON.parse(lastRun.stats || "{}") } : null,
       crawl: getCrawlStatus(),
+      schedule: getScheduleInfo(),
+      sourceOverview: getSourceOverview(),
       modelConfigured: !!config.kimiApiKey,
       adminEnabled: isAuthorizedAdmin(req, ip),
     });
+  }
+
+  if (req.method === "GET" && p === "/api/sources") {
+    return sendJson(res, 200, getSourceOverview());
   }
 
   if (req.method === "GET" && p === "/api/skills") {
@@ -232,7 +252,7 @@ async function handleApi(req, res, url, ctx) {
     const relatedRows = db.prepare("SELECT * FROM skills WHERE category = ? AND id != ? AND duplicate_of IS NULL ORDER BY stars DESC LIMIT 6").all(row.category, row.id);
     const uv = getUserVotes(stableIpHash)[row.id] || { up: 0, save: 0 };
     return sendJson(res, 200, {
-      skill: { ...decorated, skillMd: row.skill_md, myVotes: uv },
+      skill: { ...decorated, skillMd: row.skill_md, capabilities: decorated.capabilities, myVotes: uv },
       mentions,
       related: decorateSkills(relatedRows),
     });
@@ -248,14 +268,15 @@ async function handleApi(req, res, url, ctx) {
   }
 
   if (req.method === "POST" && p === "/api/search") {
-    const rl = rateLimit(ip, "search", { capacity: 8, refillPerSec: 0.12 });
-    if (!rl.ok) return sendJson(res, 429, { error: `AI 检索请求过于频繁，请约 ${rl.retryAfter} 秒后重试，或使用下方关键词过滤`, retryAfter: rl.retryAfter }, { "retry-after": String(rl.retryAfter) });
     const body = await readBody(req);
     const query = cleanUntrustedText(body.query || "", 200);
     if (!query) return sendJson(res, 400, { error: "请输入检索需求（2-200 字）" });
     if (query.length < 2) return sendJson(res, 400, { error: "检索词太短，请输入至少 2 个字" });
-    if (!checkDailySearchQuota(ipHash)) {
-      return sendJson(res, 429, { error: "你今日的 AI 检索次数已达上限，请改用名称过滤或明日再来", quotaExceeded: true });
+    const wantsAi = body.ai === true;
+    const rl = rateLimit(ip, "search", { capacity: 8, refillPerSec: 0.12 });
+    if (!rl.ok) return sendJson(res, 429, { error: `检索请求过于频繁，请约 ${rl.retryAfter} 秒后重试`, retryAfter: rl.retryAfter }, { "retry-after": String(rl.retryAfter) });
+    if (wantsAi && !checkDailySearchQuota(ipHash)) {
+      return sendJson(res, 429, { error: "你今日的 AI 深度检索次数已达上限，可直接使用零 Token 本地检索或明日再来", quotaExceeded: true });
     }
 
     const timeoutMs = 36000;
@@ -268,9 +289,9 @@ async function handleApi(req, res, url, ctx) {
 
     let result;
     try {
-      result = await naturalSearch(query, { forceRerank: true, signal: searchAbortController.signal });
+      result = await naturalSearch(query, { forceRerank: wantsAi, signal: searchAbortController.signal });
     } catch (e) {
-      result = await naturalSearch(query, { forceRerank: false, skipCache: true });
+      result = await naturalSearch(query, { forceRerank: false, skipCache: true, signal: searchAbortController.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -281,10 +302,13 @@ async function handleApi(req, res, url, ctx) {
       ...view,
       mode: result.mode,
       llmApplied: result.llmApplied,
+      aiRequested: wantsAi,
       fromCache: !!result.fromCache,
       queryInfo: result.queryInfo,
       searchedCount: result.searchedCount,
       cacheKey,
+      notes: result.notes || [],
+      stages: result.stages || null,
       items: view.items.map((s) => ({ ...s, votes: votes[s.id] || s.votes || { up: 0, save: 0 } })),
     });
   }
@@ -375,7 +399,8 @@ async function handleApi(req, res, url, ctx) {
   return sendJson(res, 404, { error: "Not found" });
 }
 
-const server = http.createServer(async (req, res) => {
+export function createAppServer() {
+  const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
     if (url.pathname.startsWith("/api/")) {
@@ -428,25 +453,17 @@ const server = http.createServer(async (req, res) => {
     }
     if (!e.status || e.status >= 500) console.error("Server error:", e.code || e.name || "Error", e.message);
   }
-});
+  });
 
-function nextCronOccurrence(cronExpr) {
-  const parts = cronExpr.trim().split(/\s+/);
-  const min = Number(parts[0] || 20);
-  const hour = Number(parts[1] || 3);
-  if (Number.isNaN(min) || Number.isNaN(hour)) return null;
-  const now = new Date();
-  const next = new Date(now);
-  next.setSeconds(0, 0);
-  next.setMinutes(min);
-  next.setHours(hour);
-  if (next <= now) next.setDate(next.getDate() + 1);
-  return next;
+  return server;
 }
 
-function scheduleDailyCrawl() {
+export function scheduleCrawl() {
   const next = nextCronOccurrence(config.crawlCron);
-  if (!next) return;
+  if (!next) {
+    console.error(`Invalid CRAWL_CRON "${config.crawlCron}"; built-in scheduler disabled.`);
+    return null;
+  }
   const delay = Math.min(next.getTime() - Date.now(), 2 ** 31 - 1);
   setTimeout(async () => {
     if (!crawlState.running) {
@@ -456,11 +473,27 @@ function scheduleDailyCrawl() {
         console.error("Scheduled crawl error:", e.message);
       }
     }
-    scheduleDailyCrawl();
+    scheduleCrawl();
   }, delay).unref();
+  return next;
 }
 
-server.listen(config.port, config.host, () => {
-  console.log(`skills-catch listening on http://${config.host}:${config.port}`);
-  scheduleDailyCrawl();
-});
+export function startServer({ port = config.port, host = config.host } = {}) {
+  const server = createAppServer();
+  server.listen(port, host, () => {
+    console.log(`skills-catch listening on http://${host}:${server.address().port}`);
+    scheduleCrawl();
+    const startupPruneTimer = setTimeout(() => {
+      try { pruneOldData(); } catch {}
+    }, 15_000);
+    startupPruneTimer.unref();
+    const cleanupTimer = setInterval(() => {
+      try { pruneOldData(); } catch {}
+    }, 6 * 3600 * 1000);
+    cleanupTimer.unref();
+  });
+  return server;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) startServer();
