@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config, ROOT } from "./env.mjs";
-import db, { getStats, rowToSkill, getMentionsForSkill, getVotesMap, getUserVotes, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData } from "./db.mjs";
+import db, { getStats, rowToSkill, getMentionsForSkill, getVotesMap, getUserVotes, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData, getTaskBacklogStats, getLlmBudgetSnapshot, listSkillsForSearch } from "./db.mjs";
 import { CATEGORIES } from "./categories.mjs";
-import { naturalSearch, applySearchQuery } from "./search.mjs";
+import { naturalSearch, applySearchQuery, queryFullSearchResults, getSearchIndex } from "./search.mjs";
 import { runPipeline, crawlState, cancelPipeline } from "./pipeline.mjs";
 import { nextCronOccurrence } from "./cron.mjs";
 import {
@@ -20,6 +20,7 @@ const MIME = {
   ".html": "text/html; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -121,6 +122,7 @@ function getSourceOverview() {
   return {
     ...sched,
     dataUpdatedAt: db.prepare("SELECT MAX(updated_at) AS m FROM skills WHERE duplicate_of IS NULL").get()?.m || null,
+    backlog: getTaskBacklogStats(),
     sources: platforms.map((p) => {
       const h = health.get(p.key) || {};
       const ps = postMap.get(p.key) || {};
@@ -219,6 +221,8 @@ async function handleApi(req, res, url, ctx) {
       crawl: getCrawlStatus(),
       schedule: getScheduleInfo(),
       sourceOverview: getSourceOverview(),
+      llmBudget: getLlmBudgetSnapshot(config.searchLlmDailyBudget, Number(process.env.CRAWL_LLM_DAILY_BUDGET || 20000)),
+      backlog: getTaskBacklogStats(),
       modelConfigured: !!config.kimiApiKey,
       adminEnabled: isAuthorizedAdmin(req, ip),
     });
@@ -263,8 +267,22 @@ async function handleApi(req, res, url, ctx) {
     if (!/^[a-f0-9]{40}$/.test(cacheKey)) return sendJson(res, 400, { error: "无效的查询标识" });
     const result = getCachedSearch(cacheKey);
     if (!result) return sendJson(res, 404, { error: "缓存已过期，请重新检索" });
-    const view = applySearchQuery(result, Object.fromEntries(url.searchParams.entries()));
-    return sendJson(res, 200, { ...view, mode: result.mode, llmApplied: result.llmApplied, queryInfo: result.queryInfo, searchedCount: result.searchedCount, fromCache: result.fromCache });
+    const params = Object.fromEntries(url.searchParams.entries());
+    const view = result._query
+      ? queryFullSearchResults(result._query, params, { sharedResult: result })
+      : applySearchQuery(result, params);
+    return sendJson(res, 200, {
+      ...view,
+      mode: result.mode,
+      llmApplied: result.llmApplied,
+      fallbackReason: result.fallbackReason || null,
+      queryInfo: result.queryInfo,
+      searchedCount: result.searchedCount,
+      cacheKey,
+      stages: result.stages || null,
+      notes: result.notes || [],
+      fromCache: true,
+    });
   }
 
   if (req.method === "POST" && p === "/api/search") {
@@ -289,19 +307,22 @@ async function handleApi(req, res, url, ctx) {
 
     let result;
     try {
-      result = await naturalSearch(query, { forceRerank: wantsAi, signal: searchAbortController.signal });
+      result = await naturalSearch(query, { forceRerank: wantsAi, filters: body.filters || {}, signal: searchAbortController.signal });
     } catch (e) {
-      result = await naturalSearch(query, { forceRerank: false, skipCache: true, signal: searchAbortController.signal });
+      result = await naturalSearch(query, { forceRerank: false, filters: body.filters || {}, skipCache: true, signal: searchAbortController.signal });
+      result.fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded" : "error";
     } finally {
       clearTimeout(timer);
     }
-    const view = applySearchQuery(result, { ...(body.filters || {}), limit: 48 });
+    const f = body.filters || {};
+    const view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0 }, { sharedResult: result });
     const votes = getVotesMap();
     const cacheKey = result.cacheKey;
     return sendJson(res, 200, {
       ...view,
       mode: result.mode,
       llmApplied: result.llmApplied,
+      fallbackReason: result.fallbackReason || null,
       aiRequested: wantsAi,
       fromCache: !!result.fromCache,
       queryInfo: result.queryInfo,
@@ -483,6 +504,10 @@ export function startServer({ port = config.port, host = config.host } = {}) {
   server.listen(port, host, () => {
     console.log(`skills-catch listening on http://${host}:${server.address().port}`);
     scheduleCrawl();
+    const warmSearchTimer = setTimeout(() => {
+      try { getSearchIndex(listSkillsForSearch()); } catch {}
+    }, 800);
+    warmSearchTimer.unref();
     const startupPruneTimer = setTimeout(() => {
       try { pruneOldData(); } catch {}
     }, 15_000);

@@ -45,6 +45,33 @@ test.after(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+test("switching KIMI_BASE_URL isolates receipt identity and never reuses old provider result", async () => {
+  calls.length = 0;
+  handlers.length = 0;
+  const origUrl = config.kimiBaseUrl;
+  try {
+    config.kimiBaseUrl = origUrl.replace(/\/v1$/, "/v1-provider-a");
+    const a1 = await chatText("system endpoint isolation", "user endpoint isolation", { lane: "crawl", maxTokens: 64, receipt: true });
+    assert.equal(calls.length, 1);
+    assert.equal(typeof a1, "string");
+    const a2 = await chatText("system endpoint isolation", "user endpoint isolation", { lane: "crawl", maxTokens: 64, receipt: true });
+    assert.equal(calls.length, 1, "same baseUrl reuses receipt");
+    assert.equal(a2, a1);
+
+    config.kimiBaseUrl = origUrl.replace(/\/v1$/, "/v1-provider-b");
+    const b1 = await chatText("system endpoint isolation", "user endpoint isolation", { lane: "crawl", maxTokens: 64, receipt: true });
+    assert.equal(calls.length, 2, "different baseUrl must dispatch new HTTP request");
+    assert.equal(typeof b1, "string");
+
+    config.kimiBaseUrl = origUrl.replace(/\/v1$/, "/v1-provider-a");
+    const a3 = await chatText("system endpoint isolation", "user endpoint isolation", { lane: "crawl", maxTokens: 64, receipt: true });
+    assert.equal(calls.length, 2, "switching back hits original endpoint receipt");
+    assert.equal(a3, a1);
+  } finally {
+    config.kimiBaseUrl = origUrl;
+  }
+});
+
 const budgetCalls = () => {
   const day = new Date().toISOString().slice(0, 10) + ":crawl";
   return db.prepare("SELECT COALESCE(calls,0) AS c FROM llm_usage WHERE day = ?").get(day)?.c || 0;

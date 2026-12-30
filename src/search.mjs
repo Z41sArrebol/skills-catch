@@ -5,15 +5,16 @@ import {
 } from "./db.mjs";
 import { chatJson } from "./kimi.mjs";
 import { cleanUntrustedText, wrapUntrustedPayload } from "./security.mjs";
+import { config } from "./env.mjs";
 import {
   computeTrustScore, computeSocialScore, computeMaintainScore, computeQualityScore,
   computeCompositeScore, sortScoredSkills, diversifyByRepo, SCORING_VERSION,
 } from "./scoring.mjs";
 import {
   LOCAL_INDEX_VERSION, buildSkillProfile, LocalHybridIndex, runLocalSearchCore,
-  rankByRelevanceBands,
+  rankByRelevanceBands, matchesRecallFilters,
 } from "./local-search.mjs";
-import { extractCapabilities } from "./capabilities.mjs";
+import { extractCapabilities, CAPABILITIES_VERSION } from "./capabilities.mjs";
 
 const RERANK_SYSTEM = `你是技能包相关性盲评员。只评估每个候选技能对用户需求的「语义相关度」，不评估是否入选，不比较排名，不要写任何理由或解释。
 评分标尺（0-100 的整数绝对分）：
@@ -38,6 +39,45 @@ function normalizeQuery(q) {
   return String(q || "").toLowerCase().replace(/\s+/g, " ").trim();
 }
 
+function normalizeFilters(filters = {}) {
+  const f = filters || {};
+  const out = {};
+  for (const k of ["category", "platform", "runtime"]) if (f[k]) out[k] = String(f[k]).slice(0, 40);
+  for (const k of ["minStars", "minScore"]) {
+    const n = Math.max(0, Number(f[k]) || 0);
+    if (n) out[k] = n;
+  }
+  if (f.safeDeps === true || f.safeDeps === "1") out.safeDeps = true;
+  const kw = String(f.keyword || f.q || "").trim().toLowerCase().slice(0, 80);
+  if (kw) out.keyword = kw;
+  return out;
+}
+
+const isOfflineSafeRow = (row, caps) => {
+  if (caps && typeof caps.offlineSafe === "boolean") return caps.offlineSafe;
+  return !(safeJsonArr(row.deps) || []).some((d) => /API Key|联网/i.test(d));
+};
+
+function safeJsonArr(v) {
+  try { const x = JSON.parse(v || "[]"); return Array.isArray(x) ? x : []; } catch { return []; }
+}
+
+function rowPassesHardFilters(row, filters, platforms, caps) {
+  const f = filters || {};
+  if (f.category && row.category !== f.category) return false;
+  if (f.runtime && row.runtime !== f.runtime) return false;
+  if (f.minStars && (row.stars || 0) < Number(f.minStars)) return false;
+  if (f.platform && !(platforms || []).includes(f.platform)) return false;
+  if ((f.safeDeps === true || f.safeDeps === "1") && !isOfflineSafeRow(row, caps)) return false;
+  const kw = String(f.keyword || f.q || "").trim().toLowerCase();
+  if (kw) {
+    const toks = kw.split(/\s+/).filter(Boolean);
+    const hay = `${row.name} ${row.summary} ${row.tags || ""} ${row.needs || ""} ${row.repo} ${String(row.skill_md || "").slice(0, 32000)}`.toLowerCase();
+    if (!toks.every((t) => hay.includes(t))) return false;
+  }
+  return true;
+}
+
 function buildScores(row, social, votesUp, relScore) {
   const parts = {
     relevance: Math.round(Math.max(0, Math.min(100, relScore))),
@@ -53,7 +93,10 @@ function buildScores(row, social, votesUp, relScore) {
 // Distinguishes "checked against SKILL.md" vs "metadata only" and lists concrete capability tags.
 export function computeCapabilities(row) {
   if (row.capabilities_json) {
-    try { return JSON.parse(row.capabilities_json); } catch {}
+    try {
+      const cached = JSON.parse(row.capabilities_json);
+      if (cached && cached.v === CAPABILITIES_VERSION) return cached;
+    } catch {}
   }
   let deps = [];
   try { deps = JSON.parse(row.deps || "[]"); } catch {}
@@ -132,6 +175,170 @@ export function runLocalSearchOnSnapshot(query, snapshotRows, sharedIndex = null
   return { mode: "local", llmApplied: false, items: core.items, stages: { corpus: rows.length, recalled: core.items.length, returned: core.items.length } };
 }
 
+export function computeFacets(list) {
+  const cats = {}, plats = {}, rts = { prompt: 0, hybrid: 0, script: 0 };
+  for (const s of list) {
+    cats[s.category] = (cats[s.category] || 0) + 1;
+    for (const p of (s.platforms || [])) plats[p] = (plats[p] || 0) + 1;
+    if (rts[s.runtime] !== undefined) rts[s.runtime]++;
+  }
+  return { categories: cats, platforms: plats, runtimes: rts };
+}
+
+export function sortSearchItems(items, sort = "composite", mode = "local") {
+  const mapped = items.map((s) => ({ ...s, scores: s.scores || { total: s.matchScore || 0, relevance: 0, social: 0 } }));
+  const ranked = (sort === "composite" || sort === "hot") && mode === "local"
+    ? [...mapped].sort((a, b) => (b.scores.total - a.scores.total) || (b.scores.relevance - a.scores.relevance))
+    : sortScoredSkills(mapped, sort === "hot" ? "composite" : sort);
+  return sort === "composite" ? diversifyByRepo(ranked, { topN: ranked.length, maxPerRepo: 2 }) : ranked;
+}
+
+// Full-corpus local recall with filters applied BEFORE candidate truncation, then
+// paginated across ALL matching skills (not just the first 48). Zero LLM calls.
+// Heavy row decoration only runs for the requested page slice.
+export function queryFullSearchResults(query, params = {}, { sharedResult = null } = {}) {
+  const q = cleanUntrustedText(query || sharedResult?._query || "", 200);
+  if (!q) return { items: [], total: 0, facets: { categories: {}, platforms: {}, runtimes: {} }, poolSize: 0 };
+  const filters = normalizeFilters({
+    category: params.category,
+    platform: params.platform,
+    runtime: params.runtime,
+    minStars: params.minStars,
+    minScore: params.minScore,
+    safeDeps: params.safeDeps === true || params.safeDeps === "1",
+    keyword: params.keyword || params.kw || params.q || "",
+  });
+  const offset = Math.max(0, parseInt(params.offset || "0", 10) || 0);
+  const limit = Math.min(60, Math.max(1, parseInt(params.limit || "24", 10) || 24));
+  const sort = String(params.sort || "hot");
+
+  const allRows = listSkillsForSearch();
+  const socialCache = getSkillSocialMetrics();
+  const votesMap = getVotesMap();
+  const index = getSearchIndex(allRows);
+  const rowById = new Map(allRows.map((r) => [r.id, r]));
+  const aiScoreById = new Map();
+  if (sharedResult?.items) {
+    for (const it of sharedResult.items) if (it.scores) aiScoreById.set(it.id, { item: it, scores: it.scores });
+  }
+
+  const capsMemo = new Map();
+  const tagsMemo = new Map();
+  const capsOf = (row) => {
+    if (!capsMemo.has(row.id)) capsMemo.set(row.id, computeCapabilities(row));
+    return capsMemo.get(row.id);
+  };
+  const tagsOf = (v) => {
+    if (!tagsMemo.has(v)) tagsMemo.set(v, safeJsonArr(v));
+    return tagsMemo.get(v);
+  };
+
+  const decorate = (row, rel100, reason) => {
+    const prev = aiScoreById.get(row.id);
+    if (prev && (sharedResult?.mode === "ai" || prev.scores?.llm)) {
+      return { ...prev.item, reason: prev.item.reason || reason, _aiRanked: true };
+    }
+    const sRaw = socialCache.map.get(row.id) || {};
+    const scores = buildScores(row, sRaw, votesMap[row.id]?.up || 0, rel100);
+    const strength = rel100 >= 78 ? "high" : rel100 >= 58 ? "medium" : "weak";
+    return {
+      id: row.id,
+      repo: row.repo,
+      name: row.name,
+      summary: row.summary,
+      category: row.category,
+      runtime: row.runtime,
+      stars: row.stars || 0,
+      pushedAt: row.pushed_at,
+      mentionsCount: sRaw.mentionsCount || 0,
+      platforms: socialCache.platforms.get(row.id) || [],
+      deps: tagsOf(row.deps),
+      tags: tagsOf(row.tags),
+      needs: tagsOf(row.needs),
+      capabilities: capsOf(row),
+      scores,
+      matchScore: scores.total,
+      matchStrength: strength,
+      reason,
+      _row: row,
+      _rel100: rel100,
+    };
+  };
+
+  const recallFilters = { ...filters, minScore: 0 };
+  const core = runLocalSearchCore(q, allRows, decorate, {
+    index,
+    diversifyByRepo: null,
+    minRel: 0.14,
+    candidateLimit: 100000,
+    poolLimit: 100000,
+    filters: recallFilters,
+    backfill: true,
+  });
+  // Adaptive relevance floor: relative to the best candidate's relevance so broad
+  // multi-word queries don't accumulate hundreds of one-token loose matches.
+  const rawStrong = core.strongItems || [];
+  const topRel100 = rawStrong[0]?.scores?.relevance || 0;
+  const relFloor = Math.max(20, Math.min(40, Math.round(topRel100 * 0.42)));
+  let matched = rawStrong.filter((s) => (s.scores?.relevance || 0) >= relFloor);
+  if (filters.minScore) {
+    matched = matched.filter((s) => (s.scores?.total || 0) >= Number(filters.minScore));
+  }
+  const passesExtra = (s, f) => {
+    if (f.minScore && (s.scores?.total || 0) < Number(f.minScore)) return false;
+    if (f.keyword) {
+      const row = rowById.get(s.id);
+      const bodyLower = index.byId.get(s.id)?.bodyText?.toLowerCase() || "";
+      const hay = `${s.name} ${s.summary} ${(s.tags || []).join(" ")} ${(s.needs || []).join(" ")} ${s.repo} ${bodyLower}`.toLowerCase();
+      const toks = String(f.keyword).split(/\s+/).filter(Boolean);
+      if (!toks.every((t) => hay.includes(t))) return false;
+    }
+    return true;
+  };
+  const filterFor = (f) => (s) => {
+    const row = rowById.get(s.id);
+    if (!row) return false;
+    return rowPassesHardFilters(row, { ...f, keyword: "" }, s.platforms, s.capabilities) && passesExtra(s, f);
+  };
+  const baseFiltered = matched.filter(filterFor(filters));
+  const facetCounts = (skip) => {
+    const f = { ...filters };
+    delete f[skip];
+    return computeFacets(matched.filter(filterFor(f)));
+  };
+
+  const finalMatched = baseFiltered;
+  const sorted = sort === "hot" && sharedResult?.mode === "ai"
+    ? [
+        ...finalMatched.filter((s) => s._aiRanked).sort((a, b) => (b.scores?.total || 0) - (a.scores?.total || 0) || (b.scores?.relevance || 0) - (a.scores?.relevance || 0)),
+        ...sortSearchItems(finalMatched.filter((s) => !s._aiRanked), "hot", "local"),
+      ]
+    : sortSearchItems(finalMatched, sort, sharedResult?.mode || "local");
+  const page = sorted.slice(offset, offset + limit).map((s) => {
+    const row = rowById.get(s.id);
+    const full = row
+      ? buildCandidateRow(row, socialCache.map, votesMap, socialCache.platforms, s.scores.relevance, s.reason, s.matchStrength)
+      : s;
+    const out = { ...full, ...s, scores: s.scores, matchStrength: s.matchStrength, reason: s.reason };
+    delete out._row;
+    delete out._rel100;
+    delete out._aiRanked;
+    return out;
+  });
+  return {
+    items: page,
+    total: sorted.length,
+    facets: {
+      categories: facetCounts("category").categories,
+      platforms: facetCounts("platform").platforms,
+      runtimes: facetCounts("runtime").runtimes,
+    },
+    poolSize: sorted.length,
+    offset,
+    limit,
+  };
+}
+
 export async function naturalSearch(query, options = {}) {
   const q = cleanUntrustedText(query, 200);
   if (!q) {
@@ -142,9 +349,10 @@ export async function naturalSearch(query, options = {}) {
   }
 
   const useLlm = options.forceRerank === true;
+  const filters = normalizeFilters(options.filters);
   const epoch = getIndexEpoch();
   const cacheKey = crypto.createHash("sha1")
-    .update(`${normalizeQuery(q)}|${useLlm ? "llm" : "local"}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}`)
+    .update(`${normalizeQuery(q)}|${useLlm ? "llm" : "local"}|${JSON.stringify(filters)}|${config.kimiBaseUrl}|${config.kimiModel}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}`)
     .digest("hex");
   if (!options.skipCache) {
     const cached = getCachedSearch(cacheKey);
@@ -160,97 +368,131 @@ export async function naturalSearch(query, options = {}) {
 
   const decorate = (row, rel100, reason) => buildCandidateRow(row, socialMap, votesMap, socialPlats, rel100, reason);
   const index = options.index || getSearchIndex(allRows);
+  // Pull a generous filtered candidate pool from the full corpus before any slicing.
+  const recallPoolLimit = useLlm ? 90 : 120;
   const core = runLocalSearchCore(q, allRows, decorate, {
     index,
     diversifyByRepo,
-    candidateLimit: useLlm ? 44 : 48,
+    candidateLimit: useLlm ? 72 : 60,
+    poolLimit: recallPoolLimit,
+    filters,
+    backfill: true,
   });
   const recallCount = core.items.length;
   let pool = core.items;
   let mode = "local";
   let llmApplied = false;
+  let fallbackReason = null;
   const queryInfo = core.intent;
+  queryInfo.category = filters.category || null;
+
+  const rowById = new Map(allRows.map((r) => [r.id, r]));
+  const rowPasses = (item) => {
+    const row = rowById.get(item.id);
+    if (!row) return false;
+    if (filters.minScore && (item.scores?.total || 0) < Number(filters.minScore)) return false;
+    return rowPassesHardFilters(row, filters, item.platforms || socialPlats.get(item.id) || [], item.capabilities);
+  };
 
   if (useLlm && core.items.length) {
     try {
-      const topCandidates = core.items.slice(0, 36);
-      const rowById = new Map(allRows.map((r) => [r.id, r]));
-      const payload = {
-        query: q,
-        intent: { must: queryInfo.must, exclude: queryInfo.exclude },
-        candidates: topCandidates.map((s) => ({
-          id: s.id,
-          name: cleanUntrustedText(s.name, 50),
-          summary: cleanUntrustedText(s.summary, 120),
-          tags: (s.tags || []).slice(0, 4).map((t) => cleanUntrustedText(t, 16)),
-          needs: (s.needs || []).slice(0, 2).map((n) => cleanUntrustedText(n, 30)),
-        })),
-      };
-      const raw = await chatJson(RERANK_SYSTEM, wrapUntrustedPayload(payload), {
-        lane: "search",
-        maxTokens: 1500,
-        timeoutMs: 18000,
-        reasoningEffort: "low",
-        maxAttempts: 1,
-        receipt: true,
-        signal: options.signal,
-      });
-      const res = Array.isArray(raw) ? { scores: raw } : raw;
-      const allowed = new Map(topCandidates.map((s) => [s.id, s]));
-      const seen = new Set();
       const llmMap = new Map();
-      for (const p of (Array.isArray(res?.scores) ? res.scores : []).slice(0, 60)) {
-        const id = String(p?.id || "");
-        if (!allowed.has(id) || seen.has(id)) continue;
-        seen.add(id);
-        const rel = Number(p.rel);
-        if (Number.isFinite(rel)) llmMap.set(id, Math.max(0, Math.min(100, rel)));
+      // Two-stage candidate batches: top 36 first, then next 24 when the pool is large enough.
+      const batches = [core.items.slice(0, 36)];
+      if (core.items.length > 36) batches.push(core.items.slice(36, 60));
+      for (let b = 0; b < batches.length; b++) {
+        if (options.signal?.aborted) throw Object.assign(new Error("aborted"), { code: "ABORTED" });
+        const batch = batches[b];
+        const payload = {
+          query: q,
+          intent: { must: queryInfo.must, exclude: queryInfo.exclude },
+          candidates: batch.map((s) => ({
+            id: s.id,
+            name: cleanUntrustedText(s.name, 50),
+            summary: cleanUntrustedText(s.summary, 120),
+            tags: (s.tags || []).slice(0, 4).map((t) => cleanUntrustedText(t, 16)),
+            needs: (s.needs || []).slice(0, 2).map((n) => cleanUntrustedText(n, 30)),
+            ...(s.bodyMatch ? { bodyEvidence: cleanUntrustedText(s.bodyMatch.excerpt, 110) } : {}),
+          })),
+        };
+        const raw = await chatJson(RERANK_SYSTEM, wrapUntrustedPayload(payload), {
+          lane: "search",
+          maxTokens: 1500,
+          timeoutMs: 18000,
+          reasoningEffort: "low",
+          maxAttempts: 1,
+          receipt: true,
+          signal: options.signal,
+        });
+        const res = Array.isArray(raw) ? { scores: raw } : raw;
+        const allowed = new Map(batch.map((s) => [s.id, s]));
+        for (const p of (Array.isArray(res?.scores) ? res.scores : []).slice(0, 40)) {
+          const id = String(p?.id || "");
+          if (!allowed.has(id) || llmMap.has(id)) continue;
+          const rel = Number(p.rel);
+          if (Number.isFinite(rel)) llmMap.set(id, Math.max(0, Math.min(100, rel)));
+        }
       }
-      if (llmMap.size >= Math.min(5, topCandidates.length)) {
+      if (llmMap.size >= Math.min(5, Math.min(36, core.items.length))) {
         llmApplied = true;
         mode = "ai";
         const reranked = [];
         for (const item of pool) {
           const row = rowById.get(item.id);
           const lr = llmMap.get(item.id);
-          if (lr === undefined || lr < 35) continue;
+          if (lr === undefined || lr < 35 || !rowPasses(item)) continue;
           const relScore = Math.round(lr * 0.8 + item.scores.relevance * 0.2);
-          reranked.push(buildCandidateRow(row, socialMap, votesMap, socialPlats, relScore, item.reason));
+          const rebuilt = buildCandidateRow(row, socialMap, votesMap, socialPlats, relScore, item.reason, item.matchStrength);
+          rebuilt.matchedTerms = item.matchedTerms;
+          rebuilt.bodyMatch = item.bodyMatch;
+          rebuilt.unmetConstraints = item.unmetConstraints;
+          reranked.push(rebuilt);
         }
         reranked.sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
-        pool = diversifyByRepo(reranked, { topN: 48, maxPerRepo: 2 });
+        pool = diversifyByRepo(reranked, { topN: 90, maxPerRepo: 2 });
       }
-    } catch {
+    } catch (e) {
       llmApplied = false;
       mode = "local";
+      fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded"
+        : (e?.code === "CIRCUIT_OPEN" ? "circuit_open" : (e?.code === "ABORTED" ? "aborted" : "llm_unavailable"));
+      pool = pool.filter(rowPasses);
     }
   }
 
   const notes = [];
   if (core.intent.exclude?.length) notes.push(`已排除：${core.intent.exclude.join("、")}`);
+  if (filters.keyword || Object.keys(filters).length) notes.push("筛选条件已前置到全量召回");
+  const poolBeforeMetaFilter = pool;
+  pool = poolBeforeMetaFilter.filter(rowPasses);
   const finalConfidence = pool.length ? (pool[0].matchStrength || core.confidence) : "none";
   const stages = {
     corpus: searchedCount,
-    recalled: recallCount,
+    recalled: core.totalMatched ?? recallCount,
     afterFilter: pool.length,
     reranked: llmApplied ? pool.length : 0,
     returned: pool.length,
   };
 
+  // Cache a bounded page-1 candidate list; cross-pool pagination reuses the in-memory index.
+  const cachedItems = pool.slice(0, 120);
   const result = {
     mode,
     llmApplied,
+    ...(fallbackReason ? { fallbackReason } : {}),
     confidence: finalConfidence,
     queryInfo: { ...queryInfo, category: queryInfo.category || null },
     searchedCount,
-    poolSize: pool.length,
-    items: pool,
+    poolSize: (core.totalMatched ?? pool.length),
+    items: cachedItems,
+    _query: q,
     cacheKey,
     stages,
     notes,
   };
   if (pool.length && options.cache !== false) {
-    setCachedSearch(cacheKey, result, llmApplied ? 30 * 60 * 1000 : 15 * 60 * 1000);
+    const { _query, ...persistable } = result;
+    setCachedSearch(cacheKey, { ...persistable, _query: q }, llmApplied ? 30 * 60 * 1000 : 15 * 60 * 1000);
   }
   return result;
 }
@@ -298,7 +540,7 @@ export function applySearchQuery(result, params = {}) {
     if (keyword) {
       const toks = keyword.split(/\s+/).filter(Boolean);
       r = r.filter((s) => {
-        const hay = `${s.name} ${s.summary} ${(s.tags || []).join(" ")} ${(s.needs || []).join(" ")}`.toLowerCase();
+        const hay = `${s.name} ${s.summary} ${(s.tags || []).join(" ")} ${(s.needs || []).join(" ")} ${s.bodyMatch?.excerpt || ""} ${s._bodyText || ""}`.toLowerCase();
         return toks.every((t) => hay.includes(t));
       });
     }

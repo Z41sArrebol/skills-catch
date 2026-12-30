@@ -1,7 +1,35 @@
 // Pure local hybrid retrieval: domain concepts + non-overlapping weighted BM25 + capability/format/constraint gates.
 // Deterministic and zero-token by construction. Profiles are cached in SQLite and invalidated by index_epoch.
 
-export const LOCAL_INDEX_VERSION = "local-hybrid-v10.2";
+import { extractBodySections } from "./skill-sections.mjs";
+import { redactPersonalInfo } from "./capabilities.mjs";
+
+export const LOCAL_INDEX_VERSION = "local-hybrid-v11.3-body";
+
+// Only lines explicitly denying format support count as negation, e.g. "不支持 PDF"
+// or "does not support xlsx". Never matches words like "whenever" or generic warnings
+// such as "never share option objects", and never triggers on a mere substring of pptx.
+const NEGATED_FORMAT_LINE = /(?:不支持|不支持导出|不支持读取|无法处理|不能处理|不可读取|不支持导入)\s*(?:导出|读取|处理|解析|为|成)?|(?:does\s+not|do\s+not|can't|cannot)\s+support|(?:not|unsupported)\s+(?:input\s+|output\s+)?formats?\b|\bunsupported\b/i;
+
+function lineNegatesFormat(line, terms) {
+  if (!NEGATED_FORMAT_LINE.test(line)) return false;
+  for (const t of terms) {
+    const lt = t.toLowerCase();
+    let from = 0;
+    while (from < line.length) {
+      const pos = line.indexOf(lt, from);
+      if (pos === -1) break;
+      const before = pos > 0 ? line[pos - 1] : " ";
+      const after = pos + lt.length < line.length ? line[pos + lt.length] : " ";
+      if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
+        const ctx = line.slice(Math.max(0, pos - 24), Math.min(line.length, pos + lt.length + 24));
+        if (/不支持|无法处理|不能处理|不可读取|不支持导出|不支持读取|不支持导入|not support|unsupported/i.test(ctx)) return true;
+      }
+      from = pos + lt.length;
+    }
+  }
+  return false;
+}
 
 const FILE_FORMATS = {
   pdf: { terms: ["pdf", "pdfplumber", "pypdf"], label: "PDF", concept: "pdf" },
@@ -37,7 +65,7 @@ const CONCEPT_GROUPS = [
   ["highlight", ["标红", "颜色标记", "异常标记", "高亮", "标色", "背景色", "填充色", "标记重复"]],
   ["tdd", ["tdd", "测试驱动", "测试先行", "红绿重构"]],
   ["test_qa", ["测试", "单元测试", "test", "qa", "测试用例", "回归测试", "自动化测试"]],
-  ["code_review", ["代码审查", "代码评审", "review", "审代码", "审查代码", "评审代码", "代码改动审查", "代码 review", "代码审计", "审查一下代码", "代码有没有 bug", "代码缺陷"]],
+  ["code_review", ["代码审查", "代码评审", "review", "审代码", "审查代码", "评审代码", "代码改动审查", "代码 review", "代码审计", "审查一下代码", "代码有没有 bug", "代码缺陷", "坏味道", "异味", "potential bug", "潜在 bug", "检查代码问题"]],
   ["security", ["安全", "漏洞", "security", "vulnerability", "渗透", "越权", "sql注入", "xss", "cve", "vuln", "安全审查"]],
   ["security_hardening", ["安全加固", "权限加固", "凭证安全", "hardening", "凭证边界"]],
   ["git_merge", ["合并分支", "提 pr", "创建 pr", "建 pr", "pull request", "merge branch", "分支收尾", "收尾分支"]],
@@ -66,7 +94,7 @@ const CONCEPT_GROUPS = [
   ["design_brand", ["品牌色", "品牌规范", "配色方案", "配色和字体", "字体规范", "视觉规范", "主题配色", "品牌色和字体"]],
   ["translate", ["翻译", "译文", "translate"]],
   ["book", ["整本书", "一本书", "书籍", "小说全文", "一整本"]],
-  ["humanize", ["像人话", "去 ai", "ai 腔", "降ai", "人味", "自然表达", "去ai味"]],
+  ["humanize", ["像人话", "去 ai", "ai 腔", "降ai", "人味", "自然表达", "去ai味", "机器翻译腔", "翻译腔", "口语化", "机器腔", "生硬", "空话套话", "模板化句式", "ai 生成痕迹", "去ai痕迹"]],
   ["copywrite", ["文案", "营销文案", "营销文", "广告语", "卖点文案", "推广文案", "copywriting", "copywriter", "文案写作", "广告文案"]],
   ["tech_doc", ["技术文档", "技术方案", "设计文档", "方案文档", "规范文档", "提案", "技术写作", "文档协作", "需求文档", "产品需求文档", "需求说明文档", "说明文档", "prd", "status report"]],
   ["office_comms", ["周报", "内部通知", "公司通知", "通知文档", "内部沟通", "公司内部", "状态报告", "内部简报", "公文", "内部文档", "内部通讯", "internal comms", "company announcement", "newsletter"]],
@@ -79,6 +107,14 @@ const CONCEPT_GROUPS = [
   ["resume", ["简历", "面试", "求职", "jd"]],
   ["obsidian", ["obsidian", "笔记库", "双链笔记", "obsidian 笔记"]],
   ["html", ["html", "网页版", "网页幻灯片", "网页演示", "单文件网页"]],
+  ["poster", ["海报", "poster"]],
+  ["template_fill", ["模板", "套模板", "template", "template rendering"]],
+  ["latex", ["latex", ".tex", "tex 文件", "bibtex"]],
+  ["openapi_doc", ["openapi", "接口文档", "swagger", "api 文档"]],
+  ["mobile_test", ["移动端测试", "app 测试", "react native", "expo", "maestro", "ios 测试", "安卓测试"]],
+  ["rag_graph", ["知识图谱", "graphrag", "knowledge graph", "实体关系", "图谱"]],
+  ["design_tool_ops", ["墨刀", "modao", "设计稿读取", "图层", "画板", "design token"]],
+  ["web_automation_test", ["端到端测试", "e2e 测试", "e2e", "浏览器测试", "web 测试", "自动化测试网页"]],
 ];
 
 const CONCEPT_EN_ANCHORS = {
@@ -94,6 +130,8 @@ const CONCEPT_EN_ANCHORS = {
   book: ["book"], humanize: ["humanizer", "humanize"], copywrite: ["copywriting", "copywriter"], tech_doc: ["docs", "documentation"],
   seo: ["seo"], ai_seo: ["ai-seo", "geo"], paper: ["paper", "literature"], citation: ["citation"], diagram: ["diagram", "mermaid"],
   data_viz: ["chart", "visualization"], resume: ["resume", "cv"], obsidian: ["obsidian"], html: ["html"],
+  poster: ["poster"], template_fill: ["template"], latex: ["latex", ".tex"], openapi_doc: ["openapi", "swagger"],
+  mobile_test: ["mobile", "ios", "android"], rag_graph: ["graph", "rag"], design_tool_ops: ["layer", "canvas"],
 };
 
 const CONCEPT_LOOKUP = CONCEPT_GROUPS.map(([id, terms]) => ({
@@ -210,7 +248,16 @@ function lexiconTokenWeights(text) {
     }
   }
   // Pass 2: domain phrases on non-consumed spans
-  for (const term of DOMAIN_LEXICON) {
+  // Mark candidate lexicon indices by first character present in text (no sorting or
+  // array allocation per call), then walk DOMAIN_LEXICON in global longest-first order.
+  const presentInitials = new Set(lower);
+  const wanted = new Uint8Array(DOMAIN_LEXICON.length);
+  for (let ti = 0; ti < DOMAIN_LEXICON.length; ti++) {
+    if (presentInitials.has(DOMAIN_LEXICON[ti][0])) wanted[ti] = 1;
+  }
+  for (let ti = 0; ti < DOMAIN_LEXICON.length; ti++) {
+    if (!wanted[ti]) continue;
+    const term = DOMAIN_LEXICON[ti];
     const isLat = isLatinToken(term);
     let from = 0;
     while (from < lower.length) {
@@ -243,9 +290,9 @@ function lexiconTokenWeights(text) {
     add(sub, 0.85);
   }
   // Pass 3: only on leftover unconsumed CJK runs, never spanning a matched phrase boundary
-  let run = "";
-  const flush = () => {
-    const clean = run.split(STOP_SEG_SPLIT).filter((s) => s.length >= 2 && !GENERIC_STOP.has(s));
+  const flush = (text) => {
+    if (text.length < 2) return;
+    const clean = text.split(STOP_SEG_SPLIT).filter((s) => s.length >= 2 && !GENERIC_STOP.has(s));
     for (const seg of clean) {
       if (seg.length === 2) add(seg, 0.95);
       else if (seg.length <= 6) {
@@ -255,14 +302,18 @@ function lexiconTokenWeights(text) {
         for (let i = 0; i < seg.length - 1; i++) add(seg.slice(i, i + 2), 0.45);
       }
     }
-    run = "";
   };
-  for (let i = 0; i < lower.length; i++) {
-    if (consumed[i]) { flush(); continue; }
-    if (/[一-龥]/.test(lower[i])) run += lower[i];
-    else flush();
+  for (const m of lower.matchAll(/[一-龥]+/g)) {
+    const base = m.index;
+    const str = m[0];
+    let segStart = 0;
+    for (let i = 0; i <= str.length; i++) {
+      if (i === str.length || consumed[base + i]) {
+        if (i > segStart) flush(str.slice(segStart, i));
+        segStart = i + 1;
+      }
+    }
   }
-  flush();
   return out;
 }
 
@@ -281,16 +332,34 @@ function fieldTokens(text, mult = 1) {
 }
 
 function parseDirection(q) {
-  const re = /(?:把|将)?\s*([a-zA-Z0-9一-龥+.#]{1,12}?)\s*(?:转|转换|转为|做成|变成|生成|提取成|导出成|输出成|实现成|还原成|制作?成)\s*([a-zA-Z0-9一-龥+.#]{1,12})|从\s*([a-zA-Z0-9一-龥+.#]{1,12})\s*(?:中)?\s*(?:提取|导出|识别)/g;
+  const re = /(?:把|将)?\s*([a-zA-Z0-9一-龥+.#]{1,12}?)\s*(?:转|转换|转为|做成|变成|生成|提取成|导出成|输出成|实现成|还原成|渲染成|导出为|另存为|打印成|转成|转换到|导出到)\s*([a-zA-Z0-9一-龥+.#]{1,12})|从\s*([a-zA-Z0-9一-龥+.#]{1,12})\s*(?:中)?\s*(?:提取|导出|识别)/g;
   let src = null;
   let dst = null;
+  const fmtAliases = {
+    pdf: ["pdf", "pdf文件", "pdf文档"],
+    excel: ["excel", "xlsx", "表格", "电子表格", "csv", "excel表格"],
+    ppt: ["ppt", "pptx", "幻灯片", "演示文稿", "ppt文件", "演示稿"],
+    docx: ["word", "docx", "word文档", "docx文档"],
+    video: ["视频", "mp4", "video"],
+    audio: ["音频", "录音", "audio"],
+    figma: ["figma", "figma设计稿"],
+    html: ["html", "网页", "网页代码", "html页面"],
+    code: ["代码", "源码", "前端代码", "网页前端代码"],
+  };
+  const resolveAlias = (raw) => {
+    const t = String(raw || "").trim().toLowerCase().replace(/^(?:一(?:份|个|张|套|本|些)|这(?:份|个)|整份|整个)/, "").replace(/(?:的|里的|中的)$/, "");
+    for (const [k, list] of Object.entries(fmtAliases)) {
+      if (list.some((a) => t === a || t === a + "文件" || t === a + "文档")) return k;
+    }
+    return null;
+  };
   for (const m of q.matchAll(re)) {
     const srcText = (m[1] || m[3] || "").toLowerCase();
     const dstText = (m[2] || "").toLowerCase();
-    for (const [k, f] of Object.entries(FORMATS)) {
-      if (f.terms.some((t) => srcText.includes(t.toLowerCase())) && srcText.length <= 8) src = k;
-      if (dstText && f.terms.some((t) => dstText.includes(t.toLowerCase())) && dstText.length <= 8) dst = k;
-    }
+    const sKey = resolveAlias(srcText);
+    const dKey = resolveAlias(dstText);
+    if (sKey) src = sKey;
+    if (dKey) dst = dKey;
   }
   if (/figma.*(转|生成|实现|还原).*(代码|组件|页面|前端)|根据 figma|从 figma/.test(q)) { src = "figma"; dst = "code"; }
   if (/(?:网页|代码|页面).*(?:转|生成|变成).*(?:figma|设计稿)|代码.*转.*figma/.test(q)) { src = "code"; dst = "figma"; }
@@ -325,6 +394,7 @@ function parseQueryStructure(query) {
   for (const [k, f] of Object.entries(FILE_FORMATS)) {
     let count = 0;
     for (const t of f.terms) count += containsTerm(q, { lower: t, isLatin: /^[a-z]/.test(t) });
+    if (k === "figma" && !/figma/i.test(q)) count = 0;
     if (count > 0) formatHits[k] = count;
   }
   const positiveQ = q.replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
@@ -387,7 +457,29 @@ export function buildSkillProfile(row) {
   const tags = safeJson(row.tags);
   const needs = safeJson(row.needs);
   const deps = safeJson(row.deps);
-  const mdHead = String(row.skill_md || "").slice(0, 1600);
+  const sections = row.body_sections
+    ? (typeof row.body_sections === "string" ? JSON.parse(row.body_sections) : row.body_sections)
+    : extractBodySections(row.skill_md || "");
+  const mdHead = sections.overview || String(row.skill_md || "").slice(0, 1600);
+  const bodyCaps = { overview: 6000, usage: 9000, io: 7000, deps: 5000, security: 4000, rest: 9000 };
+  const bodyParts = [];
+  const sectionSpans = [];
+  const sectionLower = {};
+  let bodyLen = 0;
+  for (const [key, cap] of Object.entries(bodyCaps)) {
+    const rawSec = String(sections[key] || "");
+    sectionLower[key] = rawSec.toLowerCase();
+    const txt = rawSec.length > cap
+      ? rawSec.slice(0, Math.floor(cap * 0.7)) + "\n...\n" + rawSec.slice(-(cap - Math.floor(cap * 0.7) - 6))
+      : rawSec;
+    if (!txt) continue;
+    const start = bodyLen;
+    bodyParts.push(txt);
+    bodyLen += txt.length + 1;
+    sectionSpans.push({ key, start, end: bodyLen });
+  }
+  const bodyTextRaw = bodyParts.join("\n");
+  const bodyTextForKeywords = bodyTextRaw.toLowerCase();
   const name = String(row.name || "");
   const summary = String(row.summary || "");
   const repo = String(row.repo || "");
@@ -395,20 +487,41 @@ export function buildSkillProfile(row) {
   const nameWords = nameLower.split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !GENERIC_STOP.has(w));
 
   const formats = {};
+  const fullBodyLower = bodyTextForKeywords;
+  const negatedBodyLines = fullBodyLower.split("\n").filter((line) => NEGATED_FORMAT_LINE.test(line));
+  const bodyProbeLines = [sectionLower.overview, sectionLower.io, sectionLower.usage, sectionLower.deps]
+    .filter(Boolean).join("\n").slice(0, 12000).split("\n");
   for (const [k, f] of Object.entries(FORMATS)) {
     let score = 0;
-    if (nameLower.includes(f.terms[0])) score += 3;
+    const negatedForFormat = negatedBodyLines.some((line) => lineNegatesFormat(line, f.terms));
+    if (negatedForFormat) continue;
+    if (f.terms.some((t) => containsTerm(nameLower, { lower: t, isLatin: /^[a-z]/.test(t) }) > 0)) score += 3;
     for (const t of f.terms) {
       if (containsTerm(summary.toLowerCase(), { lower: t, isLatin: /^[a-z]/.test(t) })) score += 1.5;
       if (tags.some((tag) => String(tag).toLowerCase().includes(t))) score += 1.2;
     }
+    // Body mentions support recall, but negated lines ("not support PDF") never count.
+    let bodyHits = 0;
+    for (let li = 0; li < bodyProbeLines.length; li++) {
+      const line = bodyProbeLines[li];
+      if (lineNegatesFormat(line, f.terms)) continue;
+      for (const t of f.terms) {
+        if (containsTerm(line, { lower: t, isLatin: /^[a-z]/.test(t) })) { bodyHits++; break; }
+      }
+      if (bodyHits >= 3) break;
+    }
+    if (bodyHits >= 1) score += Math.min(2.4, bodyHits * 0.85);
     if (score > 0) formats[k] = Math.min(6, score);
   }
 
   const formatRank = Object.entries(formats).sort((a, b) => b[1] - a[1]);
   const primaryFormat = formatRank[0]?.[0] || null;
 
-  const ioText = `${name} ${summary}`.toLowerCase();
+  const ioText = `${name} ${summary} ${(sections.io || "").slice(0, 5000)} ${(sections.usage || "").slice(0, 2500)}`.toLowerCase();
+  const toolNamesInBody = new Set();
+  for (const line of `${sections.overview} ${sections.deps}`.split("\n").slice(0, 80)) {
+    for (const m of line.matchAll(/`([a-z][a-z0-9_-]{3,20}(?:-[a-z0-9]+){0,2})`/g)) toolNamesInBody.add(m[1]);
+  }
   const inputFormats = new Set();
   const outputFormats = new Set();
   const convPairs = new Set();
@@ -460,9 +573,11 @@ export function buildSkillProfile(row) {
   const conceptScores = extractConcepts([
     { text: name, weight: 4.2 },
     { text: tags.join(" "), weight: 3.0 },
-    { text: summary, weight: 2.6 },
+    { text: summary, weight: 2.2 },
     { text: needs.join(" "), weight: 3.2 },
     { text: repo.split("/")[1] || "", weight: 1.2 },
+    { text: (sections.overview || "").slice(0, 3200), weight: 1.0 },
+    { text: (sections.usage || "").slice(0, 3200) + " " + (sections.io || "").slice(0, 2600), weight: 0.85 },
   ]);
 
   const rawVec = {};
@@ -472,14 +587,33 @@ export function buildSkillProfile(row) {
 
   const fields = [
     fieldTokens(name, 3.6),
-    fieldTokens(tags.join(" "), 2.6),
-    fieldTokens(needs.join(" "), 2.5),
-    fieldTokens(summary, 2.0),
+    fieldTokens(tags.join(" "), 2.4),
+    fieldTokens(needs.join(" "), 2.3),
+    fieldTokens(summary, 1.8),
+    fieldTokens(sections.overview || "", 1.25),
+    fieldTokens(sections.usage || "", 1.5),
+    fieldTokens(sections.io || "", 1.45),
+    fieldTokens(sections.deps || "", 1.5),
+    fieldTokens(sections.security || "", 1.3),
+    fieldTokens(sections.rest || "", 1.1),
   ];
   const bm25Obj = {};
   for (const m of fields) {
     for (const [t, c] of m) bm25Obj[t] = (bm25Obj[t] || 0) + c;
   }
+  for (const t of toolNamesInBody) bm25Obj[t] = Math.max(bm25Obj[t] || 0, 3.6);
+  // Bound profile size for SQLite caching while keeping rare/high-value body terms.
+  const bm25Entries = Object.entries(bm25Obj).map(([k, v]) => [k, Math.round(v * 100) / 100]);
+  const rareSpecific = bm25Entries.filter(([k, v]) => v >= 1.5 || (k.length >= 4 && /^[a-z][a-z0-9._-]+$/.test(k)));
+  const kept = new Map(bm25Entries);
+  if (rareSpecific.length < 900) {
+    const topByWeight = [...bm25Entries].sort((a, b) => b[1] - a[1]);
+    for (const [k, v] of topByWeight) {
+      if (kept.size >= 900) break;
+      kept.set(k, v);
+    }
+  }
+  const bm25Trimmed = Object.fromEntries([...kept.entries()].slice(0, 1400));
 
   const totalConceptMass = [...conceptScores.values()].reduce((a, b) => a + b, 0) || 1;
   return {
@@ -494,10 +628,12 @@ export function buildSkillProfile(row) {
     inputFormats: [...inputFormats],
     outputFormats: [...outputFormats],
     convPairs: [...convPairs],
-    concepts: Object.fromEntries([...conceptScores.entries()].filter(([, v]) => v >= 1).map(([k, v]) => [k, Math.round(v * 100) / 100])),
+    concepts: Object.fromEntries([...conceptScores.entries()].filter(([, v]) => v >= 0.7).map(([k, v]) => [k, Math.round(v * 100) / 100])),
     prominence: Object.fromEntries([...conceptScores.entries()].map(([k, v]) => [k, v / totalConceptMass])),
     vector: rawVec,
-    bm25: bm25Obj,
+    bm25: bm25Trimmed,
+    bodyText: bodyTextRaw,
+    sectionSpans,
     hasOcr: conceptScores.has("ocr"),
     hasScrape: conceptScores.has("scrape"),
     isHtmlSlides: /html.*(幻灯片|演示|ppt)|网页.*(幻灯片|演示|ppt)|单文件.*(幻灯片|演示)/i.test(summary + " " + mdHead.slice(0, 400)),
@@ -523,6 +659,13 @@ export class LocalHybridIndex {
 
   query(queryText) {
     const intent = parseQueryStructure(queryText);
+    // "帮我找一个能处理 PDF 的 skill" asks for a discovery skill, not a PDF renderer:
+    // X inside "处理 X 的 skill" must not become a hard format constraint on find-skills.
+    intent.isSkillDiscovery = /(?:找找|找一找|找|推荐|有哪些|有没有|寻找|搜罗).{0,18}(?:skill|技能包|技能)|(?:skill|技能).{0,8}(?:推荐|安装|找|有没有)/i.test(intent.q);
+    if (intent.isSkillDiscovery) {
+      for (const fk of Object.keys(intent.formatHits)) delete intent.formatHits[fk];
+      intent.direction = { src: null, dst: null };
+    }
     const positiveText = queryText.replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
     const qConcepts = extractConcepts([{ text: positiveText, weight: 2.5 }]);
     for (const ex of intent.excludeTerms) {
@@ -550,6 +693,7 @@ export class LocalHybridIndex {
       const df = this.df.get(t) || 0;
       let v = Math.log(1 + (this.N - df + 0.5) / (df + 0.5)) * qw;
       if (df <= 1 && t.length === 2 && /[一-龥]/.test(t)) v *= 0.35;
+      if (df <= 8 && t.length >= 3 && /^[a-z]/.test(t) && !GENERIC_STOP.has(t)) v *= 1.45;
       idf.set(t, v);
     }
     const qTokens = [...qTokenMap.keys()];
@@ -584,7 +728,7 @@ export class LocalHybridIndex {
           wSum += w;
           const prom = p.prominence[cid] || 0;
           const val = p.concepts[cid] || 0;
-          if (val >= 1) {
+          if (val >= 0.7) {
             sharedConcepts.push(cid);
             const focus = Math.min(1, 0.22 + Math.min(1, val / 10) * 0.58 + Math.min(1, prom / 0.4) * 0.2);
             hitSum += w * focus;
@@ -593,7 +737,7 @@ export class LocalHybridIndex {
         capCoverage = wSum ? hitSum / wSum : 0;
       }
       if (mediumQ.length) {
-        medCoverage = mediumQ.filter((c) => (p.concepts[c] || 0) >= 1).length / mediumQ.length;
+        medCoverage = mediumQ.filter((c) => (p.concepts[c] || 0) >= 0.7).length / mediumQ.length;
       }
 
       let nameHitCount = 0;
@@ -727,17 +871,57 @@ export class LocalHybridIndex {
       if (/写|起草|撰写/.test(intent.q) && capabilityQ.includes("tech_doc") && /需求验证|前提质疑|构思模糊/i.test(p.shortText) && !/prd|需求文档|产品需求/i.test(p.shortText)) {
         rel *= 0.68;
       }
+      // Drafting a concrete PRD/spec document differs from open-ended startup idea
+      // validation ("office hours"), even when both mention product and design docs.
+      if (/需求文档|需求说明|产品需求|\bprd\b/.test(intent.q) && /写|起草|撰写|编写/.test(intent.q)) {
+        const textForPrd = p.shortText + " " + p.name;
+        if (/office hours|办公时间|创业构思|产品构思|头脑风暴|前提质疑|需求与设计.*尚未|is this worth building|brainstorm/i.test(textForPrd)) {
+          rel *= 0.34;
+        }
+      }
       if (capabilityQ.includes("tech_doc") && /readme|markdown|目录|仓库文档|项目文档/i.test(intent.q) && /llms\.txt|查找最新技术文档|抓取.*文档/i.test(p.shortText)) {
         rel *= 0.4;
+      }
+      if (capabilityQ.includes("tech_doc") && /readme|docs\s*目录|markdown\s*说明|项目文档|仓库文档/i.test(intent.q)) {
+        const directRepoDocs = /readme|docs\s*目录|markdown|文档结构|adr|项目文档/i.test(p.shortText);
+        const specOrIdea = /拆解为可追溯的\s*epic|epic|创业或副项目|产品构想|yc\s*式|办公时间/i.test(p.shortText);
+        if (directRepoDocs && !specOrIdea) rel *= 1.16;
+        else if (specOrIdea) rel *= 0.56;
       }
       if (intent.actions.has("review") && /代码|code|pr\b/i.test(intent.q) && !/漏洞|安全|security/.test(intent.q)) {
         const crProm = p.prominence.code_review || 0;
         if (crProm < 0.18) {
           if (/编写拉取请求|生成.*pr.*正文|盯守 pr|持续跟踪.*ci|创建.*pr/i.test(p.shortText)) rel *= 0.42;
-          else if (capCoverage === 0) rel *= 0.6;
+          else if (capCoverage < 0.25) rel *= 0.6;
         } else if (capCoverage > 0) {
           rel *= 1 + Math.min(0.12, crProm * 0.18);
         }
+      }
+      // Reviewing changes for bugs/bad smells vs managing git branches/commits.
+      if (/bug|坏味道|异味|缺陷/i.test(intent.q) || (/改动/.test(intent.q) && /看看|检查|审查|评审|意见|问题/.test(intent.q))) {
+        if ((p.prominence.git_branch || 0) >= 0.4 && (p.prominence.code_review || 0) < 0.35) rel *= 0.52;
+        if ((p.concepts.code_review || 0) >= 1) rel *= 1.12;
+      }
+      // Polishing AI-sounding text ("机器翻译腔") is style rewriting, not translation.
+      if (/ai\s*腔|ai\s*味|翻译腔|机器腔|自然口语化|去.{0,3}ai|像人话/i.test(intent.q)) {
+        if ((p.concepts.translate || 0) >= 1 && (p.prominence.translate || 0) > (p.prominence.humanize || 0) * 1.2) rel *= 0.5;
+        if ((p.prominence.humanize || 0) >= 0.18 && (p.concepts.humanize || 0) >= 2) rel *= 1.35;
+        if (/语音|tts|音色|配音|朗读|voice/i.test(p.name + " " + p.shortText.slice(0, 80)) && (p.prominence.humanize || 0) < 0.35) rel *= 0.5;
+        if (/去ai味|去 ai 味|ai 腔|ai 味|中文润色/.test(p.shortText)) rel *= 1.3;
+      }
+      // Searching for an existing skill vs executing a domain task directly.
+      if (/找找.*(?:skill|技能)|推荐.*(?:skill|技能)|有哪些.*(?:skill|技能)|现成.*(?:skill|技能)|找个.*(?:skill|技能)|(?:skill|技能).{0,8}(?:推荐|安装|有没有)/i.test(intent.q)) {
+        if (/寻找或安装技能|技能发现|find-skills|skills\s*cli\s*检索/i.test(p.shortText + " " + p.name)) rel *= 4.5;
+        else if (p.primaryFormat === "pdf" && !/寻找.*技能/.test(p.shortText)) rel *= 0.55;
+      }
+      // Fetching an article body vs growing a WeChat official account.
+      if (/公众号/.test(intent.q) && /抓取|保存|下载|导出|markdown/i.test(intent.q) && /正文|图片|文章/i.test(intent.q)) {
+        if (/起号|冷启动|定位、选题|运营复盘|涨粉/.test(p.shortText)) rel *= 0.4;
+        if (/markdown/.test(p.shortText) && /公众号/.test(p.shortText)) rel *= 1.2;
+      }
+      if (/cookie/i.test(intent.q) && /同步|导出|导入|登录态|云端/i.test(intent.q)) {
+        if (/cookie|登录态/.test(p.shortText)) rel *= 1.4;
+        else if ((p.prominence.browser || 0) > 0.3) rel *= 0.48;
       }
       // Office comms: direct weekly-report / announcement writing beats WeChat account management or style extraction
       if (capabilityQ.includes("office_comms") && /周报|通知/.test(intent.q)) {
@@ -807,7 +991,7 @@ export class LocalHybridIndex {
     }
 
     for (const s of scored) {
-      if (s.excluded || s.rel < 0.14) { s.rel100 = 0; continue; }
+      if (s.excluded || s.rel < 0.08) { s.rel100 = 0; continue; }
       s.rel100 = Math.round(Math.max(10, Math.min(98, Math.pow(s.rel, 1.05) * 96)));
     }
     return { intent, scored };
@@ -859,6 +1043,92 @@ const CONCEPT_CN_LABELS = {
   clean_data: "数据清洗", highlight: "异常标红/高亮", filter_excel: "条件筛选", html: "网页 HTML",
 };
 
+const SECTION_LABELS = {
+  overview: "概述", usage: "用法/流程", io: "输入输出", deps: "依赖/安装", security: "安全/限制", rest: "正文",
+};
+
+export function findBodyMatches(profile, queryText, { max = 2 } = {}) {
+  const bodyTextRaw = profile?.bodyText || "";
+  const bodyText = bodyTextRaw.toLowerCase();
+  if (!bodyText) return [];
+  const spans = profile.sectionSpans || [];
+  const rawLower = String(queryText || "").toLowerCase();
+  const latinRuns = (rawLower.match(/[a-z][a-z0-9_-]{2,}/g) || []);
+  const tokens = [...new Set([
+    ...latinRuns,
+    ...tokenizeForBm25(queryText).filter((t) => t.length >= 2),
+    ...Object.keys(CONCEPT_CN_LABELS).filter((c) => rawLower.includes(c)),
+  ])].filter((t) => !/^(office|tech_doc|code_review|data_viz|git_merge|git_branch|test_qa|clean_data|doc_extract|merge_split|image_gen|motion_code|ai_seo|api_design|frontend_ui|design_brand|security_hardening|skill_dev|data_analysis|video_edit|render_export)$/.test(t))
+    .sort((a, b) => b.length - a.length);
+  const shortMeta = (profile.shortText || "") + " " + (profile.textField || "");
+  const found = [];
+  for (const tok of tokens) {
+    const tl = tok.toLowerCase();
+    if (shortMeta.includes(tl)) continue;
+    let idx = bodyText.indexOf(tl);
+    if (idx !== -1 && /^[a-z]/.test(tl)) {
+      let probe = idx;
+      while (probe !== -1) {
+        const b = probe > 0 ? bodyText[probe - 1] : " ";
+        const a = probe + tl.length < bodyText.length ? bodyText[probe + tl.length] : " ";
+        if (!/[a-z0-9]/.test(b) && !/[a-z0-9]/.test(a)) { idx = probe; break; }
+        probe = bodyText.indexOf(tl, probe + 1);
+      }
+      if (probe === -1) idx = -1;
+    }
+    if (idx === -1) continue;
+    const sp = spans.find((s) => idx >= s.start && idx < s.end) || { key: "rest" };
+    const start = Math.max(sp.start, idx - 34);
+    const end = Math.min(sp.end, idx + tl.length + 66);
+    const excerpt = bodyTextRaw.slice(start, end).replace(/\s+/g, " ").trim();
+    if (excerpt.length < 8) continue;
+    found.push({
+      section: sp.key,
+      sectionLabel: SECTION_LABELS[sp.key] || "正文",
+      keyword: tok,
+      excerpt: (start > sp.start ? "…" : "") + excerpt + (end < sp.end ? "…" : ""),
+    });
+    if (found.length >= max) break;
+  }
+  return found;
+}
+
+function isOfflineSafeItem(s, rowCapabilities) {
+  const caps = s.capabilities || rowCapabilities;
+  if (caps && typeof caps.offlineSafe === "boolean") return caps.offlineSafe;
+  return !(s.deps || []).some((d) => /API Key|联网/i.test(d));
+}
+
+// Hard metadata filters evaluated during recall (never relaxed by candidate backfill).
+export function matchesRecallFilters(item, row, filters = {}, profile = null) {
+  if (!filters) return true;
+  if (filters.category && item.category !== filters.category) return false;
+  if (filters.runtime && item.runtime !== filters.runtime) return false;
+  if (filters.minStars && (item.stars || row?.stars || 0) < Number(filters.minStars)) return false;
+  if (filters.minScore && (item.scores?.total || 0) < Number(filters.minScore)) return false;
+  if (filters.safeDeps === true || filters.safeDeps === "1") {
+    if (!isOfflineSafeItem(item, row?.capabilities)) return false;
+  }
+  if (filters.platform) {
+    const plats = item.platforms || row?.platforms || filters.rowPlatforms?.get?.(item.id) || [];
+    if (!plats.includes(filters.platform)) return false;
+  }
+  const kw = String(filters.keyword || filters.q || "").trim().toLowerCase();
+  if (kw) {
+    const toks = kw.split(/\s+/).filter(Boolean);
+    const metaHay = `${item.name} ${item.summary} ${(item.tags || []).join(" ")} ${(item.needs || []).join(" ")} ${item.repo}`.toLowerCase();
+    const bodyHay = profile?.bodyText ? profile.bodyText.toLowerCase() : String(row?.skill_md || "").slice(0, 32000).toLowerCase();
+    const fullHay = metaHay + " " + bodyHay;
+    if (!toks.every((t) => fullHay.includes(t))) return false;
+  }
+  return true;
+}
+
+function parseRowCaps(row) {
+  if (!row?.capabilities_json) return undefined;
+  try { return JSON.parse(row.capabilities_json); } catch { return undefined; }
+}
+
 export function rankByRelevanceBands(pool) {
   return [...pool].sort((a, b) => {
     const bandA = Math.floor(a.scores.relevance / 2), bandB = Math.floor(b.scores.relevance / 2);
@@ -870,28 +1140,55 @@ export function rankByRelevanceBands(pool) {
 }
 
 // Single shared local search pipeline used by BOTH production /api/search and eval-skillbench.
-export function runLocalSearchCore(queryText, rows, decorateItem, { index: prebuiltIndex, diversifyByRepo, minRel = 0.16, minRel100 = 30, candidateLimit = 48 } = {}) {
+// Hard filters run BEFORE candidate truncation; soft relevance floor relaxes (with
+// matchStrength=weak) to backfill candidates, never relaxing hard constraints.
+export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) {
+  const {
+    index: prebuiltIndex, diversifyByRepo, minRel = 0.16, minRel100 = 0,
+    candidateLimit = 48, filters = null, poolLimit = null, backfill = true,
+  } = options;
   const index = prebuiltIndex || new LocalHybridIndex(rows.map((r) => buildSkillProfile(r)));
   const { intent, scored } = index.query(queryText);
   const byId = new Map(rows.map((r) => [r.id, r]));
-  const pool = [];
-  for (const s of scored) {
-    if (s.excluded || s.rel < minRel || s.rel100 < minRel100) continue;
-    const row = byId.get(s.p.id);
-    if (!row) continue;
-    const reason = buildGroundedReasonLocal(row, intent, s.sharedConcepts);
-    const item = decorateItem(row, s.rel100, reason);
-    item.reason = reason;
-    item.matchStrength = matchStrengthTier(s.rel100);
-    const fmtLabels = [];
-    for (const fk of Object.keys(intent.formatHits)) {
-      if ((s.p.formats[fk] || 0) >= 2 || s.p.primaryFormat === fk) fmtLabels.push(FILE_FORMATS[fk]?.label || fk);
+
+  const buildPool = (relFloor, rel100Floor) => {
+    const out = [];
+    for (const s of scored) {
+      if (s.excluded || s.rel < relFloor || s.rel100 < rel100Floor) continue;
+      const row = byId.get(s.p.id);
+      if (!row) continue;
+      const reason = buildGroundedReasonLocal(row, intent, s.sharedConcepts);
+      const item = decorateItem(row, s.rel100, reason);
+      if (!matchesRecallFilters(item, row, filters, s.p)) continue;
+      item.reason = reason;
+      item.matchStrength = matchStrengthTier(s.rel100);
+      const fmtLabels = [];
+      for (const fk of Object.keys(intent.formatHits)) {
+        if ((s.p.formats[fk] || 0) >= 2 || s.p.primaryFormat === fk) fmtLabels.push(FILE_FORMATS[fk]?.label || fk);
+      }
+      item.matchedTerms = [...new Set([...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c), ...fmtLabels])].slice(0, 5);
+      item.unmetConstraints = s.unmetConstraints || [];
+      const bodyHits = findBodyMatches(s.p, queryText, { max: 1 });
+      if (bodyHits.length) item.bodyMatch = { ...bodyHits[0], excerpt: redactPersonalInfo(bodyHits[0].excerpt) };
+      out.push(item);
     }
-    item.matchedTerms = [...new Set([...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c), ...fmtLabels])].slice(0, 5);
-    item.unmetConstraints = s.unmetConstraints || [];
-    pool.push(item);
+    return out;
+  };
+
+  const targetPool = poolLimit ?? candidateLimit;
+  const strongPool = rankByRelevanceBands(buildPool(minRel, minRel100));
+  const strongIds = new Set(strongPool.map((x) => x.id));
+  let weakExtra = [];
+  if (backfill && strongPool.length < targetPool) {
+    weakExtra = buildPool(Math.min(minRel, 0.085), Math.min(minRel100, 8))
+      .map((x) => ({ ...x, matchStrength: "weak" }))
+      .filter((x) => !strongIds.has(x.id));
   }
-  const preSorted = rankByRelevanceBands(pool);
+  const weakSorted = rankByRelevanceBands(weakExtra);
+  // Evaluation and candidate lists keep a bounded set of weak backfill items for
+  // small pools, while full-result pagination only counts strong matches in total.
+  const weakAllowance = Math.max(0, Math.min(weakSorted.length, candidateLimit - strongPool.length, 12));
+  const preSorted = strongPool.concat(weakSorted.slice(0, weakAllowance));
   const recallTopIds = preSorted.slice(0, 30).map((it) => ({ id: it.id, rel100: it.scores.relevance, unmet: it.unmetConstraints || [] }));
   const ranked = diversifyByRepo
     ? diversifyByRepo(preSorted, { topN: candidateLimit, maxPerRepo: 2 })
@@ -901,9 +1198,16 @@ export function runLocalSearchCore(queryText, rows, decorateItem, { index: prebu
     items: ranked.slice(0, candidateLimit),
     recallTopIds,
     topRel,
+    totalMatched: preSorted.length,
+    strongTotal: strongPool.length,
+    allItems: preSorted,
+    strongItems: strongPool,
     confidence: matchStrengthTier(topRel),
     intent: {
-      keywords: tokenizeForBm25(queryText).filter((t) => t.length >= 2).slice(0, 8),
+      keywords: [...lexiconTokenWeights(queryText).entries()]
+        .filter(([t, w]) => t.length >= 2 && w >= 0.85)
+        .map(([t]) => t)
+        .slice(0, 6),
       category: null,
       must: Object.keys(intent.formatHits).map((k) => FILE_FORMATS[k]?.label || k),
       exclude: intent.excludeTerms,

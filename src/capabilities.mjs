@@ -15,8 +15,10 @@ const CAP_DEFS = [
     key: "shell",
     label: "Shell / 脚本执行",
     patterns: [
-      /```(?:bash|sh|shell|zsh|powershell|ps1)\b/i,
-      /\b(bash |sh -c|subprocess\.(run|popen)|os\.system|execSync|spawnSync|child_process|powershell|npx |npm run |python3? )/i,
+      /^\s*```(?:bash|sh|shell|zsh|powershell|ps1)\s*$/i,
+      /^\s*(?:[-*]\s+)?(?:[$>]\s*)?(?:python3?|bash|node|npx|npm|pip|uv)\s+[\w./@-]{2,}/i,
+      /`(?:python3?|bash|node|npx|npm|pip|uv)\s+[^`\n]{2,}`/i,
+      /(subprocess\.(run|popen)|os\.system|execSync|spawnSync|child_process|powershell -Command|sh -c )/i,
       /(执行脚本|运行命令|命令行执行|执行命令|shell 命令)/i,
     ],
   },
@@ -47,8 +49,10 @@ const CAP_DEFS = [
   },
 ];
 
-const CREDENTIAL_FALSE_POSITIVE = /无需.{0,6}(api key|密钥|token)|不需要.{0,6}(api key|密钥|token)|不要.{0,8}(api key|密钥|token)|泄露.{0,6}(key|token|密钥)|without (an )?api key|no api key required/i;
-const NETWORK_FALSE_POSITIVE = /纯本地|完全离线|无需联网|不联网运行|offline[- ]only/i;
+export const CAPABILITIES_VERSION = 3;
+
+const CREDENTIAL_FALSE_POSITIVE = /无需.{0,6}(api key|密钥|token)|不需要.{0,6}(api key|密钥|token)|不要.{0,8}(api key|密钥|token)|泄露.{0,6}(key|token|密钥)|without (an )?api key|no api key( required)?|does not require.{0,48}(api key|credentials|token)|no (api[_ -]?keys?|tokens?) (are )?needed/i;
+const NETWORK_FALSE_POSITIVE = /纯本地|完全离线|无需联网|不联网运行|offline[- ]only|does not require.{0,48}(network|internet|api)|no network (requests?|access)|do not (make|send|perform) (any )?(network|http|api) (requests?|calls?)|without (network|internet) access/i;
 
 export function redactPersonalInfo(text) {
   return String(text || "")
@@ -66,17 +70,47 @@ export function redactDeep(value) {
   return value;
 }
 
+export function extractReferencedAssets(skillMd) {
+  const raw = String(skillMd || "").replace(/^---[\s\S]*?---/, "");
+  const scriptSet = new Set();
+  const scriptRe = /(?:^|[\s"'`>(=])((?:\.?\/)?(?:[\w.-]+\/)+[\w.-]+\.(?:py|sh|bash|mjs|cjs|js|ts)|[\w.-]+\.(?:py|sh|mjs)|(?:requirements(?:-[\w.]+)?\.txt|pyproject\.toml|package\.json|setup\.py|Pipfile))/gim;
+  for (const m of raw.matchAll(scriptRe)) {
+    const clean = m[1].replace(/^\.\//, "").replace(/^[(`"']+/, "");
+    if (clean.length > 2 && clean.length < 120 && !clean.startsWith("http")) scriptSet.add(redactPersonalInfo(clean));
+    if (scriptSet.size >= 8) break;
+  }
+
+  const pkgSet = new Set();
+  const installRe = /\b(?:pip3?\s+install|uv\s+pip\s+install|npm\s+(?:install|i)|pnpm\s+(?:add|install)|bun\s+add)\s+([^\n`;&|]+)/gi;
+  for (const m of raw.matchAll(installRe)) {
+    for (const tok of m[1].trim().split(/\s+/).slice(0, 8)) {
+      const pkg = tok.replace(/^["']|["']$/g, "").split(/[=<>~@\[]/)[0];
+      if (/^[A-Za-z0-9][\w.-]{1,40}$/.test(pkg) && !["-r", "--user", "-q", "--quiet", "install"].includes(pkg)) pkgSet.add(pkg);
+      if (pkgSet.size >= 8) break;
+    }
+    if (pkgSet.size >= 8) break;
+  }
+  return { referencedScripts: [...scriptSet], externalPackages: [...pkgSet] };
+}
+
 export function extractCapabilities(skillMd, deps = [], modelSecurity = "") {
-  const lines = String(skillMd || "").split(/\r?\n/);
+  const rawMd = String(skillMd || "");
+  // Strip YAML frontmatter so `name: agent-browser` is never cited as runtime evidence.
+  const fmMatch = rawMd.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*\r?\n/);
+  const fmOffset = fmMatch ? fmMatch[0].split(/\r?\n/).length - 1 : 0;
+  const bodyOnly = fmMatch ? rawMd.slice(fmMatch[0].length) : rawMd;
+  const bodyLines = bodyOnly.split(/\r?\n/);
+  const allLines = bodyOnly ? [...Array(fmOffset).fill(""), ...bodyLines] : String(skillMd || "").split(/\r?\n/);
   const checked = String(skillMd || "").trim().length >= 80;
   const found = {};
   const evidence = [];
 
   for (const def of CAP_DEFS) {
     const hits = [];
-    for (let i = 0; i < lines.length && hits.length < 3; i++) {
-      const line = lines[i].trim();
-      if (!line || line.length < 4 || line.startsWith("description:")) continue;
+    for (let i = 0; i < allLines.length && hits.length < 3; i++) {
+      const line = allLines[i].trim();
+      // Skip code-fence markers and bare shell prompts that carry no concrete command.
+      if (!line || line.length < 4 || /^(`{3,}|~{3,})(bash|sh|shell|zsh|powershell|ps1|python)?$/i.test(line)) continue;
       if (def.patterns.some((re) => re.test(line))) {
         if (def.key === "network" && NETWORK_FALSE_POSITIVE.test(line)) continue;
         if (def.key === "credentials" && CREDENTIAL_FALSE_POSITIVE.test(line)) continue;
@@ -107,14 +141,18 @@ export function extractCapabilities(skillMd, deps = [], modelSecurity = "") {
     };
   }
 
-  const networkBlocked = items.network.present || items.credentials.present || /联网|API Key/i.test(depsText);
+  const secText = String(modelSecurity || "");
+  const securityImpliesNetwork = /联网|网络请求|访问\s*(?:API|接口|网络)|请求\s*(?:外部|远程)|调用\s*(?:外部|云端|API)|下载安装/i.test(secText)
+    && !/无需联网|不联网|离线|纯本地/.test(secText);
+  const networkBlocked = items.network.present || items.credentials.present || /联网|API Key/i.test(depsText) || securityImpliesNetwork;
+  const offlineBasis = !networkBlocked && checked ? "checked" : (networkBlocked ? (found.network || found.credentials ? "checked" : "inferred") : "unchecked");
+  const { referencedScripts, externalPackages } = extractReferencedAssets(skillMd);
   return {
+    v: CAPABILITIES_VERSION,
     checked,
-    basis: checked ? "SKILL.md 静态扫描 + 模型依赖标签" : "仅模型依赖标签（未读取到完整 SKILL.md）",
+    basis: checked ? "SKILL.md 全文静态扫描 + 模型依赖标签" : "仅模型依赖标签（未读取到完整 SKILL.md）",
     offlineSafe: !networkBlocked,
-    offlineBasis: items.network.status === "checked" || items.credentials.status === "checked"
-      ? "checked"
-      : (networkBlocked ? "inferred" : "unchecked"),
+    offlineBasis,
     network: items.network.present,
     shell: items.shell.present,
     fs: items.fs.present,
@@ -122,7 +160,15 @@ export function extractCapabilities(skillMd, deps = [], modelSecurity = "") {
     credentials: items.credentials.present,
     items,
     evidence: evidence.slice(0, 12),
-    uncheckedNote: "仅静态检查 SKILL.md 文本，未执行或逐行审计仓库内其他脚本与二进制文件",
+    referencedScripts,
+    externalPackages,
+    inspectionScope: {
+      skillMdChecked: checked,
+      repoScriptsChecked: false,
+      externalDependenciesChecked: false,
+      note: "仅检查 SKILL.md 文本；仓库脚本、二进制与外部依赖包内部行为尚未检查",
+    },
+    uncheckedNote: "未提及仅表示 SKILL.md 文本未出现相关证据，不代表仓库脚本或外部依赖包没有该行为",
     modelSecurityNote: redactPersonalInfo(modelSecurity || ""),
   };
 }

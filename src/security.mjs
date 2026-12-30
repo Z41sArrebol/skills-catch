@@ -2,28 +2,108 @@ import crypto from "node:crypto";
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
-import { config, ROOT } from "./env.mjs";
-import { consumeDailyQuota } from "./db.mjs";
+import { config } from "./env.mjs";
+import { consumeDailyQuota, consumeRateLimitBucket, DATA_DIR } from "./db.mjs";
 
-const keyDir = path.join(ROOT, "data");
+const keyDir = DATA_DIR;
 fs.mkdirSync(keyDir, { recursive: true });
 const keyPath = path.join(keyDir, ".security-key");
 let saltSecret;
-try {
-  saltSecret = fs.readFileSync(keyPath, "utf8").trim();
-  if (saltSecret.length < 32) throw new Error("short key");
-} catch {
+const loadOrCreateSalt = () => {
+  try {
+    const existing = fs.readFileSync(keyPath, "utf8").trim();
+    if (existing.length >= 32) return existing;
+  } catch {}
   saltSecret = crypto.randomBytes(32).toString("hex");
-  fs.writeFileSync(keyPath, saltSecret, { mode: 0o600 });
+  try {
+    fs.writeFileSync(keyPath, saltSecret, { mode: 0o600, flag: "wx" });
+    return saltSecret;
+  } catch (e) {
+    if (e.code === "EEXIST") {
+      const again = fs.readFileSync(keyPath, "utf8").trim();
+      if (again.length >= 32) return again;
+    }
+    fs.writeFileSync(keyPath, saltSecret, { mode: 0o600 });
+    return saltSecret;
+  }
+};
+saltSecret = loadOrCreateSalt();
+
+function parseIpBigInt(rawIp) {
+  let ip = String(rawIp || "").trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0];
+  if (ip.startsWith("::ffff:") && ip.slice(7).includes(".")) ip = ip.slice(7);
+  if (net.isIPv4(ip)) {
+    const parts = ip.split(".").map(Number);
+    let v = 0n;
+    for (const p of parts) v = (v << 8n) | BigInt(p);
+    return { family: 4, bits: 32, value: v };
+  }
+  if (net.isIPv6(ip)) {
+    let head = ip, tail = "";
+    const dbl = ip.indexOf("::");
+    if (dbl !== -1) { head = ip.slice(0, dbl); tail = ip.slice(dbl + 2); }
+    const parsePart = (part) => {
+      if (!part) return [];
+      const segs = part.split(":");
+      const out = [];
+      for (const s of segs) {
+        if (s.includes(".")) {
+          const v4 = s.split(".").map(Number);
+          out.push(((v4[0] << 8) | v4[1]).toString(16), ((v4[2] << 8) | v4[3]).toString(16));
+        } else out.push(s);
+      }
+      return out;
+    };
+    const h = parsePart(head), t = parsePart(tail);
+    const groups = dbl !== -1 ? [...h, ...Array(8 - h.length - t.length).fill("0"), ...t] : h;
+    if (groups.length !== 8) return null;
+    let v = 0n;
+    for (const g of groups) v = (v << 16n) | BigInt(parseInt(g || "0", 16));
+    return { family: 6, bits: 128, value: v };
+  }
+  return null;
+}
+
+export function ipMatchesCidr(ip, cidrSpec) {
+  const target = parseIpBigInt(ip);
+  if (!target) return false;
+  const spec = String(cidrSpec || "").trim();
+  if (!spec) return false;
+  const [addrPart, prefixPart] = spec.split("/");
+  const base = parseIpBigInt(addrPart);
+  if (!base || base.family !== target.family) return false;
+  const prefix = prefixPart !== undefined ? Number(prefixPart) : base.bits;
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > base.bits) return false;
+  const shift = BigInt(base.bits - prefix);
+  return (base.value >> shift) === (target.value >> shift);
+}
+
+export function isTrustedProxyIp(ip, cidrs = config.trustedProxyCidrs) {
+  const list = Array.isArray(cidrs) ? cidrs : String(cidrs || "").split(",");
+  return list.some((c) => ipMatchesCidr(ip, c));
+}
+
+// Walk X-Forwarded-For from right (closest hop to this server) to left, skipping
+// trusted proxies. Untrusted direct peers can never spoof their address via XFF.
+export function resolveClientIp({ remoteAddress, xForwardedFor, trustProxy = config.trustProxy, trustedProxyCidrs = config.trustedProxyCidrs }) {
+  const cleanRemote = String(remoteAddress || "0.0.0.0").replace(/^::ffff:/i, "");
+  if (!trustProxy || !isTrustedProxyIp(cleanRemote, trustedProxyCidrs)) return cleanRemote;
+  const chain = String(xForwardedFor || "").split(",").map((s) => s.trim().replace(/^\[|\]$/g, "")).filter(Boolean);
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const cand = chain[i].replace(/^::ffff:/i, "");
+    const parsed = parseIpBigInt(cand);
+    if (!parsed) continue;
+    if (isTrustedProxyIp(cand, trustedProxyCidrs)) continue;
+    return cand;
+  }
+  return cleanRemote;
 }
 
 export function getClientIp(req) {
-  let ip = req.socket?.remoteAddress || "0.0.0.0";
-  if (config.trustProxy) {
-    const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-    if (xff && net.isIP(xff)) ip = xff;
-  }
-  return ip.replace(/^::ffff:/, "");
+  return resolveClientIp({
+    remoteAddress: req.socket?.remoteAddress || "0.0.0.0",
+    xForwardedFor: req.headers["x-forwarded-for"],
+  });
 }
 
 export function isLoopback(ip) {
@@ -40,27 +120,9 @@ export function hashIpStable(ip) {
   return crypto.createHmac("sha256", saltSecret).update(ip).digest("hex");
 }
 
-const buckets = new Map();
-
 export function rateLimit(ip, scope, { capacity, refillPerSec }) {
-  const key = `${scope}:${ip}`;
-  const now = Date.now();
-  let b = buckets.get(key);
-  if (!b) {
-    b = { tokens: capacity, last: now };
-    buckets.set(key, b);
-  }
-  b.tokens = Math.min(capacity, b.tokens + ((now - b.last) / 1000) * refillPerSec);
-  b.last = now;
-  if (b.tokens < 1) {
-    const retryAfter = Math.max(1, Math.ceil((1 - b.tokens) / refillPerSec));
-    return { ok: false, retryAfter };
-  }
-  b.tokens -= 1;
-  if (buckets.size > 50000) {
-    for (const [k, v] of buckets) if (now - v.last > 3600_000) buckets.delete(k);
-  }
-  return { ok: true, remaining: Math.floor(b.tokens) };
+  const ipHash = crypto.createHmac("sha256", saltSecret).update(String(ip)).digest("hex").slice(0, 32);
+  return consumeRateLimitBucket(`${scope}:${ipHash}`, capacity, refillPerSec);
 }
 
 export function checkDailySearchQuota(ipHash) {

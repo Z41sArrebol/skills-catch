@@ -1,4 +1,4 @@
-import { config, httpRequest } from "./env.mjs";
+import { config, httpRequest, sleep } from "./env.mjs";
 import { consumeLlmBudget, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
 import crypto from "node:crypto";
 
@@ -163,6 +163,8 @@ class UnknownOutcomeError extends LlmError {
 }
 
 async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode }) {
+  // Budget unit is one outbound HTTP request attempt (including retries that fail
+  // with HTTP 5xx/429 or connection errors). Reused receipts never reach here.
   const budgetLimit = laneName === "search"
     ? config.searchLlmDailyBudget
     : Number(process.env.CRAWL_LLM_DAILY_BUDGET || 20000);
@@ -235,9 +237,20 @@ async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, re
 
 const inflightLocal = new Map();
 
-function logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt, identity }) {
+const API_PROTOCOL = "openai-chat-completions-v1";
+
+function normalizeBaseUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return String(url || "").replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+export function logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt, identity }) {
   return crypto.createHash("sha256")
-    .update(JSON.stringify([lane, config.kimiModel, maxTokens, reasoningEffort, identity || "", systemPrompt]))
+    .update(JSON.stringify([API_PROTOCOL, normalizeBaseUrl(config.kimiBaseUrl), lane, config.kimiModel, maxTokens, reasoningEffort, identity || "", systemPrompt]))
     .digest("hex");
 }
 
@@ -393,7 +406,7 @@ export async function chatJson(systemPrompt, userPrompt, opts = {}) {
       if (stopNow) throw e;
     }
     if (attempt + 1 < maxAttempts && !signal?.aborted) {
-      await new Promise((r) => setTimeout(r, 400));
+      await sleep(400, signal);
     }
   }
   throw lastErr || new LlmError("Model JSON request failed", "LLM_ERROR");
