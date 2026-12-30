@@ -1,10 +1,19 @@
 import { config, httpRequest } from "./env.mjs";
-import { consumeLlmBudget } from "./db.mjs";
+import { consumeLlmBudget, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
+import crypto from "node:crypto";
 
 export class LlmError extends Error {
-  constructor(message, code = "LLM_ERROR") {
+  constructor(message, code = "LLM_ERROR", { retryable = false } = {}) {
     super(message);
     this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+class UnusableOutputError extends LlmError {
+  constructor(message, rawContent) {
+    super(message, "UNUSABLE_OUTPUT", { retryable: true });
+    this.rawContent = rawContent;
   }
 }
 
@@ -19,13 +28,6 @@ function tripCircuit(lane, reason, durationMs = 5 * 60_000) {
   c.reason = reason;
 }
 
-export function getCircuitState() {
-  const now = Date.now();
-  const out = {};
-  for (const [k, v] of Object.entries(circuits)) out[k] = v.openUntil > now ? { open: true, reason: v.reason, retryAfterSec: Math.ceil((v.openUntil - now) / 1000) } : { open: false };
-  return out;
-}
-
 function classifyHttpFailure(status, bodyText) {
   let code = "";
   let msg = "";
@@ -35,10 +37,10 @@ function classifyHttpFailure(status, bodyText) {
     msg = String(j?.error?.message || "");
   } catch {}
   const combined = `${code} ${msg}`;
+  if (status === 429 && /insufficient|balance|credit|spend_limit|organization_usage_limit|credit_balance_exhausted/i.test(combined)) {
+    return { code: "HTTP_429_QUOTA", retryable: false, circuitTrip: true };
+  }
   if (status === 401 || status === 402 || status === 403 || /insufficient|balance|quota_exceeded|spend_limit|usage_limit|credit/i.test(combined)) {
-    if (status === 429 && !/insufficient|balance|credit|spend_limit|organization_usage_limit/i.test(combined)) {
-      return { code: "HTTP_429", retryable: true, circuitTrip: false };
-    }
     return { code: `HTTP_${status}_REFUSED`, retryable: false, circuitTrip: true };
   }
   if (status === 429 || status >= 500) return { code: `HTTP_${status}`, retryable: true, circuitTrip: false };
@@ -116,7 +118,7 @@ function acquireLane(laneName, signal) {
     return Promise.resolve(() => releaseLane(lane));
   }
   if (lane.queue.length >= lane.maxQueue) {
-    return Promise.reject(new LlmError("AI service busy", "QUEUE_FULL"));
+    return Promise.reject(new LlmError("AI service busy", "QUEUE_FULL", { retryable: true }));
   }
   return new Promise((resolve, reject) => {
     const entry = { grant: null, timer: null, onAbort: null };
@@ -133,7 +135,7 @@ function acquireLane(laneName, signal) {
     };
     entry.timer = setTimeout(() => {
       cleanup();
-      reject(new LlmError("AI queue timeout", "QUEUE_TIMEOUT"));
+      reject(new LlmError("AI queue timeout", "QUEUE_TIMEOUT", { retryable: true }));
     }, lane.queueTimeoutMs);
     entry.onAbort = () => {
       cleanup();
@@ -154,32 +156,33 @@ function makeAbortError() {
   return new LlmError("Request aborted", "ABORTED");
 }
 
-class TimeoutAfterDispatchError extends LlmError {
-  constructor() {
-    super("Model request timed out after dispatch", "TIMEOUT_UNKNOWN");
+class UnknownOutcomeError extends LlmError {
+  constructor(message = "Model request outcome unknown after dispatch") {
+    super(message, "TIMEOUT_UNKNOWN");
   }
 }
 
-async function chatOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode = false }) {
-  if (signal?.aborted) throw makeAbortError();
+async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode }) {
   const budgetLimit = laneName === "search"
     ? config.searchLlmDailyBudget
     : Number(process.env.CRAWL_LLM_DAILY_BUDGET || 20000);
   if (!consumeLlmBudget(laneName, budgetLimit)) {
-    tripCircuit(laneName, "budget_exceeded");
+    tripCircuit(laneName, "budget_exceeded", 10 * 60_000);
     throw new LlmError("Daily LLM budget exceeded", "BUDGET_EXCEEDED");
   }
 
+  if (signal?.aborted) throw makeAbortError();
   const timeoutController = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => timeoutController.abort(), timeoutMs) : null;
   const combinedSignal = signal
     ? (AbortSignal.any ? AbortSignal.any([signal, timeoutController.signal]) : timeoutController.signal)
-    : (signal || timeoutController.signal);
+    : timeoutController.signal;
 
   let res;
   try {
     res = await httpRequest(`${config.kimiBaseUrl}/chat/completions`, {
       proxy: false,
+      timeoutMs: 0,
       signal: combinedSignal,
       method: "POST",
       headers: {
@@ -197,33 +200,102 @@ async function chatOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reason
         max_tokens: maxTokens,
       }),
     });
-  } catch (e) {
-    if (timer) clearTimeout(timer);
-    if (signal?.aborted) throw makeAbortError();
-    if (timeoutController.signal.aborted || e.name === "TimeoutError" || e.name === "AbortError") {
-      throw new TimeoutAfterDispatchError();
-    }
-    throw new LlmError("Model connection failed", "CONNECT_FAILED");
-  }
-  try {
     const text = await res.text();
-    if (timer) clearTimeout(timer);
     if (!res.ok) {
       const cls = classifyHttpFailure(res.status, text);
       if (cls.circuitTrip) tripCircuit(laneName, "provider_refused");
-      const err = new LlmError(`Kimi HTTP ${res.status}`, cls.code);
-      err.retryable = cls.retryable;
-      throw err;
+      throw new LlmError(`Kimi HTTP ${res.status}`, cls.code, { retryable: cls.retryable });
     }
-    const data = JSON.parse(text);
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new UnknownOutcomeError("Provider returned non-JSON HTTP 200 body");
+    }
     const content = data.choices?.[0]?.message?.content;
-    if (!content) throw new LlmError("Kimi returned empty content", "EMPTY_CONTENT");
+    if (typeof content !== "string" || !content.trim()) {
+      throw new UnusableOutputError("Kimi returned empty content", text.slice(0, 2000));
+    }
     return content;
   } catch (e) {
-    if (timer) clearTimeout(timer);
     if (e instanceof LlmError) throw e;
-    throw new LlmError("Model response parse error", "UNUSABLE_OUTPUT");
+    if (signal?.aborted) throw makeAbortError();
+    if (timeoutController.signal.aborted || e.name === "TimeoutError" || e.name === "AbortError") {
+      throw new UnknownOutcomeError();
+    }
+    const causeCode = String(e.cause?.code || e.code || "");
+    if (["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(causeCode)) {
+      throw new LlmError("Model connection failed before dispatch", "CONNECT_FAILED", { retryable: true });
+    }
+    throw new UnknownOutcomeError("Connection reset or closed during model request");
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+const inflightLocal = new Map();
+
+function logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt, identity }) {
+  return crypto.createHash("sha256")
+    .update(JSON.stringify([lane, config.kimiModel, maxTokens, reasoningEffort, identity || "", systemPrompt]))
+    .digest("hex");
+}
+
+async function runWithReceipt({ receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode, sysForSend, userForSend, allowRetry }) {
+  const peek = peekReceipt(receiptKey);
+  if (peek?.kind === "received") return { content: peek.content, reused: true };
+  if (peek?.kind === "inflight") {
+    throw new LlmError("Identical model request already in flight", "RECEIPT_BUSY", { retryable: true });
+  }
+  if (peek?.kind === "unknown") {
+    throw new LlmError("Previous identical request outcome is unknown; not auto-resent to avoid double billing", "RECEIPT_UNKNOWN");
+  }
+
+  const release = await acquireLane(lane, signal);
+  try {
+    const reservation = reserveReceipt(receiptKey, lane, config.kimiModel, { allowRetry });
+    if (reservation.kind === "received") return { content: reservation.content, reused: true };
+    if (reservation.kind === "inflight") {
+      throw new LlmError("Identical model request already in flight", "RECEIPT_BUSY", { retryable: true });
+    }
+    if (reservation.kind === "unknown") {
+      throw new LlmError("Previous identical request outcome is unknown; not auto-resent to avoid double billing", "RECEIPT_UNKNOWN");
+    }
+    if (reservation.kind !== "send") {
+      throw new LlmError("Previous request was refused", reservation.code || "LLM_ERROR");
+    }
+
+    try {
+      const content = await sendHttpOnce(sysForSend, userForSend, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
+      settleReceiptDispatch(receiptKey, reservation.attempt, "received", { content });
+      return { content, reused: false };
+    } catch (e) {
+      if (e instanceof UnusableOutputError) {
+        settleReceiptDispatch(receiptKey, reservation.attempt, "received", { content: e.rawContent || e.message });
+        rejectReceiptOutput(receiptKey, "UNUSABLE_OUTPUT");
+      } else if (e.code === "TIMEOUT_UNKNOWN") {
+        settleReceiptDispatch(receiptKey, reservation.attempt, "unknown", { code: e.code });
+      } else {
+        settleReceiptDispatch(receiptKey, reservation.attempt, "failed", {
+          code: e.code || "LLM_ERROR",
+          retryable: e.code === "BUDGET_EXCEEDED" ? false : e.retryable !== false && e.code !== "ABORTED",
+        });
+      }
+      throw e;
+    }
+  } finally {
+    release();
+  }
+}
+
+function sharedExecution(key, fn) {
+  const existing = inflightLocal.get(key);
+  if (existing) return existing;
+  const p = fn().finally(() => {
+    if (inflightLocal.get(key) === p) inflightLocal.delete(key);
+  });
+  inflightLocal.set(key, p);
+  return p;
 }
 
 export async function chatText(systemPrompt, userPrompt, opts = {}) {
@@ -235,68 +307,96 @@ export async function chatText(systemPrompt, userPrompt, opts = {}) {
     lane = "crawl",
     signal,
     maxRetries,
+    jsonMode = false,
   } = opts;
-  const retries = maxRetries ?? (lane === "search" ? 1 : 3);
+  const useReceipt = opts.receipt !== false;
+  const retries = maxRetries ?? (lane === "search" ? 0 : 2);
   const maxAttempts = retries + 1;
   const breaker = circuits[lane] || circuits.crawl;
-  if (breaker.openUntil > Date.now()) {
-    throw new LlmError("Model circuit open", "CIRCUIT_OPEN");
-  }
-  const release = await acquireLane(lane, signal);
-  try {
-    let lastErr = null;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (signal?.aborted) throw makeAbortError();
-      try {
-        return await chatOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode: opts.jsonMode === true });
-      } catch (e) {
-        lastErr = e;
-        const code = e.code || "";
-        const retryable = e.retryable === true || code === "CONNECT_FAILED" || code === "EMPTY_CONTENT";
-        if (!retryable || attempt === maxAttempts - 1 || signal?.aborted) throw e;
-        await new Promise((r) => {
-          const timer = setTimeout(done, 800 * Math.pow(2, attempt));
-          function done() {
-            if (signal) signal.removeEventListener("abort", done);
-            clearTimeout(timer);
-            r();
-          }
-          if (signal) signal.addEventListener("abort", done, { once: true });
-        });
+  if (breaker.openUntil > Date.now()) throw new LlmError("Model circuit open", "CIRCUIT_OPEN");
+
+  const receiptKey = logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt: systemPrompt + (jsonMode ? "|json" : ""), identity: userPrompt + "|" + (opts.identity || "") });
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw makeAbortError();
+    try {
+      if (!useReceipt) {
+        const release = await acquireLane(lane, signal);
+        try {
+          return await sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
+        } finally {
+          release();
+        }
       }
+      const res = await sharedExecution(`${receiptKey}|r${attempt}`, () => runWithReceipt({
+        receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode,
+        sysForSend: systemPrompt, userForSend: userPrompt, allowRetry: attempt > 0,
+      }));
+      return res.content;
+    } catch (e) {
+      const code = e.code || "";
+      const canRetry = e.retryable === true || code === "CONNECT_FAILED" || code === "HTTP_429" || (code.startsWith("HTTP_5") && e.retryable !== false);
+      if (!canRetry || attempt === maxAttempts - 1 || signal?.aborted) throw e;
+      await new Promise((resolve) => {
+        const timer = setTimeout(done, 800 * Math.pow(2, attempt));
+        function done() {
+          if (signal) signal.removeEventListener("abort", done);
+          clearTimeout(timer);
+          resolve();
+        }
+        if (signal) signal.addEventListener("abort", done, { once: true });
+      });
     }
-    throw lastErr;
-  } finally {
-    release();
   }
+  throw new LlmError("Model request failed", "LLM_ERROR");
 }
 
 export async function chatJson(systemPrompt, userPrompt, opts = {}) {
   const lane = opts.lane || "crawl";
   const { maxTokens = 4000, timeoutMs = 60000, reasoningEffort = "low", signal, jsonMode = false } = opts;
   const maxAttempts = opts.maxAttempts ?? (lane === "search" ? 2 : 4);
+  const useReceipt = opts.receipt !== false;
+  const fullSystem = systemPrompt + "\n严格只输出一个合法 JSON 对象，不要输出 Markdown 代码围栏或任何解释文字。";
+  const receiptKey = logicalReceiptKey({
+    lane, maxTokens, reasoningEffort,
+    systemPrompt: fullSystem + (jsonMode ? "|json" : ""),
+    identity: userPrompt + "|json|" + (opts.identity || ""),
+  });
+
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw makeAbortError();
     const breaker = circuits[lane] || circuits.crawl;
     if (breaker.openUntil > Date.now()) throw new LlmError("Model circuit open", "CIRCUIT_OPEN");
+
     try {
-      const raw = await chatText(
-        systemPrompt + "\n严格只输出一个合法 JSON 对象，不要输出 Markdown 代码围栏或任何解释文字。",
-        userPrompt + (attempt > 0 ? "\n\n注意：上次输出无法解析，请只输出紧凑的合法 JSON。" : ""),
-        { maxTokens, timeoutMs, reasoningEffort, lane, signal, maxRetries: 0, jsonMode }
-      );
-      return parseJsonLoose(raw);
+      const call = () => runWithReceipt({
+        receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode,
+        sysForSend: attempt > 0
+          ? fullSystem + "\n上次输出无法解析，这次请只输出紧凑的合法 JSON。"
+          : fullSystem,
+        userForSend: userPrompt,
+        allowRetry: attempt > 0,
+      });
+      const { content } = await sharedExecution(`${receiptKey}|j${attempt}`, call);
+      try {
+        return parseJsonLoose(content);
+      } catch (parseErr) {
+        if (useReceipt) rejectReceiptOutput(receiptKey, "UNUSABLE_JSON");
+        lastErr = new LlmError("Model returned invalid JSON", "UNUSABLE_OUTPUT", { retryable: true });
+      }
     } catch (e) {
       lastErr = e;
-      const stopNow = ["ABORTED", "BUDGET_EXCEEDED", "QUEUE_FULL", "QUEUE_TIMEOUT", "NO_KEY", "CIRCUIT_OPEN", "TIMEOUT_UNKNOWN"].includes(e.code) || (e.retryable === false);
+      const stopNow = [
+        "ABORTED", "BUDGET_EXCEEDED", "QUEUE_FULL", "QUEUE_TIMEOUT", "NO_KEY", "CIRCUIT_OPEN",
+        "RECEIPT_UNKNOWN", "RECEIPT_BUSY",
+      ].includes(e.code) || (e.retryable === false);
       if (stopNow) throw e;
-      if (attempt + 1 < maxAttempts && !(signal?.aborted)) {
-        await new Promise((r) => setTimeout(r, 400));
-      }
+    }
+    if (attempt + 1 < maxAttempts && !signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 400));
     }
   }
-  throw lastErr;
+  throw lastErr || new LlmError("Model JSON request failed", "LLM_ERROR");
 }
 
 export async function mapLimit(items, limit, fn) {

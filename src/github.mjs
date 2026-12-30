@@ -92,18 +92,20 @@ export function extractGithubUrls(text) {
   return [...byRepo.values()];
 }
 
-async function ghFetch(endpoint, raw = false) {
+async function ghFetch(endpoint, raw = false, signal) {
   const token = getGithubToken();
   const headers = {
     accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
     "x-github-api-version": "2022-11-28",
   };
   if (token) headers.authorization = `Bearer ${token}`;
+  if (signal?.aborted) throw Object.assign(new Error("GitHub request aborted"), { code: "ABORTED" });
   let res;
   try {
-    res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: false, headers, timeoutMs: 14000 });
+    res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: false, headers, timeoutMs: 14000, signal });
   } catch (e) {
-    res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: true, headers, timeoutMs: 18000 });
+    if (signal?.aborted) throw e;
+    res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: true, headers, timeoutMs: 18000, signal });
   }
   const text = await res.text();
   return { status: res.status, text, headers: res.headers };
@@ -139,6 +141,7 @@ function isCandidateSkillPath(p) {
 export async function fetchRepoBundle(repoFullName, subPathHint = null, options = {}) {
   const repo = repoFullName.toLowerCase();
   const force = !!options.force;
+  const signal = options.signal;
 
   const orderByHint = (paths) => {
     if (!subPathHint) return paths;
@@ -160,7 +163,7 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
     }
   }
 
-  const metaRes = await ghFetch(`/repos/${repo}`);
+  const metaRes = await ghFetch(`/repos/${repo}`, false, signal);
   if (metaRes.status === 404) return null;
   if (metaRes.status !== 200) throw new Error(`GitHub repo ${repo} HTTP ${metaRes.status}`);
   const rawMeta = JSON.parse(metaRes.text);
@@ -175,7 +178,7 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
   };
 
   let skillPaths = [];
-  const treeRes = await ghFetch(`/repos/${repo}/git/trees/${encodeURIComponent(meta.defaultBranch)}?recursive=1`);
+  const treeRes = await ghFetch(`/repos/${repo}/git/trees/${encodeURIComponent(meta.defaultBranch)}?recursive=1`, false, signal);
   if (treeRes.status === 200) {
     const tree = JSON.parse(treeRes.text);
     skillPaths = (tree.tree || []).filter((t) => t.type === "blob" && isCandidateSkillPath(t.path)).map((t) => t.path);
@@ -184,7 +187,7 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
 
   let readmeLinks = [];
   if (skillPaths.length <= 2 || options.readReadme) {
-    const readmeRes = await ghFetch(`/repos/${repo}/readme`, true);
+    const readmeRes = await ghFetch(`/repos/${repo}/readme`, true, signal);
     if (readmeRes.status === 200) {
       const ownRepo = repo.toLowerCase();
       const links = extractGithubUrls(readmeRes.text)
@@ -200,18 +203,18 @@ export async function fetchRepoBundle(repoFullName, subPathHint = null, options 
   return { meta, skillPaths: finalPaths, allSkillPaths: skillPaths, readmeLinks, cached: false };
 }
 
-export async function fetchSkillMd(repo, branch, filePath) {
+export async function fetchSkillMd(repo, branch, filePath, options = {}) {
   const encodedPath = filePath.split("/").map(encodeURIComponent).join("/");
-  const res = await ghFetch(`/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`, true);
+  const res = await ghFetch(`/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`, true, options.signal);
   if (res.status !== 200) return "";
   return res.text.slice(0, 60000);
 }
 
-export async function searchSkillCode(filenameQuery = "filename:SKILL.md", perPage = 60) {
+export async function searchSkillCode(filenameQuery = "filename:SKILL.md", perPage = 60, options = {}) {
   const since = Date.now() - lastCodeSearchAt;
-  if (since < 2400) await sleep(2400 - since);
+  if (since < 2400) await sleep(2400 - since, options.signal);
   lastCodeSearchAt = Date.now();
-  const res = await ghFetch(`/search/code?q=${encodeURIComponent(filenameQuery)}&per_page=${perPage}`);
+  const res = await ghFetch(`/search/code?q=${encodeURIComponent(filenameQuery)}&per_page=${perPage}`, false, options.signal);
   if (res.status !== 200) throw new Error(`Code search HTTP ${res.status}`);
   const data = JSON.parse(res.text);
   const repos = new Map();

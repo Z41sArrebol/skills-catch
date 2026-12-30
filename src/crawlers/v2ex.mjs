@@ -9,7 +9,7 @@ export async function crawlV2ex(signal, onLog = () => {}) {
   for (const q of SOV2EX_QUERIES) {
     if (signal?.aborted) break;
     try {
-      const data = await httpJson(`https://www.sov2ex.com/api/search?q=${encodeURIComponent(q)}&size=40&sort=created`, { proxy: false, timeoutMs: 15000 });
+      const data = await httpJson(`https://www.sov2ex.com/api/search?q=${encodeURIComponent(q)}&size=40&sort=created`, { proxy: false, timeoutMs: 15000, signal });
       const list = Array.isArray(data.hits) ? data.hits : (data.hits?.hits || []);
       for (const hit of list) {
         const s = hit._source || hit;
@@ -33,13 +33,13 @@ export async function crawlV2ex(signal, onLog = () => {}) {
     } catch (e) {
       onLog(`V2EX search error "${q}": ${e.message}`);
     }
-    await sleep(600);
+    await sleep(600, signal);
   }
 
   for (const node of V2EX_NODES) {
     if (signal?.aborted) break;
     try {
-      const list = await httpJson(`https://www.v2ex.com/api/topics/show.json?node_name=${encodeURIComponent(node)}`, { proxy: true, timeoutMs: 15000 });
+      const list = await httpJson(`https://www.v2ex.com/api/topics/show.json?node_name=${encodeURIComponent(node)}`, { proxy: true, timeoutMs: 15000, signal });
       if (!Array.isArray(list)) continue;
       for (const t of list) {
         const content = t.content || "";
@@ -58,7 +58,7 @@ export async function crawlV2ex(signal, onLog = () => {}) {
         });
       }
     } catch {}
-    await sleep(500);
+    await sleep(500, signal);
   }
 
   const list = [...topics.values()].slice(0, 70);
@@ -67,14 +67,14 @@ export async function crawlV2ex(signal, onLog = () => {}) {
     while (cursor < list.length && !signal?.aborted) {
       const item = list[cursor++];
       try {
-        const replies = await httpJson(`https://www.v2ex.com/api/replies/show.json?topic_id=${item.topicId}&page=1`, { proxy: true, timeoutMs: 12000 });
+        const replies = await httpJson(`https://www.v2ex.com/api/replies/show.json?topic_id=${item.topicId}&page=1`, { proxy: true, timeoutMs: 12000, signal });
         if (Array.isArray(replies) && replies.length) {
           const extra = replies.slice(0, 20).map((r) => r.content || "").filter((c) => c.includes("github.com") || /skill/i.test(c));
           if (extra.length) item.content = (item.content + "\n\n" + extra.join("\n")).slice(0, 22000);
         }
       } catch {}
       delete item.topicId;
-      await sleep(300);
+      await sleep(300, signal);
     }
   }));
 

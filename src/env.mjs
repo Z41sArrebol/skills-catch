@@ -84,7 +84,7 @@ function isPrivateIp(ip) {
 
 function isAllowedPrivateHost(host) {
   try {
-    const configured = [config.redlibBaseUrl].filter(Boolean).map((u) => new URL(u).hostname);
+    const configured = [config.redlibBaseUrl, config.kimiBaseUrl].filter(Boolean).map((u) => new URL(u).hostname);
     return configured.includes(host);
   } catch {
     return false;
@@ -142,7 +142,16 @@ export async function httpJson(url, options = {}) {
   return JSON.parse(text);
 }
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms, signal) => new Promise((resolve) => {
+  if (signal?.aborted) return resolve();
+  const timer = setTimeout(done, ms);
+  function done() {
+    if (signal) signal.removeEventListener("abort", done);
+    clearTimeout(timer);
+    resolve();
+  }
+  if (signal) signal.addEventListener("abort", done, { once: true });
+});
 
 export function findChromeExecutable() {
   if (config.chromePath && fs.existsSync(config.chromePath)) return config.chromePath;

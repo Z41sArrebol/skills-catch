@@ -8,15 +8,16 @@ const QUERIES = [
   '"share my skill" claude in:title,body type:issue',
 ];
 
-export async function crawlGithubIssues() {
+export async function crawlGithubIssues(signal) {
   const posts = new Map();
   for (const q of QUERIES) {
+    if (signal?.aborted) break;
     const headers = { accept: "application/vnd.github+json" };
     const token = getGithubToken();
     if (token) headers.authorization = `Bearer ${token}`;
     const url = `https://api.github.com/search/issues?q=${encodeURIComponent(q)}&sort=updated&per_page=30`;
     try {
-      const data = await httpJson(url, { proxy: false, headers, timeoutMs: 20000 });
+      const data = await httpJson(url, { proxy: false, headers, timeoutMs: 20000, signal });
       for (const item of data.items || []) {
         if (item.pull_request) continue;
         const id = `ghissue:${item.id}`;
@@ -33,7 +34,7 @@ export async function crawlGithubIssues() {
           });
         }
       }
-      await sleep(1500);
+      await sleep(1500, signal);
     } catch {}
   }
   return [...posts.values()];

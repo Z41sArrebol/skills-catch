@@ -8,16 +8,17 @@ const QUERIES = [
   "SKILL.md in:name,description,readme",
 ];
 
-export async function crawlGithubRepos() {
+export async function crawlGithubRepos(signal) {
   const posts = new Map();
   for (const q of QUERIES) {
+    if (signal?.aborted) break;
     const headers = { accept: "application/vnd.github+json" };
     const token = getGithubToken();
     if (token) headers.authorization = `Bearer ${token}`;
     try {
       const data = await httpJson(
         `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=25`,
-        { proxy: false, headers, timeoutMs: 20000 }
+        { proxy: false, headers, timeoutMs: 20000, signal }
       );
       for (const r of data.items || []) {
         const id = `ghrepo:${r.full_name.toLowerCase()}`;
@@ -33,7 +34,7 @@ export async function crawlGithubRepos() {
         });
       }
     } catch {}
-    await sleep(1600);
+    await sleep(1600, signal);
   }
   return [...posts.values()];
 }

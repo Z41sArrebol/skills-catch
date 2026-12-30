@@ -65,6 +65,9 @@ export async function crawlReddit(signal, onLog = () => {}) {
     args: ["--disable-blink-features=AutomationControlled"],
   });
 
+  const onAbort = () => { browser.close().catch(() => {}); };
+  if (signal?.aborted) { await browser.close().catch(() => {}); return []; }
+  signal?.addEventListener("abort", onAbort, { once: true });
   const postsMap = new Map();
   const detailQueue = [];
   const feedDeadline = Date.now() + 165000;
@@ -137,7 +140,7 @@ export async function crawlReddit(signal, onLog = () => {}) {
       } catch (e) {
         onLog(`Reddit feed error (${feed.label}): ${e.message}`);
       }
-      await sleep(500);
+      await sleep(500, signal);
     }
 
     const queue = detailQueue.slice(0, 60);
@@ -173,7 +176,7 @@ export async function crawlReddit(signal, onLog = () => {}) {
             if (p) {
               p.content = [detail.postBody, detail.links.join(" "), detail.comments].filter(Boolean).join("\n\n").slice(0, 24000);
             }
-            await sleep(400);
+            await sleep(400, signal);
           } catch (e) {
             onLog(`Reddit detail error ${c.href}: ${e.message}`);
           }
@@ -184,9 +187,11 @@ export async function crawlReddit(signal, onLog = () => {}) {
     });
     await Promise.all(workers);
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await browser.close().catch(() => {});
   }
 
+  if (signal?.aborted) return [];
   const posts = [...postsMap.values()];
   onLog(`Reddit finished: ${posts.length} posts collected`);
   return posts;

@@ -2,12 +2,13 @@ import { httpJson } from "../env.mjs";
 
 const QUERIES = ["claude skills github", "SKILL.md", "agent skills claude", "claude code skill"];
 
-export async function crawlHN() {
+export async function crawlHN(signal) {
   const posts = new Map();
   for (const q of QUERIES) {
+    if (signal?.aborted) break;
     try {
       const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(q)}&tags=(story,comment)&hitsPerPage=40`;
-      const data = await httpJson(url, { proxy: false, timeoutMs: 20000 });
+      const data = await httpJson(url, { proxy: false, timeoutMs: 20000, signal });
       for (const hit of data.hits || []) {
         const text = hit.comment_text || hit.story_text || "";
         const title = hit.title || hit.story_title || "";

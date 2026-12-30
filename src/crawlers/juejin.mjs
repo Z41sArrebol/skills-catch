@@ -28,7 +28,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ key_word: kw, id_type: 0, cursor: "0", limit: 20, search_type: 0 }),
-        timeoutMs: 15000,
+        timeoutMs: 15000, signal,
       });
       for (const item of res.data || []) {
         const info = item.result_model?.article_info || item.result_model || {};
@@ -49,7 +49,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
     } catch (e) {
       onLog(`Juejin search error "${kw}": ${e.message}`);
     }
-    await sleep(700);
+    await sleep(700, signal);
   }
 
   const candidates = [...found.values()].filter((p) => /skill/i.test(p.title + p.content)).slice(0, 32);
@@ -57,7 +57,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
   for (const p of candidates) {
     if (signal?.aborted) break;
     try {
-      const html = await httpText(p.url, { proxy: false, timeoutMs: 15000 });
+      const html = await httpText(p.url, { proxy: false, timeoutMs: 15000, signal });
       const m = html.match(/<article[^>]*>([\s\S]*?)<\/article>/) || html.match(/id="article_root"[^>]*>([\s\S]*?)<\/div>\s*<\/div>/);
       const body = m ? htmlToText(m[1]) : htmlToText(p.content);
       const hrefs = [...html.matchAll(/href="(https?:\/\/github\.com\/[^"]+)"/g)].map((x) => x[1].replace(/&amp;.*/g, ""));
@@ -67,7 +67,7 @@ export async function crawlJuejin(signal, onLog = () => {}) {
     } catch (e) {
       onLog(`Juejin detail error ${p.url}: ${e.message}`);
     }
-    await sleep(450);
+    await sleep(450, signal);
   }
 
   onLog(`Juejin finished: ${out.length} articles with skill/GitHub content`);

@@ -263,9 +263,9 @@ export function computeLocalRelevance(row, queryTerms, categoryHint, excludeTerm
 export function computeTrustScore(stars, repoPath = "") {
   const s = Math.max(0, Number(stars) || 0);
   const starsScore = Math.min(100, (Math.log10(s + 1) / 5) * 100);
-  const depth = repoPath.split("/").length - 1;
-  const isDeepCopy = /(^|\/)(docs|i18n|translations?|zh-CN|registry)(\/|$)/i.test(repoPath) || depth >= 4 || /^\.agents\//.test(repoPath);
-  const depthFactor = repoPath === "SKILL.md" ? 1.08 : (isDeepCopy ? 0.72 : (depth >= 3 ? 0.88 : 1));
+  const isTranslatedOrBench = /(^|\/)(i18n|translations?|locales?|zh-cn|zh-tw|ko|ja|bench|benchmarks?)(\/|$)/i.test(repoPath);
+  const isClientMirror = /(^|\/)(\.cursor|\.gemini|\.windsurf|\.opencode|\.openclaw|cli\/assets)(\/|$)/i.test(repoPath);
+  const depthFactor = repoPath === "SKILL.md" ? 1.08 : (isTranslatedOrBench ? 0.74 : (isClientMirror ? 0.86 : 1));
   return Math.round(Math.max(0, Math.min(100, starsScore * depthFactor)));
 }
 

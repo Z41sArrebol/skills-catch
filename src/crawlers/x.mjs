@@ -122,11 +122,11 @@ async function discoverViaGithubReadmes(onLog) {
   return found;
 }
 
-async function searchYahooJp(query) {
+async function searchYahooJp(query, signal) {
   const ids = new Set();
   const u = `https://search.yahoo.co.jp/search?p=${encodeURIComponent(query)}&n=20&ei=UTF-8`;
   try {
-    const html = await httpText(u, { proxy: true, timeoutMs: 14000 });
+    const html = await httpText(u, { proxy: true, timeoutMs: 14000, signal });
     for (const s of extractStatusIds(html)) ids.add(s.split("/")[1]);
     for (const m of html.matchAll(/(?:x\.com|twitter\.com)(?:%2F|\/)[A-Za-z0-9_]{1,20}(?:%2F|\/)status(?:es)?(?:%2F|\/)(\d{15,22})/gi)) {
       ids.add(m[1]);
@@ -146,7 +146,7 @@ async function discoverViaJinaDdg(signal, onLog) {
       const q = JINA_DDG_QUERIES[cursor++];
       try {
         const u = "https://r.jina.ai/https://duckduckgo.com/html/?q=" + encodeURIComponent(q);
-        const txt = await httpText(u, { proxy: true, timeoutMs: 22000 });
+        const txt = await httpText(u, { proxy: true, timeoutMs: 22000, signal });
         okCount++;
         const before = ids.size;
         for (const m of txt.matchAll(/(?:x\.com|twitter\.com)(?:%2F|\/)([A-Za-z0-9_]{1,20})(?:%2F|\/)status(?:es)?(?:%2F|\/)(\d{15,22})/gi)) {
@@ -157,7 +157,7 @@ async function discoverViaJinaDdg(signal, onLog) {
       } catch (e) {
         onLog(`X Jina+DDG query failed "${q}": ${e.message}`);
       }
-      await sleep(1400);
+      await sleep(1400, signal);
     }
   }));
   onLog(`X Jina+DDG finished: ${okCount}/${JINA_DDG_QUERIES.length} queries ok, ${ids.size} unique status ids`);
@@ -168,12 +168,15 @@ async function discoverViaYahooJpBrowser(queries, signal, onLog) {
   const ids = new Set();
   const executablePath = findChromeExecutable();
   if (!executablePath) return ids;
+  if (signal?.aborted) return ids;
   const browser = await chromium.launch({
     executablePath,
     headless: true,
     proxy: config.proxyUrl ? { server: config.proxyUrl } : undefined,
     args: ["--disable-blink-features=AutomationControlled"],
   });
+  const onAbort = () => { browser.close().catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const page = await (await browser.newContext({ userAgent: UA_CHROME, locale: "ja-JP" })).newPage();
     for (const q of queries) {
@@ -190,9 +193,10 @@ async function discoverViaYahooJpBrowser(queries, signal, onLog) {
       } catch (e) {
         onLog(`X Yahoo JP error "${q}": ${e.message}`);
       }
-      await sleep(4200);
+      await sleep(4200, signal);
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await browser.close().catch(() => {});
   }
   return ids;
@@ -276,7 +280,7 @@ function parseGqlTweets(node, out) {
 
 async function crawlXViaProfiles(signal, onLog) {
   const executablePath = findChromeExecutable();
-  if (!executablePath) return [];
+  if (!executablePath || signal?.aborted) return [];
   const out = new Map();
   const deadline = Date.now() + 60000;
   const browser = await chromium.launch({
@@ -285,6 +289,8 @@ async function crawlXViaProfiles(signal, onLog) {
     proxy: config.proxyUrl ? { server: config.proxyUrl } : undefined,
     args: ["--disable-blink-features=AutomationControlled"],
   });
+  const onAbort = () => { browser.close().catch(() => {}); };
+  signal?.addEventListener("abort", onAbort, { once: true });
   try {
     const context = await browser.newContext({
       userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -315,6 +321,7 @@ async function crawlXViaProfiles(signal, onLog) {
     }
     onLog(`X public profile timelines collected ${out.size} tweets`);
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await browser.close().catch(() => {});
   }
   return [...out.values()];
@@ -329,6 +336,7 @@ export async function crawlX(signal, onLog = () => {}) {
     discoverViaGithubReadmes(onLog),
     discoverViaJinaDdg(signal, onLog),
   ]);
+  if (signal?.aborted) return [];
   for (const id of fromReadmes) foundIds.add(id);
   for (const id of fromJina) foundIds.add(id);
 
@@ -338,18 +346,19 @@ export async function crawlX(signal, onLog = () => {}) {
     'site:x.com "claude skills" 推荐',
     'site:x.com "SKILL.md" 开源',
   ];
-  try {
+  if (!signal?.aborted) try {
     const yahooIds = await discoverViaYahooJpBrowser(yahooQueries, signal, onLog);
     for (const id of yahooIds) foundIds.add(id);
   } catch (e) {
     onLog(`X Yahoo JP browser fallback failed: ${e.message}`);
     for (const q of SEARCH_QUERIES) {
       for (const id of await searchYahooJp(q)) foundIds.add(id);
-      await sleep(4500);
+      await sleep(4500, signal);
     }
   }
   onLog(`X candidate status ids before hydration: ${foundIds.size}`);
 
+  if (signal?.aborted) return [];
   const idList = [...foundIds].slice(0, 380);
   for (let i = 0; i < idList.length; i += 8) {
     if (signal?.aborted || Date.now() > deadline) break;
@@ -357,7 +366,7 @@ export async function crawlX(signal, onLog = () => {}) {
     const results = await Promise.all(batch.map(async (id) => {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const data = await httpJson(`https://api.fxtwitter.com/status/${id}`, { proxy: true, timeoutMs: 12000 });
+          const data = await httpJson(`https://api.fxtwitter.com/status/${id}`, { proxy: true, timeoutMs: 12000, signal });
           return data?.tweet ? tweetToPost(data.tweet, id, "") : null;
         } catch {
           if (attempt === 0) await sleep(500);
@@ -366,7 +375,7 @@ export async function crawlX(signal, onLog = () => {}) {
       return null;
     }));
     for (const r of results) if (r) postsMap.set(r.id, r);
-    await sleep(200);
+    await sleep(200, signal);
   }
   onLog(`X hydrated ${postsMap.size} tweets via FxTwitter`);
 
