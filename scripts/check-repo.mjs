@@ -20,7 +20,7 @@ const jsFiles = [
   ...walk(path.join(root, "src"), /\.mjs$/),
   ...walk(path.join(root, "scripts"), /\.mjs$/),
   ...walk(path.join(root, "test"), /\.mjs$/),
-  path.join(root, "public", "app.js"),
+  ...walk(path.join(root, "public"), /\.(mjs|js)$/).filter((f) => !f.endsWith("icons-data.js")),
 ];
 for (const file of jsFiles) {
   execFileSync(process.execPath, ["--check", file], { stdio: "pipe" });
@@ -35,8 +35,14 @@ assert.ok(fontFiles.length > 0, "no self-hosted font shards found in public/font
 console.log(`Assets OK: ${fontFiles.length} local font shards`);
 
 const emojiRe = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/u;
-for (const rel of ["public/index.html", "public/app.js"]) {
-  const content = fs.readFileSync(path.join(root, rel), "utf8");
+const emojiTargets = [
+  path.join(root, "public", "index.html"),
+  ...walk(path.join(root, "public", "js"), /\.mjs$/),
+  path.join(root, "public", "app.js"),
+];
+for (const file of emojiTargets) {
+  const content = fs.readFileSync(file, "utf8");
+  const rel = path.relative(root, file);
   assert.ok(!emojiRe.test(content), `${rel} contains emoji characters`);
 }
 console.log("UI emoji guard OK");
