@@ -16,7 +16,8 @@
     "check": "node scripts/check-repo.mjs",
     "snapshot": "node scripts/build-snapshot.mjs",
     "eval": "node scripts/eval-skillbench.mjs",
-    "eval:gate": "node scripts/eval-skillbench.mjs --snapshot --gate"
+    "eval:body": "node scripts/eval-skillbench.mjs --snapshot --body-only",
+    "eval:gate": "node scripts/build-snapshot.mjs --check && node scripts/eval-skillbench.mjs --snapshot --gate"
   },
   "dependencies": {
     "@neaticons/react": "^2.18.1",

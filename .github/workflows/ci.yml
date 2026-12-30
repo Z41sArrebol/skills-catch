@@ -24,5 +24,7 @@ jobs:
         run: npm test
       - name: SkillBench quality gate (snapshot)
         run: npm run eval:gate
+      - name: Install Chromium for Playwright smoke
+        run: node node_modules/playwright-core/cli.js install --with-deps chromium
       - name: Playwright smoke test
         run: npm run test:smoke
