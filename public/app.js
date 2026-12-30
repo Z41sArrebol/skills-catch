@@ -6,6 +6,7 @@
     .replace(/[ \t]{2,}/g, " ")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  const safeUrl = (u) => (/^https?:\/\//i.test(String(u || "")) ? String(u) : "#");
 
   const PLATFORM_META = {
     x: { label: "X (Twitter)", short: "X", mark: "X" },
@@ -51,7 +52,13 @@
     searchMode: false,
     searchQuery: "",
     searchItems: [],
-    categories: [],
+    searchPool: [],
+    scoreCache: {},
+    minStars: 0,
+    minScore: 0,
+    safeDeps: false,
+    searchMeta: null,
+    adminEnabled: true,    categories: [],
     stats: { skills: 0, posts: 0, mentions: 0, byPlatform: {}, postPlatforms: {} },
     modelConfigured: false,
     upvoted: new Set(JSON.parse(localStorage.getItem("sc_upvoted") || "[]")),
@@ -102,66 +109,223 @@
   }
 
   function catByKey(key) {
-    return state.categories.find((c) => c.key === key) || { key, label: key || "其他", color: "#4f46e5", icon: "package" };
+    return state.categories.find((c) => c.key === key) || { key, label: key || "其他", color: "#5b6ee1", icon: "package" };
+  }
+
+  function pickCoverTheme(skill, hash) {
+    const hay = ((skill.name || "") + " " + (skill.tags || []).join(" ") + " " + (skill.summary || "")).toLowerCase();
+    const rules = [
+      { key: "git", re: /git|commit|branch|worktree/ },
+      { key: "test", re: /test|测试|qa\b|tdd|playwright|cypress|e2e|unit/ },
+      { key: "api", re: /api|mcp|接口|sdk|rest|webhook|graphql/ },
+      { key: "browser", re: /browser|浏览器|网页|web 抓取|crawl|scrape|爬虫/ },
+      { key: "pdf", re: /pdf|word|docx|ocr|文档/ },
+      { key: "excel", re: /excel|xlsx|表格|spreadsheet|csv/ },
+      { key: "ppt", re: /ppt|pptx|幻灯片|演示|slide/ },
+      { key: "video", re: /video|视频|剪辑|remotion|动画|motion|film|reel/ },
+      { key: "audio", re: /audio|音频|tts|语音|配音|字幕|transcri|音乐|sound/ },
+      { key: "image", re: /image|图片|海报|插画|绘图|logo|ui\b|界面|视觉|封面/ },
+      { key: "data", re: /sql|database|数据|db\b|analytics|chart|可视化|统计|金融|量化/ },
+      { key: "search", re: /search|检索|搜索|论文|paper|research|文献|调研|研究/ },
+      { key: "security", re: /security|安全|漏洞|vuln|audit|审计|渗透|加密/ },
+      { key: "deploy", re: /docker|deploy|部署|k8s|kubernetes|cloud|ci\/cd|infra/ },
+      { key: "write", re: /writ|写作|文案|文章|博客|翻译|translate|小说|润色|邮件/ },
+      { key: "agent", re: /agent|智能体|prompt|提示词|skill|workflow|工作流|brainstorm|plan|规划/ },
+    ];
+    for (const r of rules) if (r.re.test(hay)) return r.key;
+    const byCat = {
+      dev: ["code", "api", "git", "test", "agent"],
+      office: ["pdf", "excel", "ppt", "write"],
+      data: ["data", "excel", "search"],
+      design: ["image", "design"],
+      media: ["video", "audio", "image"],
+      security: ["security", "test", "code"],
+      automation: ["agent", "api", "browser", "deploy"],
+      research: ["search", "write", "data"],
+      writing: ["write", "translate"],
+      learning: ["search", "write", "code"],
+    };
+    const list = byCat[skill.category] || ["code", "write", "agent"];
+    return list[hash % list.length];
   }
 
   function renderCoverArt(skill) {
     const cat = catByKey(skill.category);
     const color = cat.color;
     let hash = 0;
-    for (let i = 0; i < skill.id.length; i++) hash = (hash * 31 + skill.id.charCodeAt(i)) >>> 0;
-    const variant = hash % 4;
-    const bg = variant === 1 ? "#f3f3f7" : "#f8f8fa";
-    const soft = color + "14";
-    const mid = color + "26";
-    const patternId = "g-" + skill.id + "-" + (hash % 97);
-    const commonGrid = `<defs><pattern id="${patternId}" width="20" height="20" patternUnits="userSpaceOnUse"><path d="M20 0H0V20" fill="none" stroke="#e9e9ef" stroke-width="0.8"/></pattern></defs><rect width="320" height="112" fill="${bg}"/><rect width="320" height="112" fill="url(#${patternId})"/>`;
+    const seedStr = (skill.id || "") + (skill.name || "");
+    for (let i = 0; i < seedStr.length; i++) hash = (hash * 31 + seedStr.charCodeAt(i)) >>> 0;
+    const theme = pickCoverTheme(skill, hash);
+    const v = (hash >>> 2) % 2;
+    const bgs = ["#f6f4ee", "#f3f4f0", "#f7f3ee", "#f2f5f4", "#f5f2ef"];
+    const bg = bgs[hash % bgs.length];
+    const card = "#fffdf9";
+    const line = "#ded9cf";
+    const lineSoft = "#e9e4da";
+    const muteSoft = "#d3cdc1";
+    const c2 = "#c46a4a";
+    const c2Soft = "rgba(196,106,74,0.13)";
+    const accentSoft = color + "20";
+    const accentMid = color + "44";
+    const gridId = "cg-" + (skill.id || "x").replace(/[^a-z0-9]/gi, "") + "-" + (hash % 997);
+    const defs = `<defs><pattern id="${gridId}" width="22" height="22" patternUnits="userSpaceOnUse"><path d="M22 0H0V22" fill="none" stroke="#e8e3d9" stroke-width="0.7" opacity=".75"/></pattern></defs>`;
+    const bgLayer = `<rect width="320" height="116" fill="${bg}"/><rect width="320" height="116" fill="url(#${gridId})"/><circle cx="${hash % 2 ? 278 : 64}" cy="96" r="62" fill="${accentSoft}" opacity=".5"/>`;
 
-    let inner = "";
-    switch (skill.category) {
-      case "dev":
-        inner = variant % 2 === 0
-          ? `<rect x="76" y="18" width="200" height="78" rx="8" fill="#1b1b20"/><circle cx="88" cy="28" r="3" fill="#52525b"/><circle cx="98" cy="28" r="3" fill="#52525b"/><circle cx="108" cy="28" r="3" fill="#52525b"/><rect x="92" y="40" width="46" height="5" rx="2.5" fill="${color}"/><rect x="142" y="40" width="88" height="5" rx="2.5" fill="#3f3f46"/><rect x="92" y="51" width="24" height="5" rx="2.5" fill="#71717a"/><rect x="120" y="51" width="104" height="5" rx="2.5" fill="#52525b"/><rect x="92" y="62" width="120" height="5" rx="2.5" fill="${color}" opacity=".75"/><rect x="92" y="73" width="66" height="5" rx="2.5" fill="#a1a1aa"/><rect x="162" y="73" width="8" height="8" fill="${color}"/>`
-          : `<rect x="22" y="24" width="120" height="62" rx="6" fill="#1e1b2e"/><rect x="34" y="38" width="34" height="5" rx="2.5" fill="${color}"/><rect x="72" y="38" width="52" height="5" rx="2.5" fill="#52525b"/><rect x="34" y="50" width="80" height="5" rx="2.5" fill="#4c1d95"/><rect x="34" y="62" width="58" height="5" rx="2.5" fill="#a1a1aa"/><path d="M164 55 L210 55" stroke="${color}" stroke-width="2"/><polygon points="206,49 218,55 206,61" fill="${color}"/><rect x="226" y="20" width="70" height="70" rx="10" fill="${soft}" stroke="${color}" stroke-width="1.2"/><text x="261" y="63" text-anchor="middle" font-family="Georgia,serif" font-size="24" font-weight="700" fill="${color}">&lt;/&gt;</text>`;
+    const badge = (label, x, y, fillC, textC) => `<rect x="${x}" y="${y}" width="${Math.max(30, label.length * 6.4 + 14)}" height="18" rx="5" fill="${fillC}" stroke="${textC}" stroke-opacity=".25"/><text x="${x + Math.max(30, label.length * 6.4 + 14) / 2}" y="${y + 12.5}" text-anchor="middle" font-family="Georgia,serif" font-size="10" font-weight="700" fill="${textC}">${label}</text>`;
+    const tagW = (t) => Math.min(176, t.length * 6 + 14);
+    const tagLabel = (txt) => {
+      const w = tagW(txt);
+      return `<rect x="9" y="94" width="${w}" height="16" rx="4" fill="rgba(255,253,249,.92)" stroke="${lineSoft}"/><text x="${9 + w / 2}" y="105" text-anchor="middle" font-family="Georgia, 'Noto Serif SC', serif" font-size="9.5" font-weight="600" fill="${color}">${txt.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</text>`;
+    };
+
+    let art = "";
+    let label = cat.en || "SKILL";
+
+    switch (theme) {
+      case "git":
+        label = "GIT WORKFLOW";
+        art = v === 0
+          ? `<rect x="64" y="32" width="192" height="60" rx="10" fill="${card}" stroke="${line}"/>
+             <path d="M108 80 V54 M108 54 H196 V70 H150 V46 H236" fill="none" stroke="${color}" stroke-width="2.2" stroke-linecap="round"/>
+             <circle cx="108" cy="80" r="5.5" fill="${card}" stroke="${color}" stroke-width="2"/>
+             <circle cx="108" cy="54" r="5" fill="${color}"/>
+             <circle cx="108" cy="46" r="4.5" fill="${c2}"/>
+             <circle cx="236" cy="46" r="5.5" fill="${card}" stroke="${c2}" stroke-width="2"/>
+             <circle cx="196" cy="70" r="5" fill="${color}"/>
+             <circle cx="196" cy="54" r="5" fill="${card}" stroke="${color}" stroke-width="2"/>
+             ${badge("main", 218, 30, accentSoft, color)}`
+          : `<rect x="56" y="32" width="106" height="62" rx="8" fill="${card}" stroke="${line}"/><text x="66" y="48" font-family="Consolas,monospace" font-size="10.5" font-weight="700" fill="${color}">+ feat: ui</text><rect x="66" y="54" width="70" height="4" rx="2" fill="${color}" opacity=".55"/><rect x="66" y="62" width="52" height="4" rx="2" fill="${color}" opacity=".4"/><text x="66" y="81" font-family="Consolas,monospace" font-size="10.5" font-weight="700" fill="${c2}">- old: css</text>
+             <path d="M168 62 H190" stroke="${color}" stroke-width="2"/><polygon points="186,57 196,62 186,67" fill="${color}"/>
+             <circle cx="238" cy="62" r="28" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><path d="M225 62 L234 71 L252 52" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>`;
         break;
-      case "office":
-        inner = variant % 3 === 0
-          ? `<rect x="76" y="14" width="66" height="86" rx="5" fill="#fff" stroke="#e4e4e7"/><rect x="94" y="26" width="80" height="86" rx="5" fill="#fff" stroke="#d4d4d8"/><rect x="106" y="38" width="48" height="9" rx="3" fill="${mid}"/><rect x="106" y="55" width="56" height="4" rx="2" fill="#d4d4d8"/><rect x="106" y="65" width="52" height="4" rx="2" fill="#d4d4d8"/><rect x="106" y="75" width="56" height="4" rx="2" fill="#d4d4d8"/><rect x="106" y="85" width="38" height="4" rx="2" fill="${color}" opacity=".6"/><rect x="192" y="26" width="82" height="74" rx="6" fill="${soft}" stroke="${mid}"/><text x="233" y="69" text-anchor="middle" font-family="Georgia,serif" font-size="16" font-weight="700" fill="${color}">DOC</text>`
-          : (variant % 3 === 1
-            ? `<rect x="42" y="18" width="236" height="76" rx="6" fill="#fff" stroke="#d4d4d8"/><line x1="42" y1="40" x2="278" y2="40" stroke="#e4e4e7"/><line x1="42" y1="58" x2="278" y2="58" stroke="#e4e4e7"/><line x1="42" y1="76" x2="278" y2="76" stroke="#e4e4e7"/><line x1="96" y1="18" x2="96" y2="94" stroke="#e4e4e7"/><line x1="164" y1="18" x2="164" y2="94" stroke="#e4e4e7"/><rect x="42" y="18" width="236" height="22" rx="6" fill="${color}" opacity=".16"/><rect x="52" y="46" width="30" height="6" rx="3" fill="${color}"/><rect x="106" y="46" width="40" height="6" rx="3" fill="#d4d4d8"/><rect x="174" y="46" width="60" height="6" rx="3" fill="${mid}"/><rect x="52" y="64" width="34" height="6" rx="3" fill="${color}" opacity=".5"/>`
-            : `<rect x="74" y="14" width="110" height="86" rx="6" fill="#fff" stroke="#d4d4d8"/><rect x="90" y="28" width="62" height="7" rx="3.5" fill="${color}"/><rect x="90" y="44" width="76" height="4" rx="2" fill="#d4d4d8"/><rect x="90" y="54" width="70" height="4" rx="2" fill="#d4d4d8"/><rect x="196" y="26" width="72" height="72" rx="12" fill="${color}"/><polygon points="224,48 250,62 224,76" fill="#fff"/>`);
+      case "test":
+        label = "TEST & QA";
+        art = v === 0
+          ? `<rect x="62" y="26" width="196" height="72" rx="9" fill="${card}" stroke="${line}"/>
+             ${[0, 1, 2].map((i) => `<rect x="76" y="${34 + i * 20}" width="14" height="14" rx="4" fill="${color}"/><path d="M79 ${41 + i * 20} l3.5 3.5 l5.5 -6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/><rect x="100" y="${38 + i * 20}" width="${84 + (i * 23) % 36}" height="6" rx="3" fill="${i === 1 ? accentMid : muteSoft}"/>`).join("")}
+             ${badge("PASS", 210, 34, "rgba(77,138,90,.12)", "#3f7a4c")}`
+          : (() => {
+            const pct = 86 + (hash % 13);
+            const dash = Math.round(169.6 * pct / 100);
+            return `<circle cx="116" cy="60" r="27" fill="none" stroke="${line}" stroke-width="6"/><circle cx="116" cy="60" r="27" fill="none" stroke="${color}" stroke-width="6" stroke-dasharray="${dash} 170" stroke-linecap="round" transform="rotate(-90 116 60)"/><text x="116" y="65" text-anchor="middle" font-family="Georgia,serif" font-size="15" font-weight="700" fill="${color}">${pct}%</text>
+             <rect x="162" y="34" width="104" height="52" rx="8" fill="${card}" stroke="${line}"/><rect x="174" y="45" width="${42 + (hash % 26)}" height="6" rx="3" fill="${color}"/><rect x="174" y="58" width="${60 + (hash % 22)}" height="5" rx="2.5" fill="${muteSoft}"/><rect x="174" y="69" width="${48 + (hash % 20)}" height="5" rx="2.5" fill="${accentMid}"/>`;
+          })();
+        break;
+      case "api":
+        label = "API / MCP";
+        art = v === 0
+          ? `<rect x="56" y="38" width="64" height="44" rx="8" fill="${card}" stroke="${color}" stroke-width="1.2"/>${badge("GET", 66, 50, accentSoft, color)}
+             <path d="M126 60 H166" stroke="${color}" stroke-width="2" stroke-dasharray="4 3"/><polygon points="162,55 172,60 162,65" fill="${color}"/>
+             <rect x="178" y="32" width="96" height="62" rx="9" fill="${card}" stroke="${line}"/><rect x="190" y="43" width="44" height="6" rx="3" fill="${color}"/><rect x="190" y="55" width="70" height="5" rx="2.5" fill="${muteSoft}"/><rect x="190" y="66" width="56" height="5" rx="2.5" fill="${muteSoft}"/><rect x="190" y="78" width="44" height="6" rx="3" fill="${c2}" opacity=".65"/>`
+          : `<circle cx="96" cy="60" r="23" fill="${card}" stroke="${color}" stroke-width="1.6"/><text x="96" y="64" text-anchor="middle" font-family="Georgia,serif" font-size="11" font-weight="700" fill="${color}">MCP</text>
+             ${[0, 1, 2].map((i) => { const ys = [36, 62, 88]; const x = 182 + (i === 1 ? 14 : 0); return `<path d="M119 60 C140 60 ${x - 20} ${ys[i]} ${x - 2} ${ys[i]}" fill="none" stroke="${color}" stroke-width="1.5" opacity=".6"/><rect x="${x}" y="${ys[i] - 10}" width="60" height="20" rx="5" fill="${i === 1 ? color : card}" ${i !== 1 ? `stroke="${line}"` : ""}/><rect x="${x + 10}" y="${ys[i] - 2}" width="40" height="4" rx="2" fill="${i === 1 ? "#fff" : muteSoft}"/>`; }).join("")}`;
+        break;
+      case "browser":
+        label = "WEB BROWSER";
+        art = v === 0
+          ? `<rect x="64" y="28" width="196" height="74" rx="9" fill="${card}" stroke="${line}"/><path d="M64 45 H260" stroke="${line}"/><rect x="96" y="34" width="118" height="6" rx="3" fill="#fff" stroke="${line}"/><circle cx="75" cy="37" r="2.5" fill="${c2}" opacity=".8"/>
+             <rect x="76" y="53" width="78" height="38" rx="5" fill="${accentSoft}"/><circle cx="108" cy="71" r="10" fill="none" stroke="${color}" stroke-width="2.8"/><line x1="115" y1="78" x2="125" y2="88" stroke="${color}" stroke-width="3.2" stroke-linecap="round"/>
+             <rect x="166" y="55" width="80" height="7" rx="3.5" fill="${color}" opacity=".8"/><rect x="166" y="69" width="66" height="5" rx="2.5" fill="${muteSoft}"/><rect x="166" y="80" width="46" height="5" rx="2.5" fill="${accentMid}"/>`
+          : `<rect x="78" y="30" width="166" height="72" rx="8" fill="${card}" stroke="${line}"/><rect x="78" y="30" width="166" height="18" rx="8" fill="${accentSoft}"/><rect x="92" y="58" width="58" height="7" rx="3.5" fill="${color}"/><rect x="162" y="58" width="58" height="7" rx="3.5" fill="${muteSoft}"/><rect x="92" y="74" width="130" height="5" rx="2.5" fill="${line}"/><rect x="92" y="85" width="104" height="5" rx="2.5" fill="${line}"/><circle cx="224" cy="86" r="12" fill="${color}"/><path d="M218 86 L222 90 L230 82" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>`;
+        break;
+      case "pdf":
+        label = "PDF / DOCS";
+        art = v === 0
+          ? `<rect x="64" y="28" width="66" height="78" rx="7" fill="${card}" stroke="${line}"/><rect x="74" y="40" width="38" height="14" rx="4" fill="${c2Soft}"/><text x="93" y="50.5" text-anchor="middle" font-family="Georgia,serif" font-size="10" font-weight="700" fill="${c2}">PDF</text><rect x="74" y="62" width="44" height="4" rx="2" fill="${muteSoft}"/><rect x="74" y="71" width="38" height="4" rx="2" fill="${muteSoft}"/><rect x="74" y="80" width="42" height="4" rx="2" fill="${muteSoft}"/>
+             <path d="M138 66 H162" stroke="${color}" stroke-width="2"/><polygon points="158,61 168,66 158,71" fill="${color}"/>
+             <rect x="176" y="28" width="76" height="74" rx="7" fill="${card}" stroke="${color}" stroke-width="1.3"/><line x1="176" y1="46" x2="252" y2="46" stroke="${line}"/><line x1="176" y1="62" x2="252" y2="62" stroke="${line}"/><line x1="176" y1="78" x2="252" y2="78" stroke="${line}"/><line x1="204" y1="38" x2="204" y2="92" stroke="${line}"/><line x1="228" y1="38" x2="228" y2="92" stroke="${line}"/><rect x="176" y="28" width="76" height="18" rx="6" fill="${accentSoft}"/>`
+          : `<rect x="72" y="28" width="176" height="78" rx="8" fill="${card}" stroke="${line}"/><rect x="86" y="40" width="54" height="7" rx="3" fill="${c2}"/><rect x="86" y="55" width="140" height="4.5" rx="2" fill="${muteSoft}"/><rect x="86" y="65" width="126" height="4.5" rx="2" fill="${muteSoft}"/><rect x="84" y="72" width="88" height="9" rx="3" fill="${accentMid}" opacity=".6"/><rect x="86" y="88" width="72" height="9" rx="4" fill="${color}" opacity=".85"/>`;
+        break;
+      case "excel":
+        label = "TABLE / XLSX";
+        art = `<rect x="60" y="28" width="200" height="76" rx="8" fill="${card}" stroke="${line}"/><rect x="60" y="28" width="200" height="20" rx="8" fill="${accentSoft}"/><rect x="60" y="40" width="200" height="8" fill="${accentSoft}"/>
+          <line x1="60" y1="66" x2="260" y2="66" stroke="${lineSoft}"/><line x1="60" y1="83" x2="260" y2="83" stroke="${lineSoft}"/>
+          <line x1="114" y1="28" x2="114" y2="104" stroke="${line}"/><line x1="178" y1="28" x2="178" y2="104" stroke="${line}"/><line x1="226" y1="28" x2="226" y2="104" stroke="${line}"/>
+          <rect x="68" y="35" width="32" height="5" rx="2.5" fill="${color}"/><rect x="122" y="35" width="40" height="5" rx="2.5" fill="${color}" opacity=".7"/>
+          <rect x="68" y="53" width="34" height="5" rx="2" fill="${muteSoft}"/><rect x="124" y="53" width="40" height="5" rx="2" fill="${muteSoft}"/><rect x="188" y="52" width="26" height="6" rx="2" fill="${color}" opacity=".55"/>
+          <rect x="68" y="72" width="38" height="5" rx="2" fill="${muteSoft}"/><rect x="124" y="72" width="30" height="5" rx="2" fill="${muteSoft}"/><rect x="186" y="71" width="30" height="6" rx="2" fill="${c2}" opacity=".6"/>
+          <rect x="112" y="64" width="68" height="17" fill="none" stroke="${color}" stroke-width="2"/>`;
+        break;
+      case "ppt":
+        label = "SLIDES";
+        art = `<rect x="82" y="40" width="150" height="64" rx="8" fill="${card}" stroke="${line}" transform="rotate(-5 157 72)"/><rect x="88" y="30" width="154" height="74" rx="9" fill="${card}" stroke="${color}" stroke-width="1.3"/><rect x="102" y="43" width="66" height="7" rx="3.5" fill="${color}"/><rect x="102" y="56" width="88" height="5" rx="2.5" fill="${muteSoft}"/><rect x="102" y="67" width="58" height="5" rx="2.5" fill="${muteSoft}"/><rect x="196" y="40" width="32" height="32" rx="6" fill="${accentSoft}"/><circle cx="212" cy="56" r="8" fill="${color}" opacity=".75"/><rect x="102" y="83" width="120" height="9" rx="3" fill="${accentSoft}"/>`;
+        break;
+      case "video":
+        label = "VIDEO";
+        art = v === 0
+          ? `<rect x="54" y="30" width="212" height="60" rx="9" fill="${card}" stroke="${line}"/><rect x="64" y="39" width="50" height="34" rx="5" fill="${accentSoft}"/><polygon points="82,48 98,56 82,64" fill="${color}"/><rect x="124" y="41" width="68" height="9" rx="4.5" fill="${color}" opacity=".75"/><rect x="124" y="56" width="46" height="5" rx="2.5" fill="${muteSoft}"/><rect x="200" y="41" width="56" height="9" rx="4.5" fill="${c2}" opacity=".7"/><rect x="200" y="56" width="38" height="5" rx="2.5" fill="${muteSoft}"/>
+             <rect x="54" y="93" width="212" height="8" rx="4" fill="${card}" stroke="${line}"/><rect x="58" y="95" width="118" height="4" rx="2" fill="${color}" opacity=".65"/>`
+          : (() => {
+            const shift = hash % 22;
+            return `<rect x="50" y="26" width="220" height="68" rx="8" fill="${card}" stroke="${line}"/>
+             ${[0, 1, 2].map((i) => `<rect x="${62 + i * 46}" y="34" width="40" height="26" rx="4" fill="${i === 1 ? color : accentMid}" opacity="${i === 1 ? 0.9 : 0.6}"/>`).join("")}
+             <rect x="204" y="34" width="56" height="26" rx="4" fill="${c2Soft}" stroke="${c2}" stroke-opacity=".4"/>
+             <rect x="62" y="68" width="192" height="10" rx="3" fill="#efece4"/>
+             <rect x="62" y="68" width="${64 + shift}" height="10" rx="3" fill="${color}" opacity=".8"/><rect x="${130 + shift}" y="68" width="${50 - shift / 2}" height="10" fill="${c2}" opacity=".55"/>
+             <line x1="${98 + shift}" y1="30" x2="${98 + shift}" y2="90" stroke="${c2}" stroke-width="2"/><circle cx="${98 + shift}" cy="30" r="3" fill="${c2}"/>`;
+          })();
+        break;
+      case "audio":
+        label = "AUDIO / TTS";
+        art = `<rect x="56" y="32" width="208" height="56" rx="10" fill="${card}" stroke="${line}"/>` +
+          Array.from({ length: 34 }, (_, i) => {
+            const h = 6 + Math.abs(Math.sin(i * 0.52 + (hash % 17))) * 34;
+            const x = 66 + i * 5.8;
+            return `<rect x="${x.toFixed(1)}" y="${(60 - h / 2).toFixed(1)}" width="2.8" height="${h.toFixed(1)}" rx="1.4" fill="${i > 13 && i < 21 ? c2 : color}" opacity="${(0.4 + (i % 5) * 0.13).toFixed(2)}"/>`;
+          }).join("");
+        break;
+      case "image":
+      case "design":
+        label = "DESIGN";
+        art = v === 0
+          ? `<circle cx="122" cy="58" r="30" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><circle cx="150" cy="58" r="30" fill="none" stroke="${c2}" stroke-width="1.4" stroke-dasharray="4 3"/><rect x="198" y="30" width="66" height="66" rx="9" fill="${card}" stroke="${line}"/>${[0, 1, 2, 3].map((i) => `<circle cx="${213 + (i % 2) * 34}" cy="${46 + Math.floor(i / 2) * 32}" r="10" fill="${i === 0 ? color : i === 1 ? c2 : i === 2 ? "#d8b26a" : "#7ea984"}" opacity="${i === 0 ? 1 : 0.8}"/>`).join("")}`
+          : `<rect x="64" y="30" width="114" height="74" rx="9" fill="${card}" stroke="${line}"/><rect x="75" y="40" width="92" height="38" rx="6" fill="${accentSoft}"/><circle cx="144" cy="52" r="7" fill="${c2}" opacity=".8"/><path d="M80 74 L100 58 L114 67 L128 55 L158 74 Z" fill="${color}" opacity=".8"/><rect x="75" y="87" width="60" height="5" rx="2.5" fill="${muteSoft}"/><rect x="190" y="32" width="68" height="70" rx="9" fill="${card}" stroke="${line}"/><rect x="200" y="42" width="48" height="24" rx="5" fill="${color}" opacity=".22"/><rect x="200" y="73" width="38" height="5" rx="2.5" fill="${color}"/><rect x="200" y="85" width="48" height="5" rx="2.5" fill="${muteSoft}"/>`;
         break;
       case "data":
-        inner = `<rect x="28" y="20" width="176" height="74" rx="6" fill="#fff" stroke="#e4e4e7"/><line x1="42" y1="80" x2="190" y2="80" stroke="#e4e4e7"/><rect x="50" y="58" width="16" height="22" rx="2" fill="${mid}"/><rect x="76" y="44" width="16" height="36" rx="2" fill="${color}" opacity=".45"/><rect x="102" y="52" width="16" height="28" rx="2" fill="${mid}"/><rect x="128" y="32" width="16" height="48" rx="2" fill="${color}" opacity=".75"/><rect x="154" y="26" width="16" height="54" rx="2" fill="${color}"/><polyline points="58,52 84,38 110,46 136,24 162,20" fill="none" stroke="${color}" stroke-width="2"/><rect x="220" y="24" width="76" height="70" rx="6" fill="${color}"/><text x="258" y="56" text-anchor="middle" font-family="Georgia,serif" font-size="16" font-weight="700" fill="#fff">DATA</text><rect x="238" y="68" width="40" height="4" rx="2" fill="rgba(255,255,255,.5)"/>`;
+        label = "DATA & SQL";
+        art = `<rect x="58" y="32" width="136" height="68" rx="8" fill="${card}" stroke="${line}"/><line x1="70" y1="88" x2="184" y2="88" stroke="${line}"/><rect x="78" y="68" width="13" height="20" rx="2" fill="${accentMid}"/><rect x="100" y="58" width="13" height="30" rx="2" fill="${color}" opacity=".5"/><rect x="122" y="63" width="13" height="25" rx="2" fill="${accentMid}"/><rect x="144" y="48" width="13" height="40" rx="2" fill="${color}" opacity=".8"/><rect x="166" y="44" width="13" height="44" rx="2" fill="${color}"/>
+          <ellipse cx="232" cy="40" rx="27" ry="8" fill="${card}" stroke="${color}" stroke-width="1.4"/><path d="M205 40 V88 A27 8 0 0 0 259 88 V40" fill="${card}" stroke="${color}" stroke-width="1.4"/><path d="M205 64 A27 8 0 0 0 259 64" fill="none" stroke="${color}" stroke-width="1.2"/>`;
         break;
-      case "design":
-        inner = variant === 0
-          ? `<circle cx="108" cy="54" r="34" fill="${soft}" stroke="${color}" stroke-width="1.4"/><circle cx="138" cy="54" r="34" fill="none" stroke="${color}" stroke-width="1.4" stroke-dasharray="4 3"/><rect x="182" y="24" width="46" height="64" rx="6" fill="#fff" stroke="${mid}"/><circle cx="197" cy="41" r="6" fill="${color}"/><circle cx="213" cy="41" r="6" fill="${color}" opacity=".55"/><rect x="190" y="58" width="30" height="5" rx="2.5" fill="${mid}"/><rect x="190" y="70" width="22" height="5" rx="2.5" fill="#d4d4d8"/><rect x="240" y="34" width="50" height="44" rx="22" fill="${color}"/><circle cx="265" cy="56" r="10" fill="#fff" opacity=".9"/>`
-          : (variant === 1
-            ? `<rect x="34" y="18" width="252" height="76" rx="8" fill="#fff" stroke="${mid}"/><circle cx="66" cy="40" r="10" fill="${color}"/><circle cx="66" cy="66" r="10" fill="${color}" opacity=".55"/><circle cx="92" cy="53" r="10" fill="${color}" opacity=".3"/><rect x="122" y="30" width="72" height="52" rx="6" fill="${soft}" stroke="${color}" stroke-width="1.2"/><path d="M134 70 L152 50 L164 62 L178 44 L188 70 Z" fill="${color}" opacity=".8"/><rect x="210" y="32" width="60" height="8" rx="4" fill="${color}"/><rect x="210" y="48" width="48" height="6" rx="3" fill="#d4d4d8"/><rect x="210" y="62" width="54" height="6" rx="3" fill="#e4e4e7"/>`
-            : (variant === 2
-              ? `<path d="M56 20 H96 V42 A12 12 0 0 1 72 42 V20 Z" fill="${color}"/><path d="M96 20 H136 V62 H96 Z" fill="${color}" opacity=".55"/><path d="M136 20 H176 V50 A12 12 0 0 1 152 50 V20 Z" fill="${color}" opacity=".25"/><circle cx="218" cy="42" r="22" fill="none" stroke="${color}" stroke-width="3"/><circle cx="248" cy="74" r="14" fill="${color}"/><circle cx="204" cy="78" r="8" fill="${color}" opacity=".45"/>`
-              : `<rect x="30" y="20" width="120" height="74" rx="6" fill="#fff" stroke="${mid}"/><rect x="42" y="32" width="44" height="24" rx="4" fill="${color}"/><rect x="92" y="32" width="46" height="24" rx="4" fill="${mid}"/><rect x="42" y="64" width="96" height="6" rx="3" fill="#d4d4d8"/><rect x="42" y="76" width="64" height="6" rx="3" fill="${color}" opacity=".5"/><rect x="168" y="20" width="120" height="74" rx="6" fill="${color}"/><circle cx="228" cy="57" r="22" fill="#fff" opacity=".92"/><circle cx="228" cy="57" r="9" fill="${color}"/>`));
-        break;
-      case "media":
-        inner = `<rect x="28" y="28" width="168" height="56" rx="8" fill="#fff" stroke="#e4e4e7"/>` +
-          Array.from({ length: 34 }, (_, i) => {
-            const h = 6 + Math.abs(Math.sin(i * 0.55 + hash)) * 32;
-            return `<rect x="${38 + i * 4.6}" y="${56 - h / 2}" width="2.6" height="${h.toFixed(1)}" rx="1.3" fill="${color}" opacity="${0.35 + (i % 5) * 0.13}"/>`;
-          }).join("") +
-          `<circle cx="248" cy="56" r="28" fill="${color}"/><polygon points="242,44 262,56 242,68" fill="#fff"/>`;
+      case "search":
+        label = "RESEARCH";
+        art = `<circle cx="118" cy="54" r="24" fill="${card}" stroke="${color}" stroke-width="2"/><path d="M136 71 L155 90" stroke="${color}" stroke-width="5.5" stroke-linecap="round"/><circle cx="118" cy="54" r="17" fill="${accentSoft}"/><rect x="108" y="48" width="20" height="3.5" rx="1.7" fill="${color}"/><rect x="111" y="56" width="14" height="3.5" rx="1.7" fill="${color}" opacity=".7"/>
+          <rect x="164" y="32" width="102" height="17" rx="5" fill="${card}" stroke="${line}"/><rect x="174" y="38.5" width="58" height="4" rx="2" fill="${muteSoft}"/><rect x="164" y="54" width="102" height="17" rx="5" fill="${accentSoft}"/><rect x="174" y="60.5" width="76" height="4" rx="2" fill="${color}"/><rect x="164" y="76" width="102" height="17" rx="5" fill="${card}" stroke="${line}"/><rect x="174" y="82.5" width="52" height="4" rx="2" fill="${muteSoft}"/>`;
         break;
       case "security":
-        inner = `<path d="M92 22 L132 34 L132 62 C132 82 112 92 92 98 C72 92 52 82 52 62 L52 34 Z" fill="${soft}" stroke="${color}" stroke-width="1.6"/><path d="M76 58 L88 70 L110 46" fill="none" stroke="${color}" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><rect x="158" y="26" width="128" height="60" rx="6" fill="#fff" stroke="#e4e4e7"/><rect x="170" y="38" width="44" height="6" rx="3" fill="#e4e4e7"/><rect x="222" y="38" width="26" height="6" rx="3" fill="#dc2626" opacity=".65"/><rect x="170" y="52" width="60" height="6" rx="3" fill="#e4e4e7"/><rect x="238" y="52" width="30" height="6" rx="3" fill="${color}" opacity=".6"/><rect x="170" y="66" width="36" height="6" rx="3" fill="${color}" opacity=".8"/>`;
+        label = "SECURITY";
+        art = `<path d="M112 28 L148 39 V62 C148 80 130 90 112 96 C94 90 76 80 76 62 V39 Z" fill="${card}" stroke="${color}" stroke-width="1.5"/><path d="M112 34 L141 43 V62 C141 75 127 83 112 88 C97 83 83 75 83 62 V43 Z" fill="${accentSoft}"/><path d="M99 61 L108 70 L126 51" fill="none" stroke="${color}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="166" y="34" width="102" height="58" rx="8" fill="${card}" stroke="${line}"/><rect x="177" y="45" width="40" height="6" rx="3" fill="${muteSoft}"/><rect x="223" y="45" width="28" height="6" rx="3" fill="${c2}" opacity=".75"/><rect x="177" y="60" width="50" height="6" rx="3" fill="${muteSoft}"/><rect x="233" y="60" width="18" height="6" rx="3" fill="${color}"/><rect x="177" y="75" width="34" height="6" rx="3" fill="${color}" opacity=".7"/>`;
+        break;
+      case "deploy":
+        label = "DEPLOY";
+        art = [[0, 0.5, 44], [1, 0.75, 62], [2, 1, 80]].map(([i, op, y]) => `<path d="M96 ${y} L150 ${y - 16} L204 ${y} L150 ${y + 16} Z" fill="${color}" opacity="${op}"/>`).join("") +
+          `<path d="M234 52 V82 M227 75 L234 82 L241 75" fill="none" stroke="${c2}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="234" cy="40" r="5.5" fill="${c2}" opacity=".75"/>`;
+        break;
+      case "write":
+      case "translate":
+        label = theme === "translate" ? "TRANSLATE" : "WRITING";
+        art = `<rect x="62" y="28" width="124" height="76" rx="8" fill="${card}" stroke="${line}"/><rect x="75" y="40" width="54" height="7" rx="3" fill="${color}"/>${[0, 1, 2, 3].map((i) => `<rect x="75" y="${54 + i * 10}" width="${94 - (i % 2) * 20}" height="4" rx="2" fill="${muteSoft}"/>`).join("")}<rect x="73" y="73" width="52" height="9" rx="2" fill="${accentMid}" opacity=".55"/>
+          <circle cx="226" cy="64" r="28" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><path d="M210 59 H242 M226 49 V59 M216 59 C218 71 233 73 237 61" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"/>`;
+        break;
+      case "code":
+        label = "CODE";
+        art = v === 0
+          ? `<rect x="72" y="28" width="176" height="74" rx="8" fill="${card}" stroke="${line}"/><rect x="72" y="28" width="176" height="16" rx="8" fill="#efece4"/><circle cx="84" cy="36" r="2.4" fill="${c2}" opacity=".7"/><circle cx="92" cy="36" r="2.4" fill="#d8b26a"/><circle cx="100" cy="36" r="2.4" fill="#7ea984"/>
+             ${[[0, 26, 58, 1], [1, 34, 44, 0], [1, 20, 64, 2], [1, 48, 28, 0], [0, 18, 46, 1]].map(([ind, w1, w2, tone], i) => `<rect x="${86 + ind * 12}" y="${50 + i * 10}" width="${w1}" height="4.5" rx="2.2" fill="${tone === 1 ? color : tone === 2 ? c2 : muteSoft}"/><rect x="${86 + ind * 12 + w1 + 5}" y="${50 + i * 10}" width="${w2}" height="4.5" rx="2.2" fill="${muteSoft}" opacity=".75"/>`).join("")}<rect x="216" y="84" width="6" height="10" fill="${color}" opacity=".8"/>`
+          : `<rect x="58" y="32" width="114" height="66" rx="8" fill="${card}" stroke="${line}"/><text x="70" y="58" font-family="Consolas,monospace" font-size="19" font-weight="700" fill="${color}">&lt;/&gt;</text><rect x="70" y="70" width="78" height="5" rx="2.5" fill="${muteSoft}"/><rect x="70" y="82" width="54" height="5" rx="2.5" fill="${accentMid}"/>
+             <path d="M180 66 H202" stroke="${color}" stroke-width="1.8" stroke-dasharray="3 3"/><circle cx="236" cy="66" r="27" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><path d="M224 59 L215 66 L224 73 M248 59 L257 66 L248 73 M240 53 L232 79" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"/>`;
         break;
       default:
-        inner = variant % 3 === 0
-          ? `<rect x="24" y="22" width="132" height="68" rx="8" fill="#fff" stroke="${mid}"/><rect x="38" y="34" width="36" height="6" rx="3" fill="${color}"/><rect x="38" y="48" width="94" height="5" rx="2.5" fill="#e4e4e7"/><rect x="38" y="60" width="80" height="5" rx="2.5" fill="#e4e4e7"/><rect x="38" y="72" width="56" height="5" rx="2.5" fill="${mid}"/><path d="M176 56 H218" stroke="${color}" stroke-width="1.6" stroke-dasharray="3 3"/><circle cx="252" cy="56" r="28" fill="${soft}" stroke="${color}" stroke-width="1.5"/><circle cx="252" cy="56" r="16" fill="none" stroke="${color}" stroke-width="1.4"/><circle cx="252" cy="56" r="4.5" fill="${color}"/>`
-          : (variant % 3 === 1
-            ? `<circle cx="64" cy="54" r="22" fill="#fff" stroke="${color}" stroke-width="1.5"/><circle cx="160" cy="30" r="16" fill="${soft}" stroke="${color}" stroke-width="1.5"/><circle cx="162" cy="82" r="16" fill="${soft}" stroke="${color}" stroke-width="1.5"/><circle cx="256" cy="54" r="26" fill="${color}"/><path d="M86 54 L142 32 M86 54 L144 80 M178 32 L230 50 M178 80 L230 58" stroke="${color}" stroke-width="1.4" opacity=".55"/>`
-            : `<rect x="36" y="18" width="248" height="24" rx="5" fill="#fff" stroke="${mid}"/><rect x="48" y="27" width="46" height="6" rx="3" fill="${color}"/><rect x="36" y="46" width="248" height="24" rx="5" fill="#fff" stroke="${mid}"/><rect x="48" y="55" width="86" height="6" rx="3" fill="${mid}"/><rect x="212" y="54" width="58" height="8" rx="4" fill="${color}" opacity=".7"/><rect x="36" y="74" width="248" height="24" rx="5" fill="${soft}" stroke="${mid}"/><rect x="48" y="83" width="62" height="6" rx="3" fill="${color}"/>`);
+        label = "WORKFLOW";
+        art = v === 0
+          ? `<rect x="46" y="42" width="54" height="34" rx="8" fill="${card}" stroke="${line}"/><rect x="58" y="56" width="30" height="6" rx="3" fill="${color}"/><path d="M104 59 H132" stroke="${color}" stroke-width="1.8"/><polygon points="128,54 137,59 128,64" fill="${color}"/><rect x="142" y="36" width="52" height="46" rx="9" fill="${accentSoft}" stroke="${color}" stroke-width="1.3"/><circle cx="168" cy="53" r="7" fill="${color}" opacity=".7"/><rect x="155" y="68" width="26" height="4" rx="2" fill="${color}"/><path d="M198 59 H226" stroke="${color}" stroke-width="1.8"/><polygon points="222,54 231,59 222,64" fill="${color}"/><circle cx="258" cy="59" r="21" fill="${card}" stroke="${c2}" stroke-width="1.6"/><path d="M250 59 L256 65 L266 54" fill="none" stroke="${c2}" stroke-width="2.4" stroke-linecap="round"/>`
+          : `<circle cx="86" cy="60" r="16" fill="${card}" stroke="${color}" stroke-width="1.6"/><circle cx="160" cy="36" r="13" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><circle cx="162" cy="86" r="13" fill="${accentSoft}" stroke="${color}" stroke-width="1.4"/><circle cx="238" cy="60" r="20" fill="${card}" stroke="${c2}" stroke-width="1.6"/><path d="M102 60 L145 38 M102 60 L147 82 M172 40 L217 56 M175 82 L218 64" stroke="${color}" stroke-width="1.4" opacity=".55"/>`;
     }
-    return `<svg class="cover-art" viewBox="0 0 320 112" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${commonGrid}${inner}</svg>`;
+
+    const rawTag = String((skill.tags && skill.tags[0]) || "").toUpperCase().replace(/[^A-Z0-9一-龥+#/ .&-]/g, "").trim().slice(0, 14);
+    const footTag = (rawTag ? rawTag + " · " : "") + label;
+    const tagShort = footTag.length > 24 ? footTag.slice(0, 23) : footTag;
+    return `<svg class="cover-art" viewBox="0 0 320 116" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${defs}${bgLayer}${art}${tagLabel(tagShort)}</svg>`;
   }
 
   function renderInlineMetrics() {
@@ -189,11 +353,10 @@
     ].join("");
     $("categoryList").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
-        state.category = b.dataset.cat;
-        exitSearchIfNeeded();
+        state.category = state.category === b.dataset.cat ? "" : b.dataset.cat;
         switchView("skills");
         renderSidebar();
-        loadSkills();
+        if (state.searchMode) renderSearchResults(); else loadSkills();
       };
     });
 
@@ -206,10 +369,9 @@
     $("platformList").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         state.platform = b.dataset.plat;
-        exitSearchIfNeeded();
         switchView("skills");
         renderSidebar();
-        loadSkills();
+        if (state.searchMode) renderSearchResults(); else loadSkills();
       };
     });
 
@@ -217,21 +379,48 @@
     $("runtimeList").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         state.runtime = b.dataset.rt;
-        exitSearchIfNeeded();
         switchView("skills");
         renderSidebar();
-        loadSkills();
+        if (state.searchMode) renderSearchResults(); else loadSkills();
       };
     });
+  }
+
+  function syncSortTabs() {
+    const semanticBtn = $("sortSemanticBtn");
+    if (semanticBtn) semanticBtn.classList.toggle("hidden", !state.searchMode);
+    const hotBtn = $("sortHotBtn");
+    if (hotBtn) hotBtn.textContent = state.searchMode ? "综合推荐" : "推荐";
+    document.querySelectorAll("#sortTabs .sort-btn").forEach((x) => {
+      x.classList.toggle("active", x.dataset.sort === state.sort);
+    });
+  }
+
+  function resetSearchFilters() {
+    state.category = "";
+    state.platform = "";
+    state.runtime = "";
+    state.minStars = 0;
+    state.minScore = 0;
+    state.safeDeps = false;
+    state.keyword = "";
+    $("keywordFilterInput").value = "";
+    state.sort = "hot";
+    renderSidebar();
+    renderActiveFilterBar();
+    syncSortTabs();
   }
 
   function exitSearchIfNeeded() {
     if (state.searchMode) {
       state.searchMode = false;
       state.searchQuery = "";
+      state.searchPool = [];
+      state.searchMeta = null;
       $("searchBanner").classList.add("hidden");
       $("hotNeeds").classList.remove("hidden");
       $("topSearchInput").value = "";
+      resetSearchFilters();
     }
   }
 
@@ -246,13 +435,12 @@
       const r = RUNTIME_META.find((x) => x.key === state.runtime);
       chips.push(`<button class="chip-filter active" data-clear="runtime">${esc(r ? r.label : state.runtime)} <span class="cf-close">${icon("close", 12)}</span></button>`);
     }
-    if (!chips.length && !state.keyword && !state.searchMode) chips.push(`<span class="muted-inline">全部分类 · 社交平台推荐出处的技能优先展示</span>`);
     $("activeFiltersBar").innerHTML = chips.join("");
     $("activeFiltersBar").querySelectorAll("button[data-clear]").forEach((b) => {
       b.onclick = () => {
         state[b.dataset.clear] = "";
         renderSidebar();
-        loadSkills();
+        if (state.searchMode) renderSearchResults(); else loadSkills();
       };
     });
   }
@@ -265,6 +453,22 @@
         runNaturalSearch(b.dataset.need);
       };
     });
+  }
+
+  function scorePillHtml(skill, isSearch) {
+    if (isSearch && skill.scores) {
+      const sc = skill.scores;
+      const tier = sc.total >= 78 ? "high" : sc.total >= 64 ? "mid" : "";
+      const tip = "综合分 " + sc.total + " = 语义 " + sc.relevance + "×65% + 信誉 " + sc.trust + "×14% + 社区推荐 " + sc.social + "×10% + 活跃 " + sc.maintain + "×6% + 质量 " + sc.quality + "×5%";
+      return `<span class="score-pill ${tier}" title="${esc(tip)}">综合 <b>${sc.total}</b></span>`;
+    }
+    if (!isSearch && typeof skill.baseScore === "number") {
+      const tier = skill.baseScore >= 72 ? "high" : skill.baseScore >= 52 ? "mid" : "";
+      const q = skill.qualityScores || {};
+      const tip = `信誉 ${q.trust}×25% + 社区推荐 ${q.social}×35% + 活跃 ${q.maintain}×20% + 质量 ${q.quality}×20%`;
+      return `<span class="score-pill ${tier}" title="${esc(tip)}">评分 <b>${skill.baseScore}</b></span>`;
+    }
+    return "";
   }
 
   function skillCardHtml(skill, idx, isSearch) {
@@ -287,7 +491,10 @@
         <div class="cover-quick"><button class="cq-btn" data-copy="${esc(skill.installCmd)}" title="复制安装命令">${icon("copy", 13)} 复制命令</button></div>
       </div>
       <div class="card-body">
-        <div class="card-tags">${tags || esc(cat.en.toUpperCase())}</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
+          <div class="card-tags" style="margin-bottom:0">${tags || esc(cat.en.toUpperCase())}</div>
+          ${scorePillHtml(skill, isSearch)}
+        </div>
         <h3 class="card-title" data-open="${esc(skill.id)}" title="${esc(skill.name)}">${esc(skill.name)}</h3>
         <p class="card-summary">${esc(skill.summary)}</p>
         ${reason}
@@ -324,32 +531,29 @@
       el.onclick = async (e) => {
         e.stopPropagation();
         const id = el.dataset.up;
-        if (!state.upvoted.has(id)) {
-          state.upvoted.add(id);
-          el.classList.add("active");
-          try { await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "up", delta: 1 }) }); } catch {}
-          showToast("已标记为「有用」");
-        } else {
-          showToast("已点赞过这个技能");
-        }
-        saveSets();
+        try {
+          const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "up" }) });
+          if (r.active) state.upvoted.add(id); else state.upvoted.delete(id);
+          document.querySelectorAll('[data-up="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
+          saveSets();
+          showToast(r.active ? "已标记为「有用」" : "已取消「有用」");
+        } catch (err) { showToast(err.message); }
       };
     });
     container.querySelectorAll("[data-save]").forEach((el) => {
       el.onclick = async (e) => {
         e.stopPropagation();
         const id = el.dataset.save;
-        const has = state.saved.has(id);
-        if (has) state.saved.delete(id);
-        else state.saved.add(id);
-        el.classList.toggle("active", !has);
-        try { await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "save", delta: has ? -1 : 1 }) }); } catch {}
-        showToast(has ? "已取消收藏" : "已收藏这个技能");
-        saveSets();
+        try {
+          const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "save" }) });
+          if (r.active) state.saved.add(id); else state.saved.delete(id);
+          document.querySelectorAll('[data-save="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
+          saveSets();
+          showToast(r.active ? "已收藏这个技能" : "已取消收藏");
+        } catch (err) { showToast(err.message); }
       };
     });
   }
-
   function renderSkillGrid(items, isSearch) {
     const grid = $("cardGrid");
     if (!items.length) {
@@ -366,7 +570,7 @@
       const shownIds = new Set(items.map((s) => s.id));
       const cats = [...new Set(items.map((s) => s.category))];
       extra.classList.remove("hidden");
-      extra.innerHTML = `<div class="ser-head"><span class="ser-title">相近分类技能</span><span class="ser-sub">点击技能名查看详情与社交平台推荐出处</span></div>` +
+      extra.innerHTML = `<div class="ser-head"><span class="ser-title">相近分类技能</span></div>` +
         cats.map((ck) => {
           const c = catByKey(ck);
           return `<div class="ser-group"><div class="ser-cat"><span class="cat-dot" style="background:${c.color}"></span>${esc(c.label)}</div><div class="ser-chips" data-ser-cat="${esc(ck)}"></div></div>`;
@@ -384,18 +588,119 @@
     }
   }
 
+  function filterAndSortPool(pool, f) {
+    let r = [...pool];
+    if (f.category) r = r.filter((s) => s.category === f.category);
+    if (f.platform) r = r.filter((s) => (s.platforms || []).includes(f.platform));
+    if (f.runtime) r = r.filter((s) => s.runtime === f.runtime);
+    if (f.minStars) r = r.filter((s) => (s.stars || 0) >= f.minStars);
+    if (f.minScore) r = r.filter((s) => ((s.scores && s.scores.total) || 0) >= f.minScore);
+    if (f.safeDeps) r = r.filter((s) => !(s.deps || []).some((d) => /API Key|联网/.test(d)));
+    const kw = (f.keyword || "").trim().toLowerCase();
+    if (kw) {
+      const toks = kw.split(/\s+/).filter(Boolean);
+      r = r.filter((s) => {
+        const hay = (s.name + " " + s.summary + " " + (s.tags || []).join(" ") + " " + (s.needs || []).join(" ")).toLowerCase();
+        return toks.every((t) => hay.includes(t));
+      });
+    }
+    if (f.sort === "semantic") r.sort((a, b) => (b.scores?.relevance || 0) - (a.scores?.relevance || 0) || (b.scores?.total || 0) - (a.scores?.total || 0));
+    else if (f.sort === "stars") r.sort((a, b) => (b.stars || 0) - (a.stars || 0) || (b.scores?.total || 0) - (a.scores?.total || 0));
+    else if (f.sort === "mentions") r.sort((a, b) => (b.mentionsCount || 0) - (a.mentionsCount || 0) || (b.scores?.social || 0) - (a.scores?.social || 0));
+    else if (f.sort === "recent") r.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
+    else r.sort((a, b) => (b.scores?.total || 0) - (a.scores?.total || 0) || (b.scores?.relevance || 0) - (a.scores?.relevance || 0));
+    if (!f.sort || f.sort === "hot" || f.sort === "composite") {
+      const picked = [];
+      const deferred = [];
+      const counts = new Map();
+      for (const s of r) {
+        if (counts.get(s.repo) >= 2) { deferred.push(s); continue; }
+        counts.set(s.repo, (counts.get(s.repo) || 0) + 1);
+        picked.push(s);
+      }
+      r = [...picked, ...deferred];
+    }
+    return r;
+  }
+
+  function searchFilters() {
+    return {
+      category: state.category, platform: state.platform, runtime: state.runtime,
+      minStars: state.minStars, minScore: state.minScore, safeDeps: state.safeDeps,
+      keyword: state.keyword, sort: state.sort,
+    };
+  }
+
+  function renderSearchFilterPanel() {
+    const el = $("searchFilterPanel");
+    if (!el || !state.searchMode || !state.searchPool.length) {
+      if (el) { el.classList.add("hidden"); el.innerHTML = ""; }
+      return;
+    }
+    el.classList.remove("hidden");
+    const pool = state.searchPool;
+    const base = pool.filter((s) =>
+      (!state.platform || (s.platforms || []).includes(state.platform)) &&
+      (!state.runtime || s.runtime === state.runtime)
+    );
+    const catCounts = {};
+    for (const s of base) catCounts[s.category] = (catCounts[s.category] || 0) + 1;
+    const catPills = Object.entries(catCounts).sort((a, b) => b[1] - a[1]).map(([ck, n]) => {
+      const c = catByKey(ck);
+      return `<button class="sf-pill ${state.category === ck ? "active" : ""}" data-sf="category" data-val="${esc(ck)}"><span class="cat-dot" style="background:${c.color}"></span>${esc(c.label)} ${n}</button>`;
+    }).join("");
+    const platPills = Object.keys(PLATFORM_META).filter((pk) => pool.some((s) => (s.platforms || []).includes(pk))).map((pk) =>
+      `<button class="sf-pill ${state.platform === pk ? "active" : ""}" data-sf="platform" data-val="${pk}">${PLATFORM_META[pk].short}</button>`
+    ).join("");
+    const starOpts = [[0, "不限"], [100, "≥100"], [1000, "≥1k"], [10000, "≥1w"]].map(([v, l]) =>
+      `<button class="sf-pill ${state.minStars === v ? "active" : ""}" data-sf="minStars" data-val="${v}">${l}</button>`
+    ).join("");
+    const scoreOpts = [[0, "不限"], [55, "≥55"], [65, "≥65"], [75, "≥75"]].map(([v, l]) =>
+      `<button class="sf-pill ${state.minScore === v ? "active" : ""}" data-sf="minScore" data-val="${v}">${l}</button>`
+    ).join("");
+    el.innerHTML = `
+      ${catPills ? `<div class="sf-group"><span>分类</span><button class="sf-pill ${!state.category ? "active" : ""}" data-sf="category" data-val="">全部</button>${catPills}</div>` : ""}
+      ${platPills ? `<div class="sf-group"><span>来源</span><button class="sf-pill ${!state.platform ? "active" : ""}" data-sf="platform" data-val="">全部</button>${platPills}</div>` : ""}
+      <div class="sf-group"><span>Stars</span>${starOpts}</div>
+      <div class="sf-group"><span>评分</span>${scoreOpts}</div>
+      <div class="sf-group"><button class="sf-pill ${state.safeDeps ? "active" : ""}" data-sf="safeDeps" data-val="1">免 API / 联网</button></div>
+      <button class="sf-reset" id="sfResetBtn">重置</button>`;
+
+    el.querySelectorAll("[data-sf]").forEach((b) => {
+      b.onclick = () => {
+        const key = b.dataset.sf;
+        if (key === "safeDeps") state.safeDeps = !state.safeDeps;
+        else if (key === "category") state.category = state.category === b.dataset.val ? "" : b.dataset.val;
+        else if (key === "platform") state.platform = state.platform === b.dataset.val ? "" : b.dataset.val;
+        else state[key] = Number(b.dataset.val) || 0;
+        renderSidebar();
+        renderSearchResults();
+      };
+    });
+    $("sfResetBtn").onclick = () => { resetSearchFilters(); renderSearchResults(); };
+  }
+
+  function renderSearchResults() {
+    const filtered = filterAndSortPool(state.searchPool, searchFilters());
+    state.searchItems = filtered;
+    renderActiveFilterBar();
+    renderSearchFilterPanel();
+    syncSortTabs();
+    updateInlineTitle();
+    renderSkillGrid(filtered, true);
+  }
+
   async function loadSkills() {
     if (state.searchMode) {
-      renderActiveFilterBar();
-      renderSkillGrid(state.searchItems, true);
-      updateInlineTitle();
+      renderSearchResults();
       return;
     }
     $("cardGrid").innerHTML = Array.from({ length: 8 }, () => `<div class="skeleton-card"></div>`).join("");
     $("emptyState").classList.add("hidden");
     renderActiveFilterBar();
     updateInlineTitle();
-    const params = new URLSearchParams({ sort: state.sort, limit: "90" });
+    syncSortTabs();
+    const params = new URLSearchParams({ sort: state.sort === "semantic" ? "hot" : state.sort, limit: "90" });
     if (state.category) params.set("category", state.category);
     if (state.platform) params.set("platform", state.platform);
     if (state.runtime) params.set("runtime", state.runtime);
@@ -409,14 +714,14 @@
       $("feedInlineTitle").textContent = titleParts.length ? titleParts.join(" · ") : "全部技能";
       $("feedEyebrowText").textContent = `SKILL FEED — 显示 ${data.total} 个`;
     } catch (e) {
-      $("cardGrid").innerHTML = `<div style="padding:20px;color:#b91c1c">加载失败：${esc(e.message)}</div>`;
+      $("cardGrid").innerHTML = `<div style="padding:20px;color:#b3402a">加载失败：${esc(e.message)}</div>`;
     }
   }
 
   function updateInlineTitle() {
     if (state.searchMode) {
       $("feedInlineTitle").textContent = `需求检索结果 (${state.searchItems.length})`;
-      $("feedEyebrowText").textContent = "AI SEARCH";
+      $("feedEyebrowText").textContent = "SEARCH";
     } else {
       $("feedEyebrowText").textContent = "SKILL FEED";
     }
@@ -428,17 +733,20 @@
     switchView("skills");
     state.searchMode = true;
     state.searchQuery = q;
+    resetSearchFilters();
     $("hotNeeds").classList.add("hidden");
     $("searchBanner").classList.remove("hidden");
+    $("searchFilterPanel").classList.add("hidden");
     $("sbQuery").textContent = "「" + q + "」";
     $("sbModeBadge").textContent = "检索中";
-    $("sbMeta").innerHTML = `<span>正在理解需求、召回候选并由模型精排匹配理由…</span>`;
+    $("sbMeta").innerHTML = `<span>正在解析意图、召回候选并进行多维评分…</span>`;
     $("cardGrid").innerHTML = Array.from({ length: 4 }, () => `<div class="skeleton-card"></div>`).join("");
     $("emptyState").classList.add("hidden");
     const btn = $("aiSearchBtn");
     btn.classList.add("loading");
     btn.textContent = "分析中";
     updateInlineTitle();
+    syncSortTabs();
 
     try {
       const res = await api("/api/search", {
@@ -446,14 +754,17 @@
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ query: q }),
       });
-      state.searchItems = res.items || [];
+      if (q !== state.searchQuery) return;
+      state.searchPool = res.items || [];
+      for (const s of state.searchPool) if (s.scores) state.scoreCache[s.id] = s.scores;
+      state.searchMeta = res;
       const isAi = res.mode === "ai";
-      $("sbModeBadge").textContent = isAi ? "AI 需求匹配" : "关键词召回";
-      const kwChips = (res.queryInfo?.keywords || []).slice(0, 7).map((k) => `<button class="meta-chip" data-kw="${esc(k)}">${esc(k)}</button>`).join("");
+      $("sbModeBadge").textContent = isAi ? "AI 需求匹配" : "本地索引召回";
+      const kwChips = (res.queryInfo?.keywords || []).slice(0, 6).map((k) => `<button class="meta-chip" data-kw="${esc(k)}">${esc(k)}</button>`).join("");
       $("sbMeta").innerHTML = `
-        <span>从 ${res.searchedCount || 0} 个已核验技能中精选 ${state.searchItems.length} 个</span>
-        ${kwChips ? `<span>·</span><span>关联意图：</span>${kwChips}` : ""}
-        ${!isAi ? `<span>·</span><span>已自动切换本地索引排序</span>` : ""}
+        <span>从 ${res.searchedCount || 0} 个技能中筛出 ${res.poolSize || state.searchPool.length} 个候选</span>
+        ${kwChips ? `<span>·</span><span>意图：</span>${kwChips}` : ""}
+        ${!isAi ? `<span>·</span><span>模型暂不可用或已限流，已按本地多维分数排序</span>` : (res.fromCache ? `<span>·</span><span>已命中缓存</span>` : "")}
       `;
       $("sbMeta").querySelectorAll("[data-kw]").forEach((el) => {
         el.onclick = () => {
@@ -461,18 +772,19 @@
           runNaturalSearch(el.dataset.kw);
         };
       });
-      updateInlineTitle();
-      renderSkillGrid(state.searchItems, true);
+      renderSearchResults();
     } catch (e) {
+      state.searchPool = [];
       state.searchItems = [];
-      $("sbMeta").innerHTML = `<span>检索出错：${esc(e.message)}</span>`;
+      $("sbModeBadge").textContent = "未执行模型";
+      $("sbMeta").innerHTML = `<span>${esc(e.message)}</span>`;
+      renderActiveFilterBar();
       renderSkillGrid([], true);
     } finally {
       btn.classList.remove("loading");
       btn.textContent = "检索";
     }
   }
-
   async function openSkillDetail(id) {
     $("drawerBackdrop").classList.remove("hidden");
     $("skillDrawer").classList.remove("hidden");
@@ -482,12 +794,34 @@
 
     try {
       const data = await api("/api/skills/" + encodeURIComponent(id));
+      if (data.skill.myVotes) {
+        if (data.skill.myVotes.up) state.upvoted.add(id); else state.upvoted.delete(id);
+        if (data.skill.myVotes.save) state.saved.add(id); else state.saved.delete(id);
+        saveSets();
+      }
       renderSkillDetail(data);
     } catch (e) {
       $("drawerHead").innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span>加载失败</span><button class="icon-btn" id="dhClose">${icon("close", 16)}</button></div>`;
       $("drawerBody").innerHTML = `<div class="d-section">${esc(e.message)}</div>`;
       $("dhClose").onclick = closeDrawer;
     }
+  }
+
+  function renderScoreBreakdown(s) {
+    const fromSearch = state.scoreCache[s.id];
+    const q = s.qualityScores || {};
+    const pick = (k) => q[k] ?? fromSearch?.[k] ?? 0;
+    const bars = [];
+    if (fromSearch) bars.push(["语义相关度", fromSearch.relevance]);
+    bars.push(["社区信誉", pick("trust")], ["社交推荐", pick("social")], ["维护活跃", pick("maintain")], ["文档质量", pick("quality")]);
+    const total = fromSearch ? fromSearch.total : (s.baseScore || 0);
+    const label = fromSearch ? "综合评分（语义65% · 信誉14% · 社交10% · 活跃6% · 质量5%）" : "质量与热度分项（信誉25% · 社交35% · 活跃20% · 质量20%）";
+    return `<div class="score-breakdown">
+      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:2px">
+        <span>${label}</span><span class="score-pill high"><b>${total}</b></span>
+      </div>
+      ${bars.map(([name, v]) => `<div class="sb-row"><span>${name}</span><div class="sb-track"><i style="width:${Math.max(0, Math.min(100, v))}%"></i></div><b>${v}</b></div>`).join("")}
+    </div>`;
   }
 
   function renderSkillDetail(data) {
@@ -508,8 +842,8 @@
       </div>
       <div class="dh-actions">
         <button class="pill-btn" id="dhCopyMain">${icon("copy", 14)} 复制安装命令</button>
-        <a class="pill-btn ghost" href="${esc(s.githubUrl)}" target="_blank" rel="noopener">${icon("external-link", 14)} 打开 GitHub</a>
-        <button class="pill-btn ghost" id="dhUpBtn">${icon("thumbs-up", 14)} 有用</button>
+        <a class="pill-btn ghost" href="${esc(safeUrl(s.githubUrl))}" target="_blank" rel="noopener noreferrer">${icon("external-link", 14)} 打开 GitHub</a>
+        <button class="pill-btn ghost" id="dhUpBtn">${icon("thumbs-up", 14)} ${state.upvoted.has(s.id) ? "已标记有用" : "有用"}</button>
         <button class="pill-btn ghost" id="dhSearchSimilar">搜同类需求</button>
       </div>`;
 
@@ -524,11 +858,11 @@
               ${m.author ? `<span>@${esc(m.author)}</span>` : ""}
               <span class="mi-score">${fmtNum(m.score)} 互动 · ${fmtDate(m.created_at)}</span>
             </div>
-            <h4 class="mi-title"><a href="${esc(m.url)}" target="_blank" rel="noopener">${esc(m.title || m.url)}</a></h4>
+            <h4 class="mi-title"><a href="${esc(safeUrl(m.url))}" target="_blank" rel="noopener noreferrer">${esc(m.title || m.url)}</a></h4>
             ${m.note ? `<p class="mi-note">推荐理由：${esc(m.note)}</p>` : ""}
           </div>`;
         }).join("")}
-      </div>` : `<div class="muted-inline">来自 GitHub 代码检索的 SKILL.md 本体，未关联到具体社交推荐帖。</div>`;
+      </div>` : "";
 
     const needsHtml = (s.needs || []).map((n) => `<button class="need-chip" data-need="${esc(n)}">${esc(n)} ${icon("chevron-right", 13)}</button>`).join("");
     const depsHtml = (s.deps || []).map((d) => `<span class="tag-chip">${esc(d)}</span>`).join("");
@@ -539,6 +873,7 @@
         <p class="d-summary">${esc(s.summary)}</p>
         ${s.reason ? `<div class="d-reason">匹配理由：${esc(s.reason)}</div>` : ""}
         <div class="tag-row">${(s.tags || []).map((t) => `<span class="tag-chip">${esc(t)}</span>`).join("")}</div>
+        ${renderScoreBreakdown(s)}
       </div>
 
       <div class="d-section">
@@ -586,11 +921,14 @@
     $("dInstallCopy").onclick = () => copyText(s.installCmd);
     $("dhClose").onclick = closeDrawer;
     $("dhUpBtn").onclick = async () => {
-      state.upvoted.add(s.id);
-      saveSets();
-      try { await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: s.id, kind: "up", delta: 1 }) }); } catch {}
-      showToast("已标记为有用");
-      if (!state.searchMode) loadSkills();
+      try {
+        const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: s.id, kind: "up" }) });
+        if (r.active) state.upvoted.add(s.id); else state.upvoted.delete(s.id);
+        saveSets();
+        $("dhUpBtn").innerHTML = icon("thumbs-up", 14) + (r.active ? " 已标记有用" : " 有用");
+        document.querySelectorAll('[data-up="' + CSS.escape(s.id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
+        showToast(r.active ? "已标记为有用" : "已取消标记");
+      } catch (e) { showToast(e.message); }
     };
     $("dhSearchSimilar").onclick = () => {
       closeDrawer();
@@ -701,13 +1039,13 @@
             ${p.author ? `<span class="pi-author">@${esc(p.author)}</span>` : ""}
             <span class="pi-time">${esc(fmtDate(p.createdAt))}</span>
           </div>
-          <h3 class="pi-title"><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(p.title || p.url)}</a></h3>
+          <h3 class="pi-title"><a href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener noreferrer">${esc(p.title || p.url)}</a></h3>
           <p class="pi-body">${esc(cleanBody)}</p>
-          ${links.length ? `<div class="pi-gh-links">${links.map((l) => `<a href="https://${esc(l)}" target="_blank" rel="noopener" class="gh-pill">${icon("git-branch", 11)} ${esc(l)}</a>`).join("")}</div>` : ""}
+          ${links.length ? `<div class="pi-gh-links">${links.map((l) => `<a href="https://${esc(l)}" target="_blank" rel="noopener noreferrer" class="gh-pill">${icon("git-branch", 11)} ${esc(l)}</a>`).join("")}</div>` : ""}
           ${chips ? `<div class="pi-skills">${chips}</div>` : ""}
           <div class="pi-foot">
             <span>${fmtNum(p.score)} 互动 · 提炼出 ${(p.skills || []).length} 个技能</span>
-            <a class="pi-link" href="${esc(p.url)}" target="_blank" rel="noopener">查看原帖 ${icon("arrow-up-right", 12)}</a>
+            <a class="pi-link" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener noreferrer">查看原帖 ${icon("arrow-up-right", 12)}</a>
           </div>
         </article>`;
       }).join("");
@@ -859,9 +1197,26 @@
     } catch {}
   }
 
+  async function adminPost(url, body = "{}") {
+    const headers = { "content-type": "application/json" };
+    const saved = sessionStorage.getItem("sc_admin_token");
+    if (saved) headers.authorization = "Bearer " + saved;
+    try {
+      return await api(url, { method: "POST", headers, body });
+    } catch (e) {
+      if (/无权限/.test(e.message)) {
+        const token = window.prompt("需要管理口令（ADMIN_TOKEN）才能执行抓取操作，请输入：");
+        if (!token) throw e;
+        sessionStorage.setItem("sc_admin_token", token.trim());
+        return adminPost(url, body);
+      }
+      throw e;
+    }
+  }
+
   async function triggerCrawl() {
     try {
-      await api("/api/crawl", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      await adminPost("/api/crawl", "{}");
       openCrawlModal();
       showToast("抓取流水线已启动");
     } catch (e) {
@@ -875,6 +1230,11 @@
     state.categories = b.categories;
     state.stats = b.stats;
     state.modelConfigured = b.modelConfigured;
+    state.adminEnabled = b.adminEnabled !== false;
+    for (const id of ["cmRunBtn", "cmStopBtn", "sideCrawlBtn"]) {
+      const el = $(id);
+      if (el && !state.adminEnabled) el.style.display = "none";
+    }
     renderInlineMetrics();
     renderSidebar();
   }
@@ -944,9 +1304,7 @@
     $("keywordFilterInput").addEventListener("input", (e) => {
       state.keyword = e.target.value.trim();
       if (state.searchMode) {
-        const kw = state.keyword.toLowerCase();
-        if (!kw) renderSkillGrid(state.searchItems, true);
-        else renderSkillGrid(state.searchItems.filter((s) => `${s.name} ${s.summary} ${(s.tags || []).join(" ")}`.toLowerCase().includes(kw)), true);
+        renderSearchResults();
         return;
       }
       clearTimeout(init._kwT);
@@ -955,19 +1313,12 @@
 
     document.querySelectorAll("#sortTabs .sort-btn").forEach((b) => {
       b.onclick = () => {
-        document.querySelectorAll("#sortTabs .sort-btn").forEach((x) => x.classList.remove("active"));
-        b.classList.add("active");
         state.sort = b.dataset.sort;
-        if (state.searchMode) {
-          const sorted = [...state.searchItems];
-          if (state.sort === "stars") sorted.sort((a, b) => b.stars - a.stars);
-          else if (state.sort === "mentions") sorted.sort((a, b) => (b.mentionsCount || 0) - (a.mentionsCount || 0));
-          else if (state.sort === "recent") sorted.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
-          renderSkillGrid(sorted, true);
-        } else loadSkills();
+        syncSortTabs();
+        if (state.searchMode) renderSearchResults();
+        else loadSkills();
       };
     });
-
     $("sbClearBtn").onclick = () => {
       exitSearchIfNeeded();
       loadSkills();
@@ -982,7 +1333,7 @@
     $("cmRunBtn").onclick = triggerCrawl;
     $("sourceRunBtn").onclick = triggerCrawl;
     $("cmStopBtn").onclick = async () => {
-      await api("/api/crawl/stop", { method: "POST" });
+      await adminPost("/api/crawl/stop", "{}");
       showToast("已发送中止信号");
     };
     $("cmRefreshDataBtn").onclick = async () => {

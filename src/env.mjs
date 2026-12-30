@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
+import dns from "node:dns/promises";
 import { fileURLToPath } from "node:url";
 import { Agent, ProxyAgent, fetch as undiciFetch } from "undici";
 
@@ -24,6 +25,12 @@ if (fs.existsSync(envFile)) {
 
 export const config = {
   port: Number(process.env.PORT || 5190),
+  host: process.env.HOST || "127.0.0.1",
+  trustProxy: process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true",
+  adminToken: process.env.ADMIN_TOKEN || "",
+  allowLocalAdmin: process.env.ALLOW_LOCAL_ADMIN !== "0",
+  searchDailyPerIp: Number(process.env.SEARCH_DAILY_PER_IP || 60),
+  searchLlmDailyBudget: Number(process.env.SEARCH_LLM_DAILY_BUDGET || 600),
   kimiApiKey: process.env.KIMI_API_KEY || "",
   kimiBaseUrl: (process.env.KIMI_BASE_URL || "https://api.moonshot.cn/v1").replace(/\/+$/, ""),
   kimiModel: process.env.KIMI_MODEL || "k3.2-flash",
@@ -65,15 +72,56 @@ if (config.proxyUrl) {
 
 export const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+function isPrivateIp(ip) {
+  if (!ip) return false;
+  if (ip.includes(".")) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  const low = ip.toLowerCase();
+  return low === "::" || low === "::1" || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("fe80:") || low.startsWith("::ffff:127.") || low.startsWith("::ffff:10.") || low.startsWith("::ffff:192.168.");
+}
+
+function isAllowedPrivateHost(host) {
+  try {
+    const configured = [config.redlibBaseUrl].filter(Boolean).map((u) => new URL(u).hostname);
+    return configured.includes(host);
+  } catch {
+    return false;
+  }
+}
+
+export async function assertPublicTarget(targetUrl) {
+  let u;
+  try { u = new URL(String(targetUrl)); } catch { throw new Error("Invalid target URL"); }
+  if (!["http:", "https:"].includes(u.protocol)) throw new Error("Blocked non-HTTP target URL");
+  if (isAllowedPrivateHost(u.hostname)) return;
+  if (net.isIP(u.hostname)) {
+    if (isPrivateIp(u.hostname)) throw new Error("Blocked private network target");
+    return;
+  }
+  try {
+    const addrs = await dns.lookup(u.hostname, { all: true });
+    if (addrs.some((a) => isPrivateIp(a.address))) throw new Error("Blocked private DNS target");
+  } catch (e) {
+    if (/Blocked/.test(e.message)) throw e;
+  }
+}
+
 export async function httpRequest(url, options = {}) {
-  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body } = options;
+  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body, signal } = options;
+  if (!proxy) await assertPublicTarget(url);
   const dispatcher = proxy && proxyAgent ? proxyAgent : directAgent;
+  const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
+  const combinedSignal = signal && timeoutSignal
+    ? (AbortSignal.any ? AbortSignal.any([signal, timeoutSignal]) : signal)
+    : (signal || timeoutSignal);
   return undiciFetch(url, {
     dispatcher,
     method,
     body,
     headers: { "user-agent": UA, "accept-language": "en-US,en;q=0.9", ...headers },
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: combinedSignal,
   });
 }
 

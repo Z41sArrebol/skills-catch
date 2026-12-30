@@ -88,6 +88,30 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
   skill_id UNINDEXED, name, summary, category, tags, needs, skill_md, repo
 );
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+  day TEXT PRIMARY KEY,
+  calls INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS vote_records (
+  ip_hash TEXT NOT NULL,
+  skill_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (ip_hash, skill_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS daily_counters (
+  day_key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS search_cache (
+  cache_key TEXT PRIMARY KEY,
+  result TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 `);
 
 try {
@@ -229,6 +253,39 @@ export function getVotesMap() {
   return map;
 }
 
+export function toggleVote(skillId, kind, ipHash) {
+  const exists = db.prepare("SELECT 1 AS x FROM vote_records WHERE ip_hash = ? AND skill_id = ? AND kind = ?").get(ipHash, skillId, kind);
+  const delta = exists ? -1 : 1;
+  if (exists) db.prepare("DELETE FROM vote_records WHERE ip_hash = ? AND skill_id = ? AND kind = ?").run(ipHash, skillId, kind);
+  else db.prepare("INSERT INTO vote_records (ip_hash, skill_id, kind, created_at) VALUES (?, ?, ?, ?)").run(ipHash, skillId, kind, new Date().toISOString());
+  const count = addVote(skillId, kind, delta);
+  return { active: !exists, count };
+}
+
+export function getUserVotes(ipHash) {
+  const map = {};
+  for (const r of db.prepare("SELECT skill_id, kind FROM vote_records WHERE ip_hash = ?").all(ipHash)) {
+    map[r.skill_id] = map[r.skill_id] || { up: 0, save: 0 };
+    map[r.skill_id][r.kind] = 1;
+  }
+  return map;
+}
+
+export function consumeLlmBudget(lane, maxCalls) {
+  const day = new Date().toISOString().slice(0, 10);
+  db.prepare("INSERT INTO llm_usage (day, calls) VALUES (?, 0) ON CONFLICT(day) DO NOTHING").run(day + ":" + lane);
+  const info = db.prepare("UPDATE llm_usage SET calls = calls + 1 WHERE day = ? AND calls < ?").run(day + ":" + lane, maxCalls);
+  return info.changes > 0;
+}
+
+export function consumeDailyQuota(scope, identity, maxCalls) {
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `${day}:${scope}:${identity}`;
+  db.prepare("INSERT INTO daily_counters (day_key, count) VALUES (?, 0) ON CONFLICT(day_key) DO NOTHING").run(key);
+  const info = db.prepare("UPDATE daily_counters SET count = count + 1 WHERE day_key = ? AND count < ?").run(key, maxCalls);
+  return info.changes > 0;
+}
+
 export function createRun() {
   const info = db.prepare("INSERT INTO runs (started_at, status, pid) VALUES (?, 'running', ?)").run(new Date().toISOString(), process.pid);
   return Number(info.lastInsertRowid);
@@ -271,6 +328,56 @@ export function getStats() {
   }
   const lastUpdated = db.prepare("SELECT MAX(updated_at) AS m FROM skills").get().m;
   return { skills: skillCount, posts: postCount, mentions: mentionCount, byPlatform, postPlatforms, lastUpdated };
+}
+
+let metricsCache = { at: 0, map: null, platforms: null };
+
+export function getSkillSocialMetrics() {
+  if (metricsCache.map && Date.now() - metricsCache.at < 30_000) return metricsCache;
+  const map = new Map();
+  for (const r of db.prepare(`
+    SELECT m.skill_id AS skillId,
+      COUNT(DISTINCT m.post_id) AS mentionsCount,
+      COUNT(DISTINCT p.platform) AS platformCount,
+      COUNT(DISTINCT p.author) AS authorCount,
+      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN p.author END) AS socialAuthors,
+      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN p.platform END) AS socialPlatforms,
+      COALESCE(SUM(p.score), 0) AS engagement,
+      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN COALESCE(p.score, 0) * 1.0 / sq.cnt ELSE 0 END), 0) AS weightedEngagement,
+      COALESCE(SUM(1.0 / sq.cnt), 0) AS specificMentions,
+      COALESCE(SUM(EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0)), 0) AS recencyWeight
+    FROM mentions m JOIN posts p ON p.id = m.post_id
+    JOIN (SELECT post_id, COUNT(DISTINCT skill_id) AS cnt FROM mentions GROUP BY post_id) sq ON sq.post_id = m.post_id
+    GROUP BY m.skill_id
+  `).all()) {
+    map.set(r.skillId, r);
+  }
+  const platforms = new Map();
+  for (const r of db.prepare("SELECT DISTINCT m.skill_id AS skillId, p.platform FROM mentions m JOIN posts p ON p.id = m.post_id").all()) {
+    if (!platforms.has(r.skillId)) platforms.set(r.skillId, []);
+    platforms.get(r.skillId).push(r.platform);
+  }
+  metricsCache = { at: Date.now(), map, platforms };
+  return metricsCache;
+}
+
+export function getCachedSearch(cacheKey) {
+  const row = db.prepare("SELECT result, expires_at FROM search_cache WHERE cache_key = ?").get(cacheKey);
+  if (!row) return null;
+  if (Date.now() > row.expires_at) {
+    db.prepare("DELETE FROM search_cache WHERE cache_key = ?").run(cacheKey);
+    return null;
+  }
+  try { return JSON.parse(row.result); } catch { return null; }
+}
+
+export function setCachedSearch(cacheKey, payload, ttlMs = 30 * 60 * 1000) {
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO search_cache (cache_key, result, expires_at) VALUES (?, ?, ?)
+    ON CONFLICT(cache_key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at
+  `).run(cacheKey, JSON.stringify(payload), now + ttlMs);
+  db.prepare("DELETE FROM search_cache WHERE expires_at < ?").run(now);
 }
 
 export function rowToSkill(row, extra = {}) {

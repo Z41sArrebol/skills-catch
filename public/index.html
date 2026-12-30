@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>skills.catch</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='8' fill='%2319191c'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='white' stroke-width='2.5'/%3E%3Ccircle cx='19' cy='13' r='2' fill='%234f46e5'/%3E%3C/svg%3E" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='2' y='2' width='28' height='28' rx='8' fill='%23176b75'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='white' stroke-width='2.5'/%3E%3Ccircle cx='19' cy='13' r='2' fill='%23f5c7b8'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/fonts.css" />
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -81,7 +81,8 @@
               <input id="keywordFilterInput" type="text" placeholder="按名称 / 标签过滤" autocomplete="off" />
             </div>
             <div class="sort-tabs" id="sortTabs">
-              <button class="sort-btn active" data-sort="hot">推荐</button>
+              <button class="sort-btn active" data-sort="hot" id="sortHotBtn">推荐</button>
+              <button class="sort-btn hidden" data-sort="semantic" id="sortSemanticBtn">语义匹配</button>
               <button class="sort-btn" data-sort="mentions">来源数</button>
               <button class="sort-btn" data-sort="stars">Stars</button>
               <button class="sort-btn" data-sort="recent">新近更新</button>
@@ -96,6 +97,7 @@
             <button class="sb-clear" id="sbClearBtn">清除</button>
           </div>
           <div class="sb-meta" id="sbMeta"></div>
+          <div class="search-filter-panel hidden" id="searchFilterPanel"></div>
         </div>
 
         <div class="hot-needs" id="hotNeeds"></div>
