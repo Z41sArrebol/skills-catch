@@ -3,6 +3,22 @@ import assert from "node:assert/strict";
 import { extractGithubUrls, parseGithubRepoUrl } from "../src/github.mjs";
 import { parseFrontmatter, skillIdOf, pickRepresentativePaths } from "../src/pipeline.mjs";
 import { parseJsonLoose } from "../src/kimi.mjs";
+import { extractCapabilities, redactPersonalInfo, redactDeep } from "../src/capabilities.mjs";
+
+test("capability evidence redacts personal user paths and secrets", () => {
+  const md = [
+    "# test-skill",
+    "Run `" + ["C:\\Users", "22915", "AppData\\Local\\Programs\\Python\\python.exe checkin.py"].join("\\") + "` with --key " + ["sk", "1234567890abcdefghij1234567890"].join("-"),
+  ].join("\n");
+  const fakeKey = ["sk", "1234567890abcdefghij1234567890"].join("-");
+  const caps = extractCapabilities(md, [], "示例 " + fakeKey);
+  const raw = JSON.stringify(caps);
+  assert.ok(!raw.includes("22915"));
+  assert.ok(!raw.includes(fakeKey));
+  assert.ok(raw.includes("<redacted>"));
+  assert.equal(redactPersonalInfo(["/Users", "alice", "project/run.sh"].join("/")).includes("alice"), false);
+  assert.deepEqual(redactDeep({ a: [["C:\\Users", "bob", "x"].join("\\")] }).a[0].includes("bob"), false);
+});
 
 test("extractGithubUrls normalizes repo and sub-path links", () => {
   const text = "推荐 https://github.com/obra/superpowers 和 github.com/anthropics/skills/tree/main/skills/pdf，忽略 https://github.com/topics/claude-skills 与 https://example.com";

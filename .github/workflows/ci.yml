@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Static, asset and privacy checks
+        run: npm run check
+      - name: Unit, API, receipt and pipeline tests
+        run: npm test
+      - name: SkillBench quality gate (snapshot)
+        run: npm run eval:gate
+      - name: Playwright smoke test
+        run: npm run test:smoke

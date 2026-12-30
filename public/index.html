@@ -10,6 +10,12 @@
 </head>
 <body>
   <header class="topbar">
+    <button class="icon-btn nav-toggle" id="navToggleBtn" title="导航菜单" aria-label="导航菜单" aria-expanded="false"></button>
+    <div class="nav-menu-pop hidden" id="navMenuPop" role="menu" aria-label="主导航菜单">
+      <button class="nav-menu-item active" data-mview="skills" role="menuitem">技能库</button>
+      <button class="nav-menu-item" data-mview="posts" role="menuitem">推荐帖子流</button>
+      <button class="nav-menu-item" data-mview="sources" role="menuitem">数据源状态</button>
+    </div>
     <div class="brand" id="brandHome" title="返回全部技能">
       <span class="brand-mark" id="brandIcon"></span>
       <span class="brand-name">skills<span class="brand-dot">.</span>catch</span>
@@ -38,7 +44,7 @@
   </header>
 
   <div class="shell">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebarListWrap">
       <div class="side-group">
         <div class="side-title">分类目录</div>
         <div id="categoryList" class="side-list"></div>
@@ -75,6 +81,7 @@
         </div>
 
         <div class="toolbar">
+          <button class="chip-filter mobile-filter-btn" id="mobileFilterBtn" type="button" aria-expanded="false" aria-controls="sidebarListWrap">筛选</button>
           <div class="filter-bar" id="activeFiltersBar"></div>
           <div class="toolbar-right">
             <div class="mini-search" id="miniSearchBox">
@@ -94,6 +101,7 @@
           <div class="sb-top">
             <span class="sb-badge" id="sbModeBadge">AI 检索</span>
             <span class="sb-query" id="sbQuery"></span>
+            <button class="pill-btn ghost sb-ai-btn" id="sbAiRerankBtn" title="使用模型对候选进行语义盲评（消耗额度）">AI 深度精排</button>
             <button class="sb-clear" id="sbClearBtn">清除</button>
           </div>
           <div class="sb-meta" id="sbMeta"></div>
@@ -104,6 +112,9 @@
 
         <div class="card-grid" id="cardGrid"></div>
         <div class="search-extra hidden" id="searchExtraRow"></div>
+        <div class="load-more-row hidden" id="skillsLoadMoreWrap">
+          <button class="pill-btn ghost" id="skillsMoreBtn">加载更多（已显示 <span id="skillsShownCount">0</span> / <span id="skillsTotalCount">0</span>）</button>
+        </div>
         <div class="empty-state hidden" id="emptyState">
           <div class="empty-icon" id="emptyIcon"></div>
           <div class="empty-title">未找到匹配的技能</div>
@@ -137,21 +148,17 @@
           <div id="sourceRunLabel" class="source-run-label">定时任务每日自动执行，也可手动立即抓取</div>
           <button class="pill-btn" id="sourceRunBtn">立即抓取</button>
         </div>
-        <div class="log-box" id="sourceLogBox"></div>
+        <div class="coverage-strip" id="coverageStrip"></div>
 
-        <div class="pipeline-steps">
-          <div class="pstep"><span class="pstep-no">01</span><div><b>抓取推荐帖</b><span>X / Reddit / HN / V2EX / 掘金 / dev.to 采集</span></div></div>
-          <div class="pstep"><span class="pstep-no">02</span><div><b>模型提炼链接</b><span>正则提取候选仓库 + Kimi 过滤 MCP 与无关库</span></div></div>
-          <div class="pstep"><span class="pstep-no">03</span><div><b>阅读 SKILL.md</b><span>拉取仓库源码本体，按实现与用途生成档案</span></div></div>
-          <div class="pstep"><span class="pstep-no">04</span><div><b>去重入库</b><span>同名与模型语义合并，保留各平台推荐出处</span></div></div>
-        </div>
-
-        <div class="runs-section">
-          <div class="side-title" style="margin-left:0">运行批次历史</div>
-          <table class="runs-table">
-            <thead><tr><th>批次</th><th>开始时间</th><th>耗时</th><th>状态</th><th>采集帖</th><th>分析技能</th><th>合并重复</th><th>库内技能</th></tr></thead>
-            <tbody id="runsTableBody"></tbody>
-          </table>
+        <div class="sources-lower">
+          <div class="log-box" id="sourceLogBox"></div>
+          <div class="runs-section">
+            <div class="side-title" style="margin-left:0;margin-bottom:6px">运行批次历史</div>
+            <table class="runs-table">
+              <thead><tr><th>批次</th><th>开始时间</th><th>耗时</th><th>状态</th><th>覆盖</th><th>采集帖</th><th>分析技能</th><th>库内技能</th></tr></thead>
+              <tbody id="runsTableBody"></tbody>
+            </table>
+          </div>
         </div>
       </section>
     </main>
@@ -159,7 +166,7 @@
 
   <!-- SKILL DETAIL DRAWER -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
-  <aside class="drawer hidden" id="skillDrawer" aria-label="Skill 详情">
+  <aside class="drawer hidden" id="skillDrawer" role="dialog" aria-modal="true" aria-label="Skill 详情" tabindex="-1">
     <div class="drawer-head" id="drawerHead"></div>
     <div class="drawer-body" id="drawerBody"></div>
   </aside>

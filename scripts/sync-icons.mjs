@@ -11,7 +11,7 @@ const wanted = [
   "copy", "check", "refresh", "sliders", "clock", "user", "terminal", "layers",
   "filter", "download", "external-link", "message-circle", "thumbs-up", "bookmark",
   "lightning", "package", "folder", "git-branch", "chevron-right", "sparkles", "alert-triangle",
-  "grid", "list", "brain", "wrench", "lock", "eye"
+  "grid", "list", "brain", "wrench", "lock", "eye", "menu"
 ];
 
 const escapeXml = (v) => String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

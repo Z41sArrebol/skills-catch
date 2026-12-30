@@ -11,7 +11,12 @@
     "start": "node src/server.mjs",
     "crawl": "node scripts/run-pipeline.mjs",
     "icons:sync": "node scripts/sync-icons.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:smoke": "node test/e2e.smoke.mjs",
+    "check": "node scripts/check-repo.mjs",
+    "snapshot": "node scripts/build-snapshot.mjs",
+    "eval": "node scripts/eval-skillbench.mjs",
+    "eval:gate": "node scripts/eval-skillbench.mjs --snapshot --gate"
   },
   "dependencies": {
     "@neaticons/react": "^2.18.1",

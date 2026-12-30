@@ -68,7 +68,56 @@
     postsLinkedOnly: true,
     postsCache: [],
     crawlTimer: null,
+    skillsOffset: 0,
+    skillsTotal: 0,
+    skillsPageItems: [],
+    skillsAbort: null,
+    skillsSeq: 0,
+    postsAbort: null,
+    postsSeq: 0,
+    searchAbort: null,
+    searchSeq: 0,
+    detailAbort: null,
+    detailSeq: 0,
+    drawerLastFocus: null,
+    schedule: null,
+    sourceOverview: null,
   };
+
+  const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  function readUrlState() {
+    const u = new URL(location.href);
+    const p = u.searchParams;
+    state.view = ["skills", "posts", "sources"].includes(p.get("view")) ? p.get("view") : "skills";
+    state.category = p.get("cat") || "";
+    state.platform = p.get("plat") || "";
+    state.runtime = p.get("rt") || "";
+    state.sort = p.get("sort") || "hot";
+    state.keyword = p.get("kw") || "";
+    state.safeDeps = p.get("safe") === "1";
+    state.postsPlatform = p.get("pp") || "";
+    state.searchQuery = p.get("q") || "";
+    state.searchMode = !!state.searchQuery;
+    $("keywordFilterInput").value = state.keyword;
+    $("topSearchInput").value = state.searchQuery;
+  }
+
+  function syncUrl({ push = false } = {}) {
+    const u = new URL(location.href);
+    const p = u.searchParams;
+    const setOrDel = (k, v, def = "") => { if (v && v !== def) p.set(k, String(v)); else p.delete(k); };
+    setOrDel("view", state.view, "skills");
+    setOrDel("cat", state.category);
+    setOrDel("plat", state.platform);
+    setOrDel("rt", state.runtime);
+    setOrDel("sort", state.sort, "hot");
+    setOrDel("kw", state.keyword);
+    setOrDel("safe", state.safeDeps ? "1" : "", "");
+    setOrDel("pp", state.postsPlatform);
+    setOrDel("q", state.searchMode ? state.searchQuery : "");
+    history[push ? "pushState" : "replaceState"]({}, "", u.pathname + (p.toString() ? "?" + p.toString() : ""));
+  }
 
   function saveSets() {
     localStorage.setItem("sc_upvoted", JSON.stringify([...state.upvoted]));
@@ -86,8 +135,20 @@
   async function api(url, opts = {}) {
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    if (!res.ok) {
+      const err = new Error(data.error || ("HTTP " + res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
     return data;
+  }
+
+  function fmtDateTime(iso) {
+    if (!iso) return "暂无";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "暂无";
+    return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
   }
 
   function fmtNum(n) {
@@ -172,10 +233,17 @@
     const bgLayer = `<rect width="320" height="116" fill="${bg}"/><rect width="320" height="116" fill="url(#${gridId})"/><circle cx="${hash % 2 ? 278 : 64}" cy="96" r="62" fill="${accentSoft}" opacity=".5"/>`;
 
     const badge = (label, x, y, fillC, textC) => `<rect x="${x}" y="${y}" width="${Math.max(30, label.length * 6.4 + 14)}" height="18" rx="5" fill="${fillC}" stroke="${textC}" stroke-opacity=".25"/><text x="${x + Math.max(30, label.length * 6.4 + 14) / 2}" y="${y + 12.5}" text-anchor="middle" font-family="Georgia,serif" font-size="10" font-weight="700" fill="${textC}">${label}</text>`;
-    const tagW = (t) => Math.min(176, t.length * 6 + 14);
-    const tagLabel = (txt) => {
-      const w = tagW(txt);
-      return `<rect x="9" y="94" width="${w}" height="16" rx="4" fill="rgba(255,253,249,.92)" stroke="${lineSoft}"/><text x="${9 + w / 2}" y="105" text-anchor="middle" font-family="Georgia, 'Noto Serif SC', serif" font-size="9.5" font-weight="600" fill="${color}">${txt.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</text>`;
+    const fitTag = (txt) => {
+      const charW = (ch) => (/[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? 9.5 : 5.8);
+      let out = "";
+      for (const ch of String(txt)) {
+        const next = out + ch;
+        const w = [...next].reduce((sum, c) => sum + charW(c), 0) + 14;
+        if (w > 184) break;
+        out = next;
+      }
+      const w = Math.max(30, Math.ceil([...out].reduce((sum, c) => sum + charW(c), 0) + 14));
+      return `<rect x="10" y="94" width="${w}" height="17" rx="4" fill="rgba(255,253,249,.94)" stroke="${lineSoft}"/><text x="${10 + w / 2}" y="105.5" text-anchor="middle" font-family="'Cormorant Garamond', Georgia, 'Noto Serif SC', serif" font-size="9.5" font-weight="600" fill="${color}">${esc(out)}</text>`;
     };
 
     let art = "";
@@ -324,20 +392,16 @@
 
     const rawTag = String((skill.tags && skill.tags[0]) || "").toUpperCase().replace(/[^A-Z0-9一-龥+#/ .&-]/g, "").trim().slice(0, 14);
     const footTag = (rawTag ? rawTag + " · " : "") + label;
-    const tagShort = footTag.length > 24 ? footTag.slice(0, 23) : footTag;
-    return `<svg class="cover-art" viewBox="0 0 320 116" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${defs}${bgLayer}${art}${tagLabel(tagShort)}</svg>`;
+    return `<svg class="cover-art" viewBox="0 0 320 116" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${defs}${bgLayer}${art}${fitTag(footTag)}</svg>`;
   }
 
   function renderInlineMetrics() {
     const s = state.stats || {};
-    const bp = s.postPlatforms || {};
     const busy = $("sideStatusDot").classList.contains("busy");
     $("inlineMetrics").innerHTML = [
       `<span class="fm-item"><span class="fm-num">${s.skills || 0}</span> 个已核验 Skill</span>`,
-      `<span class="fm-item"><span class="fm-num">${s.posts || 0}</span> 篇原始帖</span>`,
-      `<span class="fm-item">X <span class="fm-num">${bp.x || 0}</span></span>`,
-      `<span class="fm-item">Reddit <span class="fm-num">${bp.reddit || 0}</span></span>`,
-      busy ? `<span class="fm-badge">正在抓取中</span>` : `<span class="fm-badge">每日自动同步</span>`,
+      `<span class="fm-item"><span class="fm-num">${s.mentions || 0}</span> 条推荐</span>`,
+      busy ? `<span class="fm-item"><span class="fm-num">抓取中</span></span>` : "",
     ].join("");
     $("sideLastSync").textContent = s.lastUpdated ? "更新于 " + fmtDate(s.lastUpdated) : (s.posts ? "已抓取帖子" : "尚未同步");
   }
@@ -351,14 +415,16 @@
           <span class="si-icon">${icon(c.icon, 16)}</span><span class="si-label">${esc(c.label)}</span><span class="si-count">${c.count}</span>
         </button>`),
     ].join("");
-    $("categoryList").querySelectorAll("button").forEach((b) => {
-      b.onclick = () => {
-        state.category = state.category === b.dataset.cat ? "" : b.dataset.cat;
-        switchView("skills");
-        renderSidebar();
-        if (state.searchMode) renderSearchResults(); else loadSkills();
-      };
-    });
+    const applySidebarChoice = (fn) => {
+      fn();
+      $("sidebarListWrap")?.classList.remove("mobile-open");
+      $("mobileFilterBtn")?.setAttribute("aria-expanded", "false");
+      switchView("skills", { fromSidebar: true });
+      renderSidebar();
+      renderActiveFilterBar();
+      if (state.searchMode) renderSearchResults(); else loadSkills();
+      syncUrl();
+    };
 
     const plats = [{ key: "", label: "全部来源" }, ...Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.short }))];
     $("platformList").innerHTML = plats.map((p) => {
@@ -366,24 +432,19 @@
       const iconWrap = p.key === "" ? `<span class="si-icon">${icon("compass", 16)}</span>` : `<span class="platform-mark ${p.key}">${PLATFORM_META[p.key].mark}</span>`;
       return `<button class="side-item ${state.platform === p.key ? "active" : ""}" data-plat="${p.key}" title="${esc(p.label)}：${cnt} 个技能">${iconWrap}<span class="si-label">${esc(p.label)}</span><span class="si-count">${cnt}</span></button>`;
     }).join("");
-    $("platformList").querySelectorAll("button").forEach((b) => {
-      b.onclick = () => {
-        state.platform = b.dataset.plat;
-        switchView("skills");
-        renderSidebar();
-        if (state.searchMode) renderSearchResults(); else loadSkills();
-      };
-    });
+
 
     $("runtimeList").innerHTML = RUNTIME_META.map((r) => `<button class="side-item ${state.runtime === r.key ? "active" : ""}" data-rt="${r.key}"><span class="si-label">${esc(r.label)}</span></button>`).join("");
-    $("runtimeList").querySelectorAll("button").forEach((b) => {
-      b.onclick = () => {
-        state.runtime = b.dataset.rt;
-        switchView("skills");
-        renderSidebar();
-        if (state.searchMode) renderSearchResults(); else loadSkills();
-      };
-    });
+    if (!$("categoryList").dataset.delegated) {
+      $("sidebarListWrap").addEventListener("click", (e) => {
+        const b = e.target.closest(".side-item");
+        if (!b) return;
+        if (b.dataset.cat !== undefined) applySidebarChoice(() => { state.category = state.category === b.dataset.cat ? "" : b.dataset.cat; });
+        else if (b.dataset.plat !== undefined) applySidebarChoice(() => { state.platform = b.dataset.plat; });
+        else if (b.dataset.rt !== undefined) applySidebarChoice(() => { state.runtime = state.runtime === b.dataset.rt ? "" : b.dataset.rt; });
+      });
+      $("categoryList").dataset.delegated = "1";
+    }
   }
 
   function syncSortTabs() {
@@ -441,12 +502,21 @@
         state[b.dataset.clear] = "";
         renderSidebar();
         if (state.searchMode) renderSearchResults(); else loadSkills();
+        syncUrl();
       };
     });
+    syncMobileFilterLabel();
+  }
+
+  function syncMobileFilterLabel() {
+    const btn = $("mobileFilterBtn");
+    if (!btn) return;
+    const n = [state.category, state.platform, state.runtime, state.minStars, state.minScore, state.safeDeps].filter(Boolean).length;
+    btn.innerHTML = `${icon("filter", 13)}<span>筛选${n ? ` · ${n}` : ""}</span>`;
   }
 
   function renderHotNeeds() {
-    $("hotNeeds").innerHTML = `<span class="hot-label">热门需求</span>` + HOT_NEEDS.map((h) => `<button class="hot-need" data-need="${esc(h)}">${esc(h)}</button>`).join("");
+    $("hotNeeds").innerHTML = HOT_NEEDS.map((h) => `<button class="hot-need" data-need="${esc(h)}">${esc(h)}</button>`).join("");
     $("hotNeeds").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         $("topSearchInput").value = b.dataset.need;
@@ -458,6 +528,10 @@
   function scorePillHtml(skill, isSearch) {
     if (isSearch && skill.scores) {
       const sc = skill.scores;
+      if (state.sort === "semantic") {
+        const tip = "相关度 " + sc.relevance + "（综合分 " + sc.total + " = 语义×65% + 信誉×14% + 社区推荐×10% + 活跃×6% + 质量×5%）";
+        return `<span class="score-pill ${sc.relevance >= 60 ? "high" : (sc.relevance >= 40 ? "mid" : "")}" title="${esc(tip)}">相关 <b>${sc.relevance}</b></span>`;
+      }
       const tier = sc.total >= 78 ? "high" : sc.total >= 64 ? "mid" : "";
       const tip = "综合分 " + sc.total + " = 语义 " + sc.relevance + "×65% + 信誉 " + sc.trust + "×14% + 社区推荐 " + sc.social + "×10% + 活跃 " + sc.maintain + "×6% + 质量 " + sc.quality + "×5%";
       return `<span class="score-pill ${tier}" title="${esc(tip)}">综合 <b>${sc.total}</b></span>`;
@@ -475,16 +549,25 @@
     const cat = catByKey(skill.category);
     const plats = (skill.platforms || []).slice(0, 3).map((p) => `<span title="${esc(PLATFORM_META[p]?.label || p)}">${esc(PLATFORM_META[p]?.mark || p.slice(0, 2).toUpperCase())}</span>`).join("");
     const tags = (skill.tags || []).slice(0, 3).map((t) => esc(String(t).toUpperCase())).join(" · ");
-    const deps = (skill.deps || []).slice(0, 3).map((d) => {
-      const isRisk = /API|联网|脚本|文件|浏览器|Shell/i.test(d);
-      return `<span class="dep-chip ${isRisk ? "risk" : ""}">${esc(d)}</span>`;
-    }).join("");
-    const reason = isSearch && skill.reason ? `<div class="card-reason">${esc(skill.reason)}</div>` : "";
+    const caps = skill.capabilities || {};
+    const capItems = caps.items || {};
+    const capChips = [];
+    if (caps.offlineSafe) capChips.push(`<span class="dep-chip ok-cap">免联网</span>`);
+    else if (capItems.network?.present || capItems.network?.status === "checked") capChips.push(`<span class="dep-chip risk">需联网</span>`);
+    if (capItems.shell?.present) capChips.push(`<span class="dep-chip">${capItems.shell.status === "checked" ? "Shell" : "脚本(推断)"}</span>`);
+    if (capItems.credentials?.present) capChips.push(`<span class="dep-chip risk">凭据</span>`);
+    if (skill.availability && skill.availability !== "active") capChips.push(`<span class="dep-chip risk">路径待核</span>`);
+    const deps = capChips.length ? capChips.join("") : (skill.deps || []).slice(0, 2).map((d) => `<span class="dep-chip">${esc(d)}</span>`).join("");
+    const isWeak = isSearch && skill.matchStrength === "weak";
+    const matchedHtml = isSearch && skill.matchedTerms && skill.matchedTerms.length
+      ? `<div class="matched-row">${skill.matchedTerms.slice(0, 4).map((m) => `<span class="mt-tag">${esc(m)}</span>`).join("")}${(skill.unmetConstraints || []).length ? `<span class="mt-unmet">未满足：${esc(skill.unmetConstraints.join("、"))}</span>` : ""}</div>`
+      : "";
+    const reason = isSearch && skill.reason && !skill.matchedTerms?.length ? `<div class="card-reason ${isWeak ? "weak" : ""}">${esc(skill.reason)}</div>` : "";
     const upActive = state.upvoted.has(skill.id) ? "active" : "";
     const svActive = state.saved.has(skill.id) ? "active" : "";
 
-    return `<article class="skill-card" data-id="${esc(skill.id)}">
-      <div class="card-cover" data-open="${esc(skill.id)}">
+    return `<article class="skill-card ${isWeak ? "weak-match" : ""}" data-id="${esc(skill.id)}">
+      <div class="card-cover" data-open="${esc(skill.id)}" tabindex="0" role="button" aria-label="查看 ${esc(skill.name)} 详情">
         ${renderCoverArt(skill)}
         <div class="cover-num"><i style="background:${cat.color}"></i>#${String(idx + 1).padStart(2, "0")}</div>
         <div class="cover-src">${plats}</div>
@@ -495,8 +578,10 @@
           <div class="card-tags" style="margin-bottom:0">${tags || esc(cat.en.toUpperCase())}</div>
           ${scorePillHtml(skill, isSearch)}
         </div>
-        <h3 class="card-title" data-open="${esc(skill.id)}" title="${esc(skill.name)}">${esc(skill.name)}</h3>
+        <h3 class="card-title" data-open="${esc(skill.id)}" tabindex="0" role="button" title="${esc(skill.name)}">${esc(skill.name)}</h3>
+        <div class="card-repo-line" title="${esc(skill.repo + " / " + skill.path)}">${esc(skill.repo)}</div>
         <p class="card-summary">${esc(skill.summary)}</p>
+        ${matchedHtml}
         ${reason}
         <div class="card-deps">${deps}</div>
       </div>
@@ -514,56 +599,65 @@
     </article>`;
   }
 
-  function bindCardEvents(container) {
-    container.querySelectorAll("[data-open]").forEach((el) => {
-      el.onclick = (e) => {
-        e.stopPropagation();
-        openSkillDetail(el.dataset.open);
-      };
+  async function sendFeedback(id, kind) {
+    try {
+      const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind }) });
+      const set = kind === "up" ? state.upvoted : state.saved;
+      if (r.active) set.add(id); else set.delete(id);
+      const attr = kind === "up" ? "data-up" : "data-save";
+      document.querySelectorAll("[" + attr + '="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
+      saveSets();
+      showToast(r.active ? (kind === "up" ? "已标记为「有用」" : "已收藏这个技能") : (kind === "up" ? "已取消「有用」" : "已取消收藏"));
+    } catch (err) { showToast(err.message); }
+  }
+
+  function bindCardEvents() {
+    if (bindCardEvents._bound) return;
+    bindCardEvents._bound = true;
+    document.addEventListener("click", (e) => {
+      const up = e.target.closest("[data-up]");
+      if (up) { e.stopPropagation(); sendFeedback(up.dataset.up, "up"); return; }
+      const sv = e.target.closest("[data-save]");
+      if (sv) { e.stopPropagation(); sendFeedback(sv.dataset.save, "save"); return; }
+      const cp = e.target.closest("[data-copy]");
+      if (cp) { e.stopPropagation(); copyText(cp.dataset.copy); return; }
+      const op = e.target.closest("[data-open]");
+      if (op) { e.stopPropagation(); openSkillDetail(op.dataset.open); return; }
     });
-    container.querySelectorAll("[data-copy]").forEach((el) => {
-      el.onclick = (e) => {
-        e.stopPropagation();
-        copyText(el.dataset.copy);
-      };
-    });
-    container.querySelectorAll("[data-up]").forEach((el) => {
-      el.onclick = async (e) => {
-        e.stopPropagation();
-        const id = el.dataset.up;
-        try {
-          const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "up" }) });
-          if (r.active) state.upvoted.add(id); else state.upvoted.delete(id);
-          document.querySelectorAll('[data-up="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
-          saveSets();
-          showToast(r.active ? "已标记为「有用」" : "已取消「有用」");
-        } catch (err) { showToast(err.message); }
-      };
-    });
-    container.querySelectorAll("[data-save]").forEach((el) => {
-      el.onclick = async (e) => {
-        e.stopPropagation();
-        const id = el.dataset.save;
-        try {
-          const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, kind: "save" }) });
-          if (r.active) state.saved.add(id); else state.saved.delete(id);
-          document.querySelectorAll('[data-save="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
-          saveSets();
-          showToast(r.active ? "已收藏这个技能" : "已取消收藏");
-        } catch (err) { showToast(err.message); }
-      };
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      if (e.target.closest("button, a, input, select, textarea")) return;
+      const op = e.target.closest("[data-open]");
+      if (op) { e.preventDefault(); openSkillDetail(op.dataset.open); }
     });
   }
-  function renderSkillGrid(items, isSearch) {
+  function updateLoadMoreBar() {
+    const wrap = $("skillsLoadMoreWrap");
+    const hasMore = !state.searchMode && state.skillsPageItems.length < state.skillsTotal && state.skillsPageItems.length > 0;
+    wrap.classList.toggle("hidden", !hasMore);
+    if (hasMore) {
+      $("skillsShownCount").textContent = state.skillsPageItems.length;
+      $("skillsTotalCount").textContent = state.skillsTotal;
+    }
+  }
+
+  function renderSkillGrid(items, isSearch, append = false) {
+    bindCardEvents();
     const grid = $("cardGrid");
-    if (!items.length) {
+    if (!items.length && !append) {
       grid.innerHTML = "";
       $("emptyState").classList.remove("hidden");
+      $("searchExtraRow").classList.add("hidden");
+      updateLoadMoreBar();
       return;
     }
     $("emptyState").classList.add("hidden");
-    grid.innerHTML = items.map((s, i) => skillCardHtml(s, i, isSearch)).join("");
-    bindCardEvents(grid);
+    if (append) {
+      grid.insertAdjacentHTML("beforeend", items.map((s, i) => skillCardHtml(s, state.skillsPageItems.length - items.length + i, isSearch)).join(""));
+    } else {
+      grid.innerHTML = items.map((s, i) => skillCardHtml(s, i, isSearch)).join("");
+    }
+    updateLoadMoreBar();
     const extra = $("searchExtraRow");
     if (!extra) return;
     if (isSearch && items.length > 0 && items.length < 5) {
@@ -579,7 +673,6 @@
         api(`/api/skills?category=${encodeURIComponent(box.dataset.serCat)}&sort=mentions&limit=6`).then((res) => {
           const list = (res.items || []).filter((s) => !shownIds.has(s.id)).slice(0, 5);
           box.innerHTML = list.map((s) => `<button class="ser-pill" data-open="${esc(s.id)}" title="${esc(s.summary)}"><b>${esc(s.name)}</b><span>${esc(s.summary.slice(0, 38))}…</span></button>`).join("");
-          box.querySelectorAll("[data-open]").forEach((b) => { b.onclick = () => openSkillDetail(b.dataset.open); });
         });
       });
     } else {
@@ -595,7 +688,7 @@
     if (f.runtime) r = r.filter((s) => s.runtime === f.runtime);
     if (f.minStars) r = r.filter((s) => (s.stars || 0) >= f.minStars);
     if (f.minScore) r = r.filter((s) => ((s.scores && s.scores.total) || 0) >= f.minScore);
-    if (f.safeDeps) r = r.filter((s) => !(s.deps || []).some((d) => /API Key|联网/.test(d)));
+    if (f.safeDeps) r = r.filter((s) => (s.capabilities && typeof s.capabilities.offlineSafe === "boolean") ? s.capabilities.offlineSafe : !(s.deps || []).some((d) => /API Key|联网/.test(d)));
     const kw = (f.keyword || "").trim().toLowerCase();
     if (kw) {
       const toks = kw.split(/\s+/).filter(Boolean);
@@ -609,12 +702,12 @@
     else if (f.sort === "mentions") r.sort((a, b) => (b.mentionsCount || 0) - (a.mentionsCount || 0) || (b.scores?.social || 0) - (a.scores?.social || 0));
     else if (f.sort === "recent") r.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
     else r.sort((a, b) => (b.scores?.total || 0) - (a.scores?.total || 0) || (b.scores?.relevance || 0) - (a.scores?.relevance || 0));
-    if (!f.sort || f.sort === "hot" || f.sort === "composite") {
+    if (!f.sort || f.sort === "hot") {
       const picked = [];
       const deferred = [];
       const counts = new Map();
       for (const s of r) {
-        if (counts.get(s.repo) >= 2) { deferred.push(s); continue; }
+        if ((counts.get(s.repo) || 0) >= 2) { deferred.push(s); continue; }
         counts.set(s.repo, (counts.get(s.repo) || 0) + 1);
         picked.push(s);
       }
@@ -675,9 +768,10 @@
         else state[key] = Number(b.dataset.val) || 0;
         renderSidebar();
         renderSearchResults();
+        syncUrl();
       };
     });
-    $("sfResetBtn").onclick = () => { resetSearchFilters(); renderSearchResults(); };
+    $("sfResetBtn").onclick = () => { resetSearchFilters(); renderSearchResults(); syncUrl(); };
   }
 
   function renderSearchResults() {
@@ -690,30 +784,48 @@
     renderSkillGrid(filtered, true);
   }
 
-  async function loadSkills() {
+  async function loadSkills({ append = false } = {}) {
     if (state.searchMode) {
+      $("skillsLoadMoreWrap").classList.add("hidden");
       renderSearchResults();
       return;
     }
-    $("cardGrid").innerHTML = Array.from({ length: 8 }, () => `<div class="skeleton-card"></div>`).join("");
-    $("emptyState").classList.add("hidden");
-    renderActiveFilterBar();
-    updateInlineTitle();
-    syncSortTabs();
-    const params = new URLSearchParams({ sort: state.sort === "semantic" ? "hot" : state.sort, limit: "90" });
+    const seq = ++state.skillsSeq;
+    if (state.skillsAbort) state.skillsAbort.abort();
+    const ac = new AbortController();
+    state.skillsAbort = ac;
+    if (!append) {
+      state.skillsOffset = 0;
+      state.skillsPageItems = [];
+      $("cardGrid").innerHTML = Array.from({ length: 6 }, () => `<div class="skeleton-card"></div>`).join("");
+      $("emptyState").classList.add("hidden");
+      $("skillsLoadMoreWrap").classList.add("hidden");
+      $("searchExtraRow").classList.add("hidden");
+    }
+    const params = new URLSearchParams({ sort: state.sort === "semantic" ? "hot" : state.sort, limit: "30", offset: String(state.skillsOffset) });
     if (state.category) params.set("category", state.category);
     if (state.platform) params.set("platform", state.platform);
     if (state.runtime) params.set("runtime", state.runtime);
     if (state.keyword) params.set("q", state.keyword);
     try {
-      const data = await api("/api/skills?" + params.toString());
-      renderSkillGrid(data.items, false);
+      const data = await api("/api/skills?" + params.toString(), { signal: ac.signal });
+      if (seq !== state.skillsSeq) return;
+      state.skillsTotal = data.total || 0;
+      const pageItems = data.items || [];
+      state.skillsPageItems = append ? [...state.skillsPageItems, ...pageItems] : pageItems;
+      state.skillsOffset += pageItems.length;
+      renderActiveFilterBar();
+      updateInlineTitle();
+      syncSortTabs();
+      renderSkillGrid(state.skillsPageItems, false);
       const titleParts = [];
       if (state.category) titleParts.push(catByKey(state.category).label);
       if (state.platform) titleParts.push(PLATFORM_META[state.platform]?.short || state.platform + " 推荐");
       $("feedInlineTitle").textContent = titleParts.length ? titleParts.join(" · ") : "全部技能";
-      $("feedEyebrowText").textContent = `SKILL FEED — 显示 ${data.total} 个`;
+      $("feedEyebrowText").textContent = `SKILL FEED — 显示 ${state.skillsPageItems.length}/${data.total} 个`;
+      syncUrl();
     } catch (e) {
+      if (e.name === "AbortError" || seq !== state.skillsSeq) return;
       $("cardGrid").innerHTML = `<div style="padding:20px;color:#b3402a">加载失败：${esc(e.message)}</div>`;
     }
   }
@@ -727,44 +839,56 @@
     }
   }
 
-  async function runNaturalSearch(query) {
+  async function runNaturalSearch(query, { ai = false, keepFilters = false } = {}) {
     const q = String(query || "").trim();
     if (!q) return;
+    const seq = ++state.searchSeq;
+    if (state.searchAbort) state.searchAbort.abort();
+    const ac = new AbortController();
+    state.searchAbort = ac;
+
     switchView("skills");
     state.searchMode = true;
     state.searchQuery = q;
-    resetSearchFilters();
+    if (!keepFilters) resetSearchFilters();
     $("hotNeeds").classList.add("hidden");
     $("searchBanner").classList.remove("hidden");
-    $("searchFilterPanel").classList.add("hidden");
+    if (!state.searchPool.length) $("searchFilterPanel").classList.add("hidden");
     $("sbQuery").textContent = "「" + q + "」";
-    $("sbModeBadge").textContent = "检索中";
-    $("sbMeta").innerHTML = `<span>正在解析意图、召回候选并进行多维评分…</span>`;
-    $("cardGrid").innerHTML = Array.from({ length: 4 }, () => `<div class="skeleton-card"></div>`).join("");
+    $("sbModeBadge").textContent = ai ? "AI 深度精排中" : "本地混合检索";
+    $("sbMeta").innerHTML = ai ? "<span>正在使用模型对候选做语义盲评，期间可继续浏览本地结果…</span>" : "<span>零 Token 本地混合检索中…</span>";
+    if (!keepFilters || !state.searchPool.length) {
+      $("cardGrid").innerHTML = Array.from({ length: 4 }, () => `<div class="skeleton-card"></div>`).join("");
+    }
     $("emptyState").classList.add("hidden");
     const btn = $("aiSearchBtn");
+    const aiBtn = $("sbAiRerankBtn");
     btn.classList.add("loading");
-    btn.textContent = "分析中";
+    btn.textContent = ai ? "精排中" : "检索中";
+    aiBtn.disabled = true;
     updateInlineTitle();
     syncSortTabs();
+    syncUrl();
 
     try {
       const res = await api("/api/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ query: q }),
+        body: JSON.stringify({ query: q, ai }),
+        signal: ac.signal,
       });
-      if (q !== state.searchQuery) return;
+      if (seq !== state.searchSeq || q !== state.searchQuery) return;
       state.searchPool = res.items || [];
       for (const s of state.searchPool) if (s.scores) state.scoreCache[s.id] = s.scores;
       state.searchMeta = res;
       const isAi = res.mode === "ai";
-      $("sbModeBadge").textContent = isAi ? "AI 需求匹配" : "本地索引召回";
+      $("sbModeBadge").textContent = isAi ? "AI 语义精排" : "本地混合检索（零 Token）";
       const kwChips = (res.queryInfo?.keywords || []).slice(0, 6).map((k) => `<button class="meta-chip" data-kw="${esc(k)}">${esc(k)}</button>`).join("");
+      const stg = res.stages || {};
       $("sbMeta").innerHTML = `
-        <span>从 ${res.searchedCount || 0} 个技能中筛出 ${res.poolSize || state.searchPool.length} 个候选</span>
-        ${kwChips ? `<span>·</span><span>意图：</span>${kwChips}` : ""}
-        ${!isAi ? `<span>·</span><span>模型暂不可用或已限流，已按本地多维分数排序</span>` : (res.fromCache ? `<span>·</span><span>已命中缓存</span>` : "")}
+        <span>扫描 ${res.searchedCount || stg.corpus || 0} 个技能 · 召回 ${stg.recalled ?? (res.poolSize || state.searchPool.length)} 个候选</span>
+        ${kwChips ? `<span>·</span><span>需求词：</span>${kwChips}` : ""}
+        ${!isAi ? `<span>·</span><span>可点击「AI 深度精排」让模型二次评估</span>` : (res.fromCache ? `<span>·</span><span>已命中缓存</span>` : "")}
       `;
       $("sbMeta").querySelectorAll("[data-kw]").forEach((el) => {
         el.onclick = () => {
@@ -774,26 +898,83 @@
       });
       renderSearchResults();
     } catch (e) {
-      state.searchPool = [];
-      state.searchItems = [];
-      $("sbModeBadge").textContent = "未执行模型";
-      $("sbMeta").innerHTML = `<span>${esc(e.message)}</span>`;
-      renderActiveFilterBar();
-      renderSkillGrid([], true);
+      if (e.name === "AbortError" || seq !== state.searchSeq) return;
+      if (ai && state.searchPool.length) {
+        $("sbMeta").innerHTML = `<span>AI 精排未完成（${esc(e.message)}），已保留上方本地检索结果。</span>`;
+      } else {
+        state.searchPool = [];
+        state.searchItems = [];
+        $("sbModeBadge").textContent = "检索未完成";
+        $("sbMeta").innerHTML = `<span>${esc(e.message)}</span>`;
+        renderActiveFilterBar();
+        renderSkillGrid([], true);
+      }
     } finally {
-      btn.classList.remove("loading");
-      btn.textContent = "检索";
+      if (seq === state.searchSeq) {
+        btn.classList.remove("loading");
+        btn.textContent = "检索";
+        aiBtn.disabled = false;
+      }
     }
   }
+
+  function renderCapabilitySection(s) {
+    const caps = s.capabilities || {};
+    const items = caps.items || {};
+    const statusMeta = {
+      checked: { label: "正文已检出", cls: "st-checked" },
+      inferred: { label: "模型标签推断", cls: "st-inferred" },
+      not_found: { label: "正文未发现", cls: "st-notfound" },
+      unchecked: { label: "未检查", cls: "st-unchecked" },
+    };
+    const keys = ["network", "shell", "fs", "browser", "credentials"];
+    const evidence = Array.isArray(caps.evidence) ? caps.evidence : [];
+    const rows = keys.map((k) => {
+      const it = items[k] || { label: k, present: false, status: "unchecked" };
+      const st = statusMeta[it.status] || statusMeta.unchecked;
+      const evs = evidence.filter((e) => e.capability === k).slice(0, 2);
+      return `<div class="cap-row">
+        <div class="cap-top">
+          <span class="cap-name">${esc(it.label)}</span>
+          <span class="cap-status ${st.cls}">${st.label}</span>
+        </div>
+        ${evs.length ? `<ul class="cap-ev-list">${evs.map((e) => `<li><code>L${e.lineNumber}</code> ${esc(e.line)}</li>`).join("")}</ul>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="d-section">
+      <div class="d-label">能力与安全依据</div>
+      <div class="cap-offline-line">
+        <span class="cap-status ${caps.offlineSafe ? "st-checked" : "st-inferred"}">${caps.offlineSafe ? "免 API / 联网" : "需要联网或凭据"}</span>
+        <span>${esc(caps.basis || "静态提取")}</span>
+      </div>
+      <div class="cap-list">${rows}</div>
+      ${caps.uncheckedNote ? `<div class="cap-note">${esc(caps.uncheckedNote)}</div>` : ""}
+      ${s.security ? `<div class="sec-note">${icon("alert-triangle", 15)}<span>模型推断的安全说明（未替代脚本审计）：${esc(s.security)}</span></div>` : ""}
+    </div>`;
+  }
+
   async function openSkillDetail(id) {
+    const seq = ++state.detailSeq;
+    if (state.detailAbort) state.detailAbort.abort();
+    const ac = new AbortController();
+    state.detailAbort = ac;
+
+    if ($("skillDrawer").classList.contains("hidden")) {
+      state.drawerLastFocus = document.activeElement;
+    }
     $("drawerBackdrop").classList.remove("hidden");
     $("skillDrawer").classList.remove("hidden");
-    $("drawerHead").innerHTML = `<div style="font-size:15px;color:var(--muted)">正在加载详情…</div>`;
+    document.querySelector(".topbar")?.setAttribute("inert", "");
+    document.querySelector(".shell")?.setAttribute("inert", "");
+    $("drawerHead").innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0"><span style="font-size:15px;color:var(--muted)">正在加载详情…</span><button class="icon-btn" id="dhClose" title="关闭">${icon("close", 16)}</button></div>`;
     $("drawerBody").innerHTML = "";
+    $("dhClose").onclick = closeDrawer;
+    $("dhClose").focus();
     document.body.style.overflow = "hidden";
 
     try {
-      const data = await api("/api/skills/" + encodeURIComponent(id));
+      const data = await api("/api/skills/" + encodeURIComponent(id), { signal: ac.signal });
+      if (seq !== state.detailSeq || $("skillDrawer").classList.contains("hidden")) return;
       if (data.skill.myVotes) {
         if (data.skill.myVotes.up) state.upvoted.add(id); else state.upvoted.delete(id);
         if (data.skill.myVotes.save) state.saved.add(id); else state.saved.delete(id);
@@ -801,9 +982,8 @@
       }
       renderSkillDetail(data);
     } catch (e) {
-      $("drawerHead").innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span>加载失败</span><button class="icon-btn" id="dhClose">${icon("close", 16)}</button></div>`;
+      if (e.name === "AbortError" || seq !== state.detailSeq) return;
       $("drawerBody").innerHTML = `<div class="d-section">${esc(e.message)}</div>`;
-      $("dhClose").onclick = closeDrawer;
     }
   }
 
@@ -888,8 +1068,10 @@
           <div class="kv-item" style="grid-column:1 / -1"><span class="kv-k">仓库路径</span><span class="path-break" style="font-family:var(--mono);font-size:12px">${esc(s.repo)} / ${s.path.split("/").map((seg) => `<span class="path-seg">${esc(seg)}</span>`).join('<span class="path-slash">/</span>')}</span></div>
           <div class="kv-item"><span class="kv-k">最近提交</span>${esc(fmtDate(s.pushedAt) || "未知")}</div>
         </div>
-        ${s.security ? `<div class="sec-note">${icon("alert-triangle", 15)}<span>安全提示：${esc(s.security)}</span></div>` : ""}
+        ${s.availability && s.availability !== "active" ? `<div class="sec-note"><span>可用性状态：${esc(s.availability)}（仓库路径近期校验异常）</span></div>` : ""}
       </div>
+
+      ${renderCapabilitySection(s)}
 
       <div class="d-section">
         <div class="d-label">适合解决的需求（点击可直接检索）</div>
@@ -920,16 +1102,7 @@
     $("dhCopyMain").onclick = () => copyText(s.installCmd);
     $("dInstallCopy").onclick = () => copyText(s.installCmd);
     $("dhClose").onclick = closeDrawer;
-    $("dhUpBtn").onclick = async () => {
-      try {
-        const r = await api("/api/feedback", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: s.id, kind: "up" }) });
-        if (r.active) state.upvoted.add(s.id); else state.upvoted.delete(s.id);
-        saveSets();
-        $("dhUpBtn").innerHTML = icon("thumbs-up", 14) + (r.active ? " 已标记有用" : " 有用");
-        document.querySelectorAll('[data-up="' + CSS.escape(s.id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
-        showToast(r.active ? "已标记为有用" : "已取消标记");
-      } catch (e) { showToast(e.message); }
-    };
+    $("dhUpBtn").onclick = () => sendFeedback(s.id, "up");
     $("dhSearchSimilar").onclick = () => {
       closeDrawer();
       $("topSearchInput").value = s.summary;
@@ -943,16 +1116,22 @@
         runNaturalSearch(q);
       };
     });
-    $("drawerBody").querySelectorAll("[data-rel]").forEach((b) => {
-      b.onclick = () => openSkillDetail(b.dataset.rel);
-    });
     $("skillDrawer").querySelector(".drawer-body").scrollTop = 0;
+    setTimeout(() => { $("dhClose")?.focus(); }, 0);
   }
 
   function closeDrawer() {
+    state.detailSeq++;
+    if (state.detailAbort) state.detailAbort.abort();
     $("drawerBackdrop").classList.add("hidden");
     $("skillDrawer").classList.add("hidden");
+    document.querySelector(".topbar")?.removeAttribute("inert");
+    document.querySelector(".shell")?.removeAttribute("inert");
     document.body.style.overflow = "";
+    if (state.drawerLastFocus && typeof state.drawerLastFocus.focus === "function") {
+      try { state.drawerLastFocus.focus(); } catch {}
+    }
+    state.drawerLastFocus = null;
   }
 
   async function copyText(text) {
@@ -970,12 +1149,17 @@
     }
   }
 
-  function switchView(view) {
+  function switchView(view, { fromSidebar = false } = {}) {
     state.view = view;
+    $("sidebarListWrap")?.classList.remove("mobile-open");
+    $("navMenuPop")?.classList.add("hidden");
+    $("navToggleBtn")?.setAttribute("aria-expanded", "false");
     document.querySelectorAll("#mainNav .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+    document.querySelectorAll("#navMenuPop .nav-menu-item").forEach((b) => b.classList.toggle("active", b.dataset.mview === view));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
     if (view === "posts") loadPosts(true);
     if (view === "sources") renderSourcesView();
+    syncUrl();
   }
 
   async function loadPosts(reset = false) {
@@ -987,23 +1171,31 @@
     bar.innerHTML = [{ key: "", label: "全部平台" }, ...Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.label }))]
       .map((p) => `<button class="chip-filter ${state.postsPlatform === p.key ? "active" : ""}" data-p="${p.key}">${esc(p.label)}</button>`).join("") +
       `<button class="chip-filter linked-toggle ${state.postsLinkedOnly ? "active" : ""}" id="postLinkedToggle">只看已关联技能</button>`;
-    bar.querySelectorAll("button").forEach((b) => {
-      if (b.id === "postLinkedToggle") return;
-      b.onclick = () => {
-        state.postsPlatform = b.dataset.p;
+    if (!bar.dataset.delegated) {
+      bar.dataset.delegated = "1";
+      bar.addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b) return;
+        if (b.id === "postLinkedToggle") {
+          state.postsLinkedOnly = !state.postsLinkedOnly;
+        } else if (b.dataset.p !== undefined) {
+          state.postsPlatform = b.dataset.p;
+        } else return;
         loadPosts(true);
-      };
-    });
-    $("postLinkedToggle").onclick = () => {
-      state.postsLinkedOnly = !state.postsLinkedOnly;
-      loadPosts(true);
-    };
+        syncUrl();
+      });
+    }
 
+    const seq = ++state.postsSeq;
+    if (state.postsAbort) state.postsAbort.abort();
+    const ac = new AbortController();
+    state.postsAbort = ac;
     const params = new URLSearchParams({ limit: "24", offset: String(state.postsOffset) });
     if (state.postsPlatform) params.set("platform", state.postsPlatform);
     if (state.postsLinkedOnly) params.set("linked", "1");
     try {
-      const data = await api("/api/posts?" + params.toString());
+      const data = await api("/api/posts?" + params.toString(), { signal: ac.signal });
+      if (seq !== state.postsSeq) return;
       state.postsCache = reset ? data.items : [...state.postsCache, ...data.items];
       state.postsOffset += data.items.length;
       $("postsTotalLabel").textContent = `共 ${data.total} 篇帖子 · 当前显示 ${state.postsCache.length}`;
@@ -1049,55 +1241,86 @@
           </div>
         </article>`;
       }).join("");
-      $("postList").querySelectorAll("[data-open]").forEach((el) => {
-        el.onclick = () => openSkillDetail(el.dataset.open);
-      });
     } catch (e) {
+      if (e.name === "AbortError") return;
       showToast("加载帖子失败：" + e.message);
     }
   }
 
   function renderSourcesView() {
     const s = state.stats;
-    const srcs = [
-      { key: "x", label: "X (Twitter)", crawl: "Jina+DDG / Yahoo JP / README 外链 + FxTwitter 全文与主页时间线", mark: "X" },
-      { key: "reddit", label: "Reddit", crawl: "Redlib 开源实例（自动过验证），全站检索 + 相关板块热帖与评论", mark: "R/" },
-      { key: "github", label: "GitHub", crawl: "官方 Issues / Topics / SKILL.md 代码检索", mark: "GH" },
-      { key: "hackernews", label: "Hacker News", crawl: "Algolia HN 开放 API", mark: "Y" },
-      { key: "devto", label: "dev.to", crawl: "官方 Articles API", mark: "D" },
-      { key: "v2ex", label: "V2EX", crawl: "SOV2EX 公开检索 + V2EX 官方话题与回帖 API", mark: "V2" },
-      { key: "juejin", label: "掘金", crawl: "掘金公开搜索接口 + 文章正文与仓库外链解析", mark: "掘" },
+    const ov = state.sourceOverview;
+    const srcs = ov?.sources || [
+      { key: "x", label: "X (Twitter)" }, { key: "reddit", label: "Reddit" }, { key: "github", label: "GitHub" },
+      { key: "hackernews", label: "Hacker News" }, { key: "devto", label: "dev.to" }, { key: "v2ex", label: "V2EX" }, { key: "juejin", label: "掘金" },
     ];
-    const bp = s.postPlatforms || {};
+    const marks = { x: "X", reddit: "R/", github: "GH", hackernews: "Y", devto: "D", v2ex: "V2", juejin: "掘" };
     const bSkill = s.byPlatform || {};
-    const labels = { x: "X (Twitter)", reddit: "Reddit", github: "GitHub Issues & Topics", hackernews: "Hacker News", devto: "dev.to", v2ex: "V2EX", juejin: "掘金" };
-    $("sourceSummaryGrid").innerHTML = srcs.map((src) => `
-      <div class="src-cell">
+    const shortName = (src) => src.key === "github" ? "GitHub" : (src.key === "x" ? "X (Twitter)" : src.label);
+    const cells = srcs.map((src) => {
+      const failing = (src.consecutiveFailures || 0) > 0;
+      const stateLabel = failing ? `连续失败 ${src.consecutiveFailures} 次` : (src.totalPosts ? "正常" : "待采集");
+      const retryText = src.nextRetryAt ? fmtDateTime(src.nextRetryAt) : "随调度";
+      const fullErr = src.lastError && failing ? `<div class="src-err-line" title="${esc(src.lastError)}">${esc(src.lastError.slice(0, 64))}</div>` : "";
+      if (src.consecutiveFailures > 0) {
+        return `<div class="src-cell has-err">
+          <div class="src-cell-top">
+            <div class="src-name" title="${esc(src.label)}"><span class="platform-mark ${src.key}">${marks[src.key] || "S"}</span><span class="src-name-text">${esc(shortName(src))}</span></div>
+            <span class="src-state error">${stateLabel}</span>
+          </div>
+          <div class="src-nums"><span>帖 <b>${src.totalPosts ?? 0}</b></span><span>Skill <b>${bSkill[src.key]?.skills || 0}</b></span><span>重试 ${retryText}</span></div>
+          ${fullErr}
+        </div>`;
+      }
+      return `<div class="src-cell">
         <div class="src-cell-top">
-          <div class="src-name"><span class="platform-mark ${src.key}">${src.mark}</span> ${esc(src.label)}</div>
-          <span class="src-state ${bp[src.key] ? "ok" : ""}">${bp[src.key] ? "已接入" : "待采集"}</span>
+          <div class="src-name" title="${esc(src.label)}"><span class="platform-mark ${src.key}">${marks[src.key] || "S"}</span><span class="src-name-text">${esc(shortName(src))}</span></div>
+          <span class="src-state ${failing ? "error" : (src.totalPosts ? "ok" : "")}">${stateLabel}</span>
         </div>
-        <div class="src-nums"><span>帖子 <b>${bp[src.key] || 0}</b></span><span>关联 Skill <b>${bSkill[src.key]?.skills || 0}</b></span></div>
-        <div style="font-size:12px;color:var(--muted);margin-top:5px">${esc(src.crawl)}</div>
-      </div>`).join("") +
-      `<div class="src-cell">
-        <div class="src-cell-top"><div class="src-name">模型处理</div><span class="src-state ${state.modelConfigured ? "ok" : ""}">${state.modelConfigured ? "已配置" : "未配置"}</span></div>
-        <div class="src-nums"><span>分析 Skill <b>${s.skills || 0}</b></span><span>推荐关系 <b>${s.mentions || 0}</b></span></div>
-        <div style="font-size:12px;color:var(--muted);margin-top:5px">Kimi 去重提炼 + 阅读 SKILL.md 实现分类</div>
+        <div class="src-nums"><span>帖 <b>${src.totalPosts ?? 0}</b></span><span>Skill <b>${bSkill[src.key]?.skills || 0}</b></span></div>
+        <div class="src-detail-line">成功 ${fmtDateTime(src.lastSuccessAt || src.lastPostAt)} · ${retryText}</div>
       </div>`;
+    });
+    while (cells.length % 4 !== 0) {
+      cells.push(`<div class="src-cell src-cell-note">
+        <div class="src-cell-top"><div class="src-name">已核验技能</div><span class="src-state ok">去重后</span></div>
+        <div class="src-nums"><span>共 <b>${s.skills || 0}</b></span><span>推荐关系 <b>${s.mentions || 0}</b></span></div>
+        <div class="src-detail-line">每次跑批完成后原子发布</div>
+      </div>`);
+    }
+    $("sourceSummaryGrid").innerHTML = cells.join("");
     $("sourceInlineMetrics").innerHTML = `<span class="fm-item"><span class="fm-num">${s.posts || 0}</span> 原始帖</span><span class="fm-item"><span class="fm-num">${s.skills || 0}</span> 技能</span><span class="fm-item"><span class="fm-num">${s.mentions || 0}</span> 推荐关系</span>`;
 
     api("/api/crawl/status").then((st) => {
-      $("sourceRunLabel").textContent = st.stageLabel || (st.running ? "正在抓取…" : "每日定时任务自动执行，也可手动立即抓取");
+      const l = st.stats?.partialCoverage
+        ? (st.stageLabel || "") + " · 剩余待处理 " + (st.stats.backlogRemaining || 0)
+        : (st.stageLabel || "");
+      $("sourceRunLabel").textContent = l || "定时任务自动执行，也可手动立即抓取";
       $("sourceRunBtn").textContent = st.running ? "正在抓取…" : "立即抓取";
       $("sourceRunBtn").disabled = st.running;
       const logs = st.logs || [];
       const logHtml = logs.map((l) => `<div class="log-line"><span class="log-time">${String(l.time || "").slice(11, 19)}</span>${esc(l.text)}</div>`).join("");
       if (logHtml) $("sourceLogBox").innerHTML = logHtml;
       else if (!$("sourceLogBox").dataset.filled) $("sourceLogBox").innerHTML = `<div class="log-line" style="color:#71717a">暂无运行日志，点击「立即抓取」启动流水线</div>`;
-      $("sourceLogBox").scrollTop = $("sourceLogBox").scrollHeight;
-    });
+      $("sourceLogBox").scrollTop = st.running ? $("sourceLogBox").scrollHeight : 0;
+    }).catch(() => {});
     api("/api/bootstrap").then((b) => {
+      state.sourceOverview = b.sourceOverview || state.sourceOverview;
+      const covEl = $("coverageStrip");
+      if (covEl) {
+        const ov2 = b.sourceOverview || {};
+        const lr = b.lastRun;
+        const lStats = lr?.stats || {};
+        const dataTs = ov2.dataUpdatedAt ? new Date(ov2.dataUpdatedAt).getTime() : 0;
+        const staleHours = dataTs ? Math.floor((Date.now() - dataTs) / 3600000) : null;
+        const covBits = [
+          `<span><b>调度</b> ${ov2.cron ? esc(ov2.cron) : "-"} · 下次 ${fmtDateTime(ov2.nextRunAt)}</span>`,
+          lr ? `<span><b>最近批次</b> #${b.recentRuns[0]?.id || "-"} ${lr.status === "ok" ? "已完成" : esc(lr.status)}</span>` : "<span><b>最近批次</b> 暂无</span>",
+          `<span><b>覆盖情况</b> ${lStats.partialCoverage ? "部分覆盖（剩余 " + (lStats.backlogRemaining || 0) + " 项待下轮续跑）" : "完整覆盖（未触发上限截断）"}</span>`,
+          `<span><b>数据更新</b> ${fmtDateTime(ov2.dataUpdatedAt)}${staleHours !== null ? `（${staleHours < 1 ? "1 小时内" : staleHours + " 小时前"}${staleHours > 48 ? " · 待刷新" : ""}）` : ""}</span>`,
+        ];
+        covEl.innerHTML = covBits.map((h) => `<div class="cov-item">${h}</div>`).join("");
+      }
       const runs = b.recentRuns || [];
       if ($("runsTableBody")) {
         $("runsTableBody").innerHTML = runs.length ? runs.map((r) => {
@@ -1105,7 +1328,8 @@
           const dur = r.status === "ok" && sec != null ? (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec} 秒`) : (r.status === "running" ? "进行中" : "-");
           const sm = RUN_STATUS_META[r.status] || { label: r.status, cls: "muted" };
           const st = r.stats || {};
-          return `<tr><td>#${r.id}</td><td>${new Date(r.startedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td><td>${dur}</td><td><span class="run-badge ${sm.cls}">${sm.label}</span></td><td>${st.postsFetched ?? "-"}</td><td>${st.skillsAnalyzed ?? "-"}</td><td>${st.duplicatesMerged ?? "-"}</td><td>${st.totalSkills || "-"}</td></tr>`;
+          const covTxt = st.partialCoverage ? `<span title="剩余 ${st.backlogRemaining || 0} 项" style="color:#9a6b25">部分覆盖</span>` : (r.status === "ok" ? "完整" : "-");
+          return `<tr><td>#${r.id}</td><td>${new Date(r.startedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td><td>${dur}</td><td><span class="run-badge ${sm.cls}">${sm.label}</span></td><td>${covTxt}</td><td>${st.postsFetched ?? "-"}</td><td>${st.skillsAnalyzed ?? "-"}</td><td>${st.totalSkills || "-"}</td></tr>`;
         }).join("") : `<tr><td colspan="8" style="color:var(--muted)">暂无批次记录</td></tr>`;
       }
       const lastLogs = runs[0] && runs[0].log ? runs[0].log : [];
@@ -1113,10 +1337,11 @@
         const lb = $("sourceLogBox");
         if (lb.textContent.includes("暂无运行日志")) {
           lb.dataset.filled = "1";
-          lb.innerHTML = lastLogs.map((t) => `<div class="log-line">${esc(t)}</div>`).join("");
+          lb.innerHTML = lastLogs.map((t) => `<div class="log-line">${esc(typeof t === "string" ? t : (t.text || ""))}</div>`).join("");
+          lb.scrollTop = 0;
         }
       }
-    });
+    }).catch(() => {});
   }
 
   function openCrawlModal() {
@@ -1230,6 +1455,8 @@
     state.categories = b.categories;
     state.stats = b.stats;
     state.modelConfigured = b.modelConfigured;
+    state.schedule = b.schedule || null;
+    state.sourceOverview = b.sourceOverview || null;
     state.adminEnabled = b.adminEnabled !== false;
     for (const id of ["cmRunBtn", "cmStopBtn", "sideCrawlBtn"]) {
       const el = $(id);
@@ -1240,8 +1467,17 @@
   }
 
   async function init() {
+    readUrlState();
+    bindCardEvents();
+    $("navToggleBtn").innerHTML = icon("menu", 18);
     $("brandIcon").innerHTML = icon("compass", 18);
     $("tsIcon").innerHTML = icon("search", 16);
+    $("mobileFilterBtn").innerHTML = `${icon("filter", 13)}<span>筛选</span>`;
+    $("mobileFilterBtn").onclick = () => {
+      const open = !$("sidebarListWrap").classList.contains("mobile-open");
+      $("sidebarListWrap").classList.toggle("mobile-open", open);
+      $("mobileFilterBtn").setAttribute("aria-expanded", String(open));
+    };
     $("ghLinkBtn").innerHTML = icon("git-branch", 16);
     $("crawlBtnIcon").innerHTML = icon("clock", 14);
     $("cmIcon").innerHTML = icon("compass", 17);
@@ -1264,6 +1500,26 @@
     document.querySelectorAll("#mainNav .seg-btn").forEach((b) => {
       b.onclick = () => switchView(b.dataset.view);
     });
+    $("navToggleBtn").onclick = () => {
+      const open = $("navMenuPop").classList.contains("hidden");
+      $("navMenuPop").classList.toggle("hidden", !open);
+      $("navToggleBtn").setAttribute("aria-expanded", String(open));
+    };
+    $("navMenuPop").addEventListener("click", (e) => {
+      const item = e.target.closest("[data-mview]");
+      if (!item) return;
+      switchView(item.dataset.mview);
+    });
+    document.addEventListener("click", (e) => {
+      if (!$("navMenuPop").contains(e.target) && e.target !== $("navToggleBtn") && !$("navToggleBtn").contains(e.target)) {
+        $("navMenuPop").classList.add("hidden");
+        $("navToggleBtn").setAttribute("aria-expanded", "false");
+      }
+    });
+    $("sbAiRerankBtn").onclick = () => {
+      if (state.searchQuery) runNaturalSearch(state.searchQuery, { ai: true, keepFilters: true });
+    };
+    $("skillsMoreBtn").onclick = () => loadSkills({ append: true });
 
     $("topSearchInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
@@ -1299,6 +1555,25 @@
         if (!$("crawlModalBackdrop").classList.contains("hidden")) closeCrawlModal();
         else if (!$("skillDrawer").classList.contains("hidden")) closeDrawer();
       }
+      if (e.key === "Tab" && !$("skillDrawer").classList.contains("hidden")) {
+        const nodes = [...$("skillDrawer").querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+        if (!nodes.length) { e.preventDefault(); $("skillDrawer").focus(); return; }
+        const first = nodes[0], last = nodes[nodes.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === $("skillDrawer"))) {
+          e.preventDefault(); last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault(); first.focus();
+        }
+      }
+    });
+    window.addEventListener("popstate", () => {
+      readUrlState();
+      renderSidebar();
+      renderActiveFilterBar();
+      syncSortTabs();
+      switchView(state.view);
+      if (state.searchMode && state.searchQuery) runNaturalSearch(state.searchQuery);
+      else if (state.view === "skills") loadSkills();
     });
 
     $("keywordFilterInput").addEventListener("input", (e) => {
@@ -1345,7 +1620,11 @@
 
     try {
       await refreshBootstrap();
-      await loadSkills();
+      renderSidebar();
+      syncSortTabs();
+      switchView(state.view);
+      if (state.searchMode && state.searchQuery) await runNaturalSearch(state.searchQuery);
+      else if (state.view === "skills") await loadSkills();
       pollCrawlModal();
       setInterval(() => pollCrawlModal(), 8000);
     } catch (e) {
