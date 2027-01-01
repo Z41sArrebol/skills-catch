@@ -17,7 +17,10 @@ process.env.RATE_API_GET_CAPACITY = "5000";
 process.env.RATE_SEARCH_CAPACITY = "500";
 process.env.SEARCH_HISTORY_ENABLED = "1";
 
-const { default: db, getIndexEpoch, getVoteEpoch, getDataEpoch, toggleVote, querySkillList, lightTrustFields, upsertSkill } = await import("../src/db.mjs");
+const {
+  default: db, getIndexEpoch, getVoteEpoch, getDataEpoch, toggleVote, querySkillList,
+  lightTrustFields, upsertSkill, reserveReceipt, releaseReceiptHold, invalidateSkillCaches,
+} = await import("../src/db.mjs");
 const { config } = await import("../src/env.mjs");
 const { chatText, chatJson, getLaneCircuitState, logicalReceiptKey } = await import("../src/kimi.mjs");
 const { isAllowedHostHeader } = await import("../src/security.mjs");
@@ -99,11 +102,95 @@ test("receipt ledger: cached chatText and chatJson are served while circuit brea
 });
 
 test("receipt ledger: receipt:false bypasses ledger and dispatches HTTP every call", async () => {
+  assert.equal(getLaneCircuitState("search").open, false, "search lane breaker is closed");
   handler = () => ({ status: 200, body: JSON.stringify({ choices: [{ message: { content: '{"nocache":true}' } }] }) });
-  const before = httpCalls;
-  await chatJson("review-noreceipt-sys", "review-noreceipt-user", { lane: "crawl", maxTokens: 79, receipt: false, maxAttempts: 1 }).catch((e) => {
-    assert.equal(e.code, "CIRCUIT_OPEN");
-  });
+  const callsBefore = httpCalls;
+  const receiptsBefore = db.prepare("SELECT COUNT(*) AS c FROM llm_receipts").get().c;
+  const first = await chatJson("review-noreceipt-sys", "review-noreceipt-user", { lane: "search", maxTokens: 79, receipt: false, maxAttempts: 1 });
+  const second = await chatJson("review-noreceipt-sys", "review-noreceipt-user", { lane: "search", maxTokens: 79, receipt: false, maxAttempts: 1 });
+  assert.deepEqual(first, { nocache: true });
+  assert.deepEqual(second, { nocache: true });
+  assert.equal(httpCalls - callsBefore, 2, "receipt:false must dispatch HTTP on every identical call");
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM llm_receipts").get().c, receiptsBefore, "receipt:false must not write receipt ledger rows");
+});
+
+test("receipt hold release restores prior status, retryable and cooldown clock without extending them", () => {
+  const model = config.kimiModel;
+  const now = Date.now();
+
+  const failedKey = "review-hold-failed-cooldown-clock";
+  const failedUpdatedAt = now - 60_000;
+  db.prepare(`
+    INSERT INTO llm_receipts (receipt_key, lane, model, status, error_code, retryable, attempts, created_at, updated_at)
+    VALUES (?, 'crawl', ?, 'failed', 'HTTP_500', 1, 1, ?, ?)
+  `).run(failedKey, model, failedUpdatedAt - 1000, failedUpdatedAt);
+  const r1 = reserveReceipt(failedKey, "crawl", model, { allowRetry: true });
+  assert.equal(r1.kind, "send");
+  releaseReceiptHold(failedKey, r1.attempt);
+  const afterFailed = db.prepare("SELECT status, error_code, retryable, updated_at FROM llm_receipts WHERE receipt_key = ?").get(failedKey);
+  assert.deepEqual({ ...afterFailed }, { status: "failed", error_code: "HTTP_500", retryable: 1, updated_at: failedUpdatedAt }, "cooldown clock must not restart at hold release time");
+
+  const localHoldKey = "review-hold-legacy-nonretryable-code";
+  const localHoldUpdatedAt = now - 60_000;
+  db.prepare(`
+    INSERT INTO llm_receipts (receipt_key, lane, model, status, error_code, retryable, attempts, created_at, updated_at)
+    VALUES (?, 'crawl', ?, 'failed', 'CONNECT_FAILED', 0, 1, ?, ?)
+  `).run(localHoldKey, model, localHoldUpdatedAt - 1000, localHoldUpdatedAt);
+  const rLocal = reserveReceipt(localHoldKey, "crawl", model, { allowRetry: false });
+  assert.equal(rLocal.kind, "send");
+  releaseReceiptHold(localHoldKey, rLocal.attempt);
+  const afterLocal = db.prepare("SELECT status, error_code, retryable, updated_at FROM llm_receipts WHERE receipt_key = ?").get(localHoldKey);
+  assert.deepEqual({ ...afterLocal }, { status: "failed", error_code: "CONNECT_FAILED", retryable: 0, updated_at: localHoldUpdatedAt }, "retryable=0 must not be overwritten to retryable=1");
+
+  const unknownKey = "review-hold-unknown-autorelease-clock";
+  const unknownUpdatedAt = now - 31 * 60_000;
+  db.prepare(`
+    INSERT INTO llm_receipts (receipt_key, lane, model, status, error_code, retryable, auto_released, attempts, created_at, updated_at)
+    VALUES (?, 'crawl', ?, 'unknown', 'TIMEOUT_UNKNOWN', 0, 0, 1, ?, ?)
+  `).run(unknownKey, model, unknownUpdatedAt - 1000, unknownUpdatedAt);
+  const r2 = reserveReceipt(unknownKey, "crawl", model, { allowRetry: true });
+  assert.equal(r2.kind, "send");
+  assert.equal(r2.autoReleased, 1);
+  releaseReceiptHold(unknownKey, r2.attempt);
+  const afterUnknown = db.prepare("SELECT status, error_code, retryable, auto_released, updated_at FROM llm_receipts WHERE receipt_key = ?").get(unknownKey);
+  assert.deepEqual({ ...afterUnknown }, { status: "unknown", error_code: "TIMEOUT_UNKNOWN", retryable: 0, auto_released: 0, updated_at: unknownUpdatedAt });
+  assert.equal(reserveReceipt(unknownKey, "crawl", model, { allowRetry: true }).kind, "send", "unknown auto-release window is not postponed by hold release");
+
+  // A hold that no longer owns a pending attempt (e.g. already settled as received) must never roll back settled state.
+  releaseReceiptHold(unknownKey, r2.attempt);
+  db.prepare("UPDATE llm_receipts SET status = 'received', content = 'settled-body' WHERE receipt_key = ?").run(failedKey);
+  releaseReceiptHold(failedKey, r1.attempt);
+  assert.equal(db.prepare("SELECT status FROM llm_receipts WHERE receipt_key = ?").get(failedKey).status, "received");
+});
+
+test("querySkillList: verified sort excludes stale install verifications and tag sample follows list order", () => {
+  const nowIso = new Date().toISOString();
+  const freshIso = new Date(Date.now() - 2 * 86400000).toISOString();
+  const staleIso = new Date(Date.now() - 40 * 86400000).toISOString();
+  const insVerified = db.prepare(`
+    INSERT INTO skills (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, stars, repo_desc, pushed_at, discovery, skill_md, duplicate_of, updated_at, md_quality, availability, takedown_status, verification_state, install_verified_at, last_verified_at, install_last_status, install_origin, risk_level)
+    VALUES (?, ?, 'skills/' || ? || '/SKILL.md', ?, '验证排序测试技能', 'ver_sort_cat', ?, '[]', 'npx skills add acme/ver-sort-check', '["claude"]', '[]', '本地运行', 'prompt', ?, '', ?, 'social', '# V\n' || ?, NULL, ?, 80, 'active', 'none', 'install_verified', ?, ?, 'ok', 'generated', 'low')
+  `);
+  insVerified.run("ver-fresh-low-star", "acme/ver-sort-check", "ver-fresh-low-star", "ver-fresh-low-star", JSON.stringify(["fresh-tag"]), 10, nowIso, "a".repeat(200), nowIso, freshIso, freshIso);
+  insVerified.run("ver-stale-high-star", "acme/ver-sort-check", "ver-stale-high-star", "ver-stale-high-star", JSON.stringify(["stale-tag"]), 999999, nowIso, "b".repeat(200), nowIso, staleIso, staleIso);
+
+  const sorted = querySkillList({ category: "ver_sort_cat", sort: "verified", limit: 10 });
+  assert.deepEqual(sorted.items.map((s) => s.id), ["ver-fresh-low-star", "ver-stale-high-star"], "stale install_verified row must not outrank fresh verified row via star count");
+  const filtered = querySkillList({ category: "ver_sort_cat", verification: "install_verified", limit: 10 });
+  assert.deepEqual(filtered.items.map((s) => s.id), ["ver-fresh-low-star"]);
+
+  const insTag = db.prepare(`
+    INSERT INTO skills (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, stars, repo_desc, pushed_at, discovery, skill_md, duplicate_of, updated_at, md_quality, availability, takedown_status, verification_state, install_origin, risk_level)
+    VALUES (?, 'acme/tag-sample-check', 'skills/' || ? || '/SKILL.md', ?, '标签采样测试', 'tag_sample_cat', ?, '[]', 'npx skills add acme/tag-sample-check', '["claude"]', '[]', '本地运行', 'prompt', ?, '', ?, 'social', '# T\n' || ?, NULL, ?, 60, 'active', 'none', 'install_checked', 'generated', 'low')
+  `);
+  for (let i = 0; i < 120; i++) insTag.run("tag-low-" + i, "tag-low-" + i, "tag-low-" + i, JSON.stringify(["low-tag"]), i + 1, nowIso, "c".repeat(200), nowIso);
+  for (let i = 0; i < 30; i++) insTag.run("tag-high-" + i, "tag-high-" + i, "tag-high-" + i, JSON.stringify(["top-tag"]), 50000 + i, nowIso, "d".repeat(200), nowIso);
+  const tagRes = querySkillList({ category: "tag_sample_cat", sort: "stars", limit: 10 });
+  const tagMap = Object.fromEntries(tagRes.tags.map((t) => [t.tag, t.count]));
+  assert.equal(tagMap["top-tag"], 30, "tag facet sample must follow the list ORDER BY rather than SQLite scan order");
+  assert.equal(tagMap["low-tag"], 90);
+  db.prepare("DELETE FROM skills WHERE category IN ('ver_sort_cat', 'tag_sample_cat')").run();
+  invalidateSkillCaches();
 });
 
 test("search history: rotating daily ipHash with stable actorId never self-promotes distinct_actors", async () => {

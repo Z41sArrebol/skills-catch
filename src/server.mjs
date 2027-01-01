@@ -71,7 +71,7 @@ function sendJson(res, status, data, extraHeaders = {}) {
     res.writeHead(status, headers);
     const gz = zlib.createGzip({ level: 6 });
     gz.on("error", () => { if (!res.destroyed) res.destroy(); });
-    res.on("close", () => gz.destroy());
+    res.on("close", () => { if (!res.writableEnded) gz.destroy(); });
     gz.pipe(res);
     gz.end(bodyBuf);
     return;
@@ -102,7 +102,7 @@ function sendHtml(res, status, html, cspHash = "") {
     res.writeHead(status, headers);
     const gz = zlib.createGzip({ level: 6 });
     gz.on("error", () => { if (!res.destroyed) res.destroy(); });
-    res.on("close", () => gz.destroy());
+    res.on("close", () => { if (!res.writableEnded) gz.destroy(); });
     gz.pipe(res);
     gz.end(bodyBuf);
     return;
@@ -1177,10 +1177,15 @@ function registerGracefulShutdown(server) {
     forceTimer.unref?.();
     try {
       await new Promise((resolve) => {
-        const fallback = setTimeout(resolve, 4000);
+        const fallback = setTimeout(() => {
+          try { server.closeAllConnections?.(); } catch {}
+          resolve();
+        }, 4000);
         fallback.unref?.();
-        server.close(() => resolve());
-        server.closeAllConnections?.();
+        server.close(() => {
+          clearTimeout(fallback);
+          resolve();
+        });
         server.closeIdleConnections?.();
       });
       await flushLogsNow();

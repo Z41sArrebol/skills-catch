@@ -584,6 +584,7 @@ export function querySkillList(params = {}) {
 
   const sqlConds = [PUBLIC_SKILL_WHERE];
   const sqlArgs = [];
+  const staleCutoff = new Date(Date.now() - STALE_DAYS * 86400000).toISOString();
   if (category) { sqlConds.push("s.category = ?"); sqlArgs.push(category); }
   if (repo) { sqlConds.push("LOWER(s.repo) = ?"); sqlArgs.push(repo); }
   if (runtime) { sqlConds.push("s.runtime = ?"); sqlArgs.push(runtime); }
@@ -591,12 +592,12 @@ export function querySkillList(params = {}) {
   if (risk && RISK_LEVEL_META[risk]) { sqlConds.push("s.risk_level = ?"); sqlArgs.push(risk); }
   if (verification === "install_verified") {
     sqlConds.push("s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' AND COALESCE(s.last_verified_at, '') >= ?");
-    sqlArgs.push(new Date(Date.now() - STALE_DAYS * 86400000).toISOString());
+    sqlArgs.push(staleCutoff);
   }
   else if (verification === "install_checked") sqlConds.push("s.verification_state = 'install_checked'");
   else if (verification === "verified_only") sqlConds.push("s.verification_state NOT IN ('needs_review', 'stale', 'deleted', 'discovered') AND NOT (COALESCE(s.last_verified_at, '') < ? AND (LENGTH(s.skill_md) >= 120 OR s.repo_verified_at IS NOT NULL))")
   else if (verification === "needs_review") { sqlConds.push("(s.verification_state IN ('needs_review', 'stale') OR (COALESCE(s.last_verified_at, '') < ? AND (LENGTH(s.skill_md) >= 120 OR s.repo_verified_at IS NOT NULL)))"); }
-  if (verification === "verified_only" || verification === "needs_review") sqlArgs.push(new Date(Date.now() - STALE_DAYS * 86400000).toISOString());
+  if (verification === "verified_only" || verification === "needs_review") sqlArgs.push(staleCutoff);
   if (minStars) { sqlConds.push("s.stars >= ?"); sqlArgs.push(minStars); }
   if (platform) {
     sqlConds.push(`(
@@ -625,7 +626,7 @@ export function querySkillList(params = {}) {
   if (sort === "recent") primaryKey = "COALESCE(s.pushed_at, '') DESC";
   else if (sort === "mentions") primaryKey = `${mentionsSql} DESC, ${votesSql} DESC, s.stars DESC`;
   else if (sort === "top") primaryKey = `${votesSql} DESC, s.stars DESC`;
-  else if (sort === "verified") primaryKey = `CASE WHEN s.verification_state = 'install_verified' AND s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' THEN 1 ELSE 0 END DESC, ${baseScoreSql} DESC, s.stars DESC`;
+  else if (sort === "verified") primaryKey = `CASE WHEN s.verification_state = 'install_verified' AND s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' AND COALESCE(s.last_verified_at, '') >= '${staleCutoff}' THEN 1 ELSE 0 END DESC, ${baseScoreSql} DESC, s.stars DESC`;
   else if (sort === "hot") primaryKey = `${baseScoreSql} DESC, ${mentionsSql} DESC, s.stars DESC`;
 
   const orderFull = `${riskTierSql} ASC, ${primaryKey}, s.id ASC`;
@@ -668,7 +669,7 @@ export function querySkillList(params = {}) {
     });
   });
 
-  const tagRows = db.prepare(`SELECT s.tags FROM skills s WHERE ${whereSql} LIMIT 120`).all(...sqlArgs);
+  const tagRows = db.prepare(`SELECT s.tags FROM skills s WHERE ${whereSql} ORDER BY ${orderFull} LIMIT 120`).all(...sqlArgs);
   const tagCounts = new Map();
   for (const r of tagRows) for (const t of safeParseArr(r.tags)) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
   const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 28).map(([t, c]) => ({ tag: t, count: c }));

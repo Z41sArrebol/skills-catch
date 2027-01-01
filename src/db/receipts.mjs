@@ -107,6 +107,7 @@ const RECEIPT_STALE_MS = 10 * 60 * 1000;
 const RECEIPT_AUTO_RELEASE_MS = 30 * 60 * 1000;
 const RECEIPT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const RECEIPT_RETRY_COOLDOWN_MS = 10_000;
+const HOLD_SNAPSHOT_PREFIX = "__prev__:";
 const LOCAL_HOLD_CODES = new Set([
   "USER_QUOTA_EXCEEDED", "ABORTED", "BUDGET_EXCEEDED",
   "QUEUE_FULL", "QUEUE_TIMEOUT", "CIRCUIT_OPEN", "CONNECT_FAILED",
@@ -170,14 +171,21 @@ export function reserveReceipt(receiptKey, lane, model, { allowRetry = true } = 
       }
       const nextAttempt = (r.attempts || 0) + 1;
       const autoReleased = r.status === "unknown" ? 1 : (r.auto_released || 0);
+      const prevSnapshot = HOLD_SNAPSHOT_PREFIX + Buffer.from(JSON.stringify({
+        status: r.status,
+        error_code: r.error_code || "",
+        retryable: r.retryable ? 1 : 0,
+        auto_released: r.auto_released ? 1 : 0,
+        updated_at: r.updated_at,
+      })).toString("base64url");
       db.prepare(`
         UPDATE llm_receipts SET status = 'pending', error_code = '', retryable = 1, auto_released = ?,
           attempts = ?, updated_at = ? WHERE receipt_key = ?
       `).run(autoReleased, nextAttempt, now, receiptKey);
       db.prepare(`
-        INSERT INTO llm_receipt_attempts (receipt_key, attempt, lane, model, status, started_at)
-        VALUES (?, ?, ?, ?, 'pending', ?)
-      `).run(receiptKey, nextAttempt, lane, model, now);
+        INSERT INTO llm_receipt_attempts (receipt_key, attempt, lane, model, status, error_code, started_at)
+        VALUES (?, ?, ?, ?, 'pending', ?, ?)
+      `).run(receiptKey, nextAttempt, lane, model, prevSnapshot, now);
       return { kind: "send", attempt: nextAttempt, autoReleased };
     }
     db.prepare(`
@@ -192,23 +200,31 @@ export function reserveReceipt(receiptKey, lane, model, { allowRetry = true } = 
   }, { immediate: true });
 }
 
-// Release a pending receipt hold without marking it failed. Used when a request
-// stops before dispatch (per-user quota, abort, local budget/queue) so shared
-// receipt state stays clean for other callers.
+// Release a pending receipt hold without marking it failed or resetting its
+// cooldown / auto-release timer. Only the matching pending attempt can release it.
 export function releaseReceiptHold(receiptKey, attempt) {
-  const now = Date.now();
   inTransaction(() => {
+    const hold = db.prepare("SELECT error_code FROM llm_receipt_attempts WHERE receipt_key = ? AND attempt = ? AND status = 'pending'").get(receiptKey, attempt);
+    if (!hold) return;
     db.prepare("DELETE FROM llm_receipt_attempts WHERE receipt_key = ? AND attempt = ? AND status = 'pending'").run(receiptKey, attempt);
     const r = db.prepare("SELECT status FROM llm_receipts WHERE receipt_key = ?").get(receiptKey);
     if (!r || r.status !== "pending") return;
-    const last = db.prepare("SELECT status, error_code FROM llm_receipt_attempts WHERE receipt_key = ? ORDER BY attempt DESC LIMIT 1").get(receiptKey);
-    if (last) {
-      const status = last.status === "received" ? "received" : last.status === "unknown" ? "unknown" : "failed";
-      db.prepare("UPDATE llm_receipts SET status = ?, error_code = ?, retryable = 1, updated_at = ? WHERE receipt_key = ?")
-        .run(status, last.error_code || "", now, receiptKey);
-    } else {
-      db.prepare("DELETE FROM llm_receipts WHERE receipt_key = ? AND status = 'pending'").run(receiptKey);
+    if (hold.error_code.startsWith(HOLD_SNAPSHOT_PREFIX)) {
+      const snap = JSON.parse(Buffer.from(hold.error_code.slice(HOLD_SNAPSHOT_PREFIX.length), "base64url").toString("utf8"));
+      db.prepare(`
+        UPDATE llm_receipts SET status = ?, error_code = ?, retryable = ?, auto_released = ?, updated_at = ?
+        WHERE receipt_key = ? AND status = 'pending'
+      `).run(snap.status, snap.error_code, snap.retryable, snap.auto_released, snap.updated_at, receiptKey);
+      return;
     }
+    const last = db.prepare("SELECT status, error_code, COALESCE(finished_at, started_at) AS ts FROM llm_receipt_attempts WHERE receipt_key = ? AND status != 'pending' ORDER BY attempt DESC LIMIT 1").get(receiptKey);
+    if (!last) {
+      db.prepare("DELETE FROM llm_receipts WHERE receipt_key = ? AND status = 'pending'").run(receiptKey);
+      return;
+    }
+    const status = last.status === "received" ? "received" : last.status === "unknown" ? "unknown" : "failed";
+    db.prepare("UPDATE llm_receipts SET status = ?, error_code = ?, retryable = ?, updated_at = ? WHERE receipt_key = ?")
+      .run(status, last.error_code || "", status === "unknown" ? 0 : 1, last.ts, receiptKey);
   });
 }
 
