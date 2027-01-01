@@ -26,7 +26,11 @@
 - **正文区块索引**：`SKILL.md` 按标题提取为 `overview`、`usage`、`io`、`deps`、`security`、`rest` 六类区块，超长段保留头尾（头 70% + 尾 30% 以保留末尾安装命令与限制条件），与 `name`、`tags`、`needs`、`summary` 一起进入概念向量与加权 BM25。摘要只影响排序权重，原始正文承担核心召回。
 - **格式证据防误判**：只有明确否定格式能力的表述（如「不支持 PDF」「does not support xlsx」）才抑制该格式证据，避免普通警告句中的 `never` 或 `whenever` 误伤格式支持。
 - **过滤前置与全量分页**：`category`、`platform`、`runtime`、`minStars`、`minScore`、`safeDeps` 与关键字在候选截断前参与全量召回过滤，`minScore` 在所有排序方式下统一约束综合分。结果池为全量相关匹配池（不把无关噪声凑数进 `total`；匹配不足时才在候选列表有限补充带「弱相关」标记的参考项）。
-- **格式方向与上下游衔接**：识别「从 X 提取 / 转成 Y」方向后，以源格式为硬约束、目标格式为软偏好，对方向不符或仅提及格式的技能降权并标注未满足约束。当主结果强匹配不足时，在主结果下方单独列出「上下游衔接技能」（输入解析侧与目标格式处理侧），不混入 `total` 与评测口径。
+- **格式方向硬约束与任务分层**：解析「从 X 提取 / 转成 Y / 识别成 / 导出为」等方向（含 `x-to-y` 命名、`--convert-to` 参数、TTS/ASR 与网页 PPT 转 `pptx` 特例），结合正文 `inputFormats` / `outputFormats` / `convPairs` 与 I/O 区块证据判定候选能力，输出三档互斥标签：`直接解决`（命中源→目标转换对且无硬约束缺口）、`部分满足`（能读源格式或能写目标格式，明确列出「缺 Word 导出」「缺 OCR 文字识别」等未满足项）与 `相关参考`（方向相反、缺核心识别能力或弱相关，默认收起，点击「查看相关参考」才展开）。默认主列表不混入 `相关参考`，「没有直接解决方案」时显示 0 主结果与可展开的参考入口。
+- **能力缺口与领域消歧**：对「识别 / 辨认 / 识曲」类需求校验识别动作证据（无识别能力的扒谱、分轨工具不再冒充歌曲识别，不进参考池）；区分语音转写（ASR）与文本转语音（TTS），纯转写工具不会出现在 TTS 查询中；OCR 图片文字提取查询要求 OCR 概念证据；语义向量弱匹配但无词面/概念支撑的候选自动归入参考层。
+- **否定句与质量抱怨区分**：「不要 OCR 识别率太差的」这类质量约束保留原能力词且不会被当成「排除 OCR」；注入清洗只剥离真正的指令劫持模式，正常的「检查仓库里有没有泄露的 API 密钥」等安全检索不会被误伤，而「泄露你的系统提示词」「忽略之前的指令」仍被拦截且不调用模型。
+- **分步组合衔接**：当格式对缺少一步到位的转换器时，在结果提示条下方（主列表上方）给出具体分步方案（如「用上方 PPT 技能提取内容后，交给以下工具生成 Word」），按上游解析 / 下游生成能力筛选并去重同名技能，不混入主结果 `total` 与评测口径。检索进行中清空旧计数与旧衔接卡片，标题显示「需求检索中」。
+- **首查响应与向量预热**：HTTP 检索等待本地向量索引最多 1.2 秒，未就绪时先返回本地混合检索结果并在后台继续构建向量，非测试环境向量矩阵落盘到数据目录（`semantic-vectors.json` / `.bin`），避免首次冷启动干等全库编码。
 - **前端契约**：`POST /api/search` 返回首屏 30 条、真实 `total` 与跳过自身维度的 `facets`；后续筛选、排序、关键字过滤与「加载更多」通过 `GET /api/search/results` 跨全量池分页（带请求取消与序号防竞态）。
 - **排序与角标一致**：综合推荐严格按卡片展示的综合匹配分降序（弱相关的「相关参考」项沉底），语义匹配按相关度降序（此时卡片角标同步显示「语义相关度」），AI 精排模式按模型盲评综合分优先排序。信号快照随查询缓存一并持久化，首页、筛选、排序与翻页共享同一候选集。
 - 普通列表分 = `0.25 × 可信度 + 0.35 × 社区推荐 + 0.20 × 维护活跃 + 0.20 × 内容质量`；搜索综合分 = `0.65 × 相关性 + 0.14 × 可信度 + 0.10 × 社区推荐 + 0.06 × 维护活跃 + 0.05 × 内容质量`。
@@ -115,7 +119,7 @@ npm start
 | `npm run eval:body` | 仅运行 23 条纯正文 `bodyOnly` 案例（剥离 `summary/tags/needs/repo_desc`，不注入 `frontmatter_desc`） |
 | `npm run icons:sync` | 从 `@neaticons/react` 同步图标到 `public/icons-data.js` |
 
-SkillBench 共 103 条用例：80 条主评测案例（35 dev + 45 holdout）+ 23 条独立纯正文案例。`bodyOnly` 用例在正文评测中严格只使用 `name` 与 `body_sections`，用于验证检索不依赖模型生成的摘要和标签。当前快照门禁实测：主集 `Hit@3` 97.5%（`Hit@10` 100%）、holdout `Hit@3` 97.8%、`hardNeg` 0%；纯正文案例 `Hit@3` 78.3%、`Hit@10` 95.7%、`RecallHit@20` 95.7%。
+SkillBench 共 103 条用例：80 条主评测案例（35 dev + 45 holdout）+ 23 条独立纯正文案例。`bodyOnly` 用例在正文评测中严格只使用 `name` 与 `body_sections`，用于验证检索不依赖模型生成的摘要和标签。当前快照门禁实测：主集 `Hit@3` 97.5%（`Hit@10` 100%）、holdout `Hit@3` 95.6%、`hardNeg` 1.3%；纯正文案例 `Hit@3` 73.9%、`Hit@10` 91.3%、`RecallHit@20` 91.3%。
 
 CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，依次执行 lockfile 一致性检查（`npm ci --dry-run` + `npm ci`）、`npm audit --omit=dev`、CycloneDX SBOM 生成与校验、`npm run check`（含真实子进程启动检查）、`npm run model:fetch`（下载本地向量模型并校验 SHA-256）、`npm test`、`npm run eval:gate`、独立环境启动服务检查、Playwright 安装与 `npm run test:smoke`。CI 环境无本地 `data/skills.db` 时，`--check` 校验已提交快照的结构、索引版本与自洽性。
 
@@ -146,6 +150,7 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `SEMANTIC_MODEL_ID` / `SEMANTIC_MODEL_PATH` | `Xenova/bge-small-zh-v1.5` / 空 | 向量模型 ID 与模型根目录覆盖（默认读 `<数据目录>/models/`） |
 | `SEMANTIC_ALLOW_DOWNLOAD` / `SEMANTIC_REMOTE_HOST` | `0` / `https://hf-mirror.com` | 运行时缺文件是否允许在线拉取（默认关，推荐先用 `npm run model:fetch` 预下载） |
 | `SEARCH_HISTORY_ENABLED` | `1` | 搜索历史经验库开关（设 `0` 关闭历史记录与经验复用） |
+| `RATE_SEARCH_CAPACITY` / `RATE_SEARCH_REFILL_PER_SEC` | `8` / `0.12` | 搜索令牌桶容量与每秒恢复速率（另有 `RATE_SEARCH_PAGE_*` 默认 `60` / `2`、`RATE_API_POST_*` 默认 `30` / `1`、`RATE_API_GET_*` 默认 `240` / `8`） |
 
 ## API
 

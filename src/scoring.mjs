@@ -339,7 +339,7 @@ export function diversifyRepoWindow(items, { windowSize = 24, maxPerRepo = 4 } =
 
 export const DEFAULT_WEIGHTS = { rel: 0.65, trust: 0.14, social: 0.1, maintain: 0.06, quality: 0.05 };
 
-export const SCORING_VERSION = "score-v8-trust-tiered";
+export const SCORING_VERSION = "score-v10-io-direction-clean";
 
 export function computeCompositeScore(parts, weights = DEFAULT_WEIGHTS) {
   return Math.round(
@@ -417,8 +417,24 @@ export function classifyMatchTier(item = {}) {
   const vState = item.verification?.state || item.verification_state || "";
   const rLevel = item.riskLevel || item.risk_level || "";
   const hardFail = vState === "needs_review" || vState === "deleted" || rLevel === "high";
+  if (hardFail) return { key: "reference", label: "相关参考" };
+  // Conversion-direction tasks: only candidates that genuinely convert src->dst
+  // (no unmet constraints and full direction match) are allowed to say "直接解决".
+  if (item.directionMismatch) return { key: "reference", label: "相关参考" };
+  if (item.directionPartial) {
+    if (rel >= 36) return { key: "partial", label: "部分满足" };
+    return { key: "reference", label: "相关参考" };
+  }
+  if (item.recognizeGap) return { key: "reference", label: "相关参考" };
+  // Vector-only similarity without any concrete keyword/format/concept evidence is
+  // never promoted straight to "direct" on weak resemblance (e.g. 歌曲识别 -> 扒谱).
+  const weakVectorOnly = (!item.matchedTerms?.length && !item.bodyMatch?.excerpt && !item.fromHistory) || item.weakLexicalOnly;
+  if (weakVectorOnly) {
+    if (!item.weakLexicalOnly && rel >= 46) return { key: "partial", label: "部分满足" };
+    return { key: "reference", label: "相关参考" };
+  }
   const semOk = !!(item.semanticMatch || item.fromHistory);
-  if (!hardFail && unmet.length === 0 && (rel >= 66 || (semOk && rel >= 50))) return { key: "direct", label: "直接解决当前任务" };
-  if (!hardFail && (rel >= 42 || (unmet.length <= 1 && rel >= 34))) return { key: "partial", label: unmet.length ? "部分满足，需要改配置" : "部分满足，需补充参数" };
+  if (unmet.length === 0 && (rel >= 68 || (semOk && rel >= 62))) return { key: "direct", label: "直接解决当前任务" };
+  if (rel >= 42 || (unmet.length <= 1 && rel >= 34)) return { key: "partial", label: "部分满足" };
   return { key: "reference", label: "相关参考" };
 }

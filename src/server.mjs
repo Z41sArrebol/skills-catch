@@ -415,7 +415,7 @@ async function handleApi(req, res, url, ctx) {
   }
 
   if (req.method === "GET" && p === "/api/search/results") {
-    const rl = rateLimit(ip, "search_page", { capacity: 60, refillPerSec: 2 });
+    const rl = rateLimit(ip, "search_page", { capacity: config.rateSearchPageCapacity, refillPerSec: config.rateSearchPageRefillPerSec });
     if (!rl.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(rl.retryAfter) });
     const cacheKey = url.searchParams.get("key") || "";
     if (!/^[a-f0-9]{40}$/.test(cacheKey)) return sendJson(res, 400, { error: "无效的查询标识" });
@@ -446,7 +446,7 @@ async function handleApi(req, res, url, ctx) {
     if (!query) return sendJson(res, 400, { error: "请输入检索需求（2-200 字）" });
     if (query.length < 2) return sendJson(res, 400, { error: "检索词太短，请输入至少 2 个字" });
     const wantsAi = body.ai === true;
-    const rl = rateLimit(ip, "search", { capacity: 8, refillPerSec: 0.12 });
+    const rl = rateLimit(ip, "search", { capacity: config.rateSearchCapacity, refillPerSec: config.rateSearchRefillPerSec });
     if (!rl.ok) return sendJson(res, 429, { error: `检索请求过于频繁，请约 ${rl.retryAfter} 秒后重试`, retryAfter: rl.retryAfter }, { "retry-after": String(rl.retryAfter) });
     // Per-IP AI quota is checked inside naturalSearch immediately before an actual
     // model dispatch (cache hits and injection-blocked prompts are never billed).
@@ -714,10 +714,10 @@ export function createAppServer() {
           if (!isSameOrigin(req)) return sendJson(res, 403, { error: "跨站请求被拒绝" });
           const ct = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
           if (ct !== "application/json") return sendJson(res, 415, { error: "Content-Type 必须为 application/json" });
-          const apiLimit = rateLimit(ip, "api_post", { capacity: 30, refillPerSec: 1 });
+          const apiLimit = rateLimit(ip, "api_post", { capacity: config.rateApiPostCapacity, refillPerSec: config.rateApiPostRefillPerSec });
           if (!apiLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(apiLimit.retryAfter) });
         } else {
-          const getLimit = rateLimit(ip, "api_get", { capacity: 240, refillPerSec: 8 });
+          const getLimit = rateLimit(ip, "api_get", { capacity: config.rateApiGetCapacity, refillPerSec: config.rateApiGetRefillPerSec });
           if (!getLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(getLimit.retryAfter) });
         }
         const ctx = {

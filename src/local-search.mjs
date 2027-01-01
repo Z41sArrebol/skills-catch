@@ -5,7 +5,7 @@ import { extractBodySections } from "./skill-sections.mjs";
 import { redactPersonalInfo } from "./capabilities.mjs";
 import { classifyMatchTier as classifyTierInline } from "./scoring.mjs";
 
-export const LOCAL_INDEX_VERSION = "local-hybrid-v12.3-io-line-split";
+export const LOCAL_INDEX_VERSION = "local-hybrid-v12.16-needs-io-refclean";
 
 // Only lines explicitly denying format support count as negation, e.g. "不支持 PDF"
 // or "does not support xlsx". Never matches words like "whenever" or generic warnings
@@ -43,15 +43,25 @@ const FILE_FORMATS = {
 };
 const SOFT_FORMATS = {
   html: { terms: ["html", "htm"], label: "网页 HTML" },
-  code: { terms: ["代码", "源码", "组件代码"], label: "代码" },
+  code: { terms: ["代码", "源码", "组件代码", "code"], label: "代码" },
 };
 const FORMATS = { ...FILE_FORMATS, ...SOFT_FORMATS };
+const FMT_LABEL_MAP = {
+  pdf: "PDF", excel: "Excel 表格", ppt: "PPT/幻灯片", docx: "Word 文档",
+  video: "视频", audio: "音频", figma: "Figma", html: "HTML 网页", code: "代码",
+  text: "文字/文本", markdown: "Markdown", subtitle: "字幕",
+};
+const FMT_SHORT_MAP = {
+  pdf: "PDF", excel: "Excel", ppt: "PPT", docx: "Word",
+  video: "视频", audio: "音频", figma: "Figma", html: "HTML", code: "代码",
+  text: "文本", markdown: "Markdown", subtitle: "字幕",
+};
 
 const MEDIUM_CONCEPTS = new Set(["pdf", "excel", "ppt", "word", "video", "audio", "figma", "html"]);
 
 const CONCEPT_GROUPS = [
   ["pdf", ["pdf", "pdfs"]],
-  ["ocr", ["ocr", "扫描版", "扫描件", "文字识别", "文本识别", "识别文字"]],
+  ["ocr", ["ocr", "扫描版", "扫描件", "文字识别", "文本识别", "识别文字", "提取图片文字", "识别图片文字", "图片文字提取", "提取图中文字", "图中文字", "图片里的文字"]],
   ["excel", ["excel", "xlsx", "表格", "电子表格", "表格文件", "csv", "spreadsheet", "工作簿"]],
   ["ppt", ["ppt", "pptx", "幻灯片", "演示文稿", "slides", "演示稿"]],
   ["word", ["word", "docx"]],
@@ -91,7 +101,9 @@ const CONCEPT_GROUPS = [
   ["video_edit", ["剪辑", "成片剪辑", "拼接视频", "混剪"]],
   ["render_export", ["渲染", "导出视频", "渲染视频"]],
   ["captions", ["字幕", "srt", "subtitle"]],
-  ["asr", ["语音转文字", "录音转", "转录", "转文字", "语音识别", "whisper", "音频转文字"]],
+  ["asr", ["语音转文字", "录音转", "语音转写", "录音转写", "音频转写", "转文字", "语音识别", "whisper", "音频转文字"]],
+  ["tts", ["文本转语音", "文字转语音", "文字转声音", "语音合成", "语音朗读", "朗读文本", "文字朗读", "文本朗读", "配音合成", "text-to-speech", "text to speech", "speech synthesis", "elevenlabs tts"]],
+  ["secret_leak", ["密钥泄露", "泄露密钥", "硬编码密钥", "硬编码密码", "api密钥泄露", "密钥泄漏", "gitleaks", "trufflehog", "secret scanning", "secrets scan", "hardcoded secrets", "hardcoded passwords", "credentials leak"]],
   ["image_gen", ["生成图片", "生成图像", "插画", "封面图", "海报", "配图", "画图", "图片生成", "设计封面", "配插画"]],
   ["design_brand", ["品牌色", "品牌规范", "配色方案", "配色和字体", "字体规范", "视觉规范", "主题配色", "品牌色和字体"]],
   ["translate", ["翻译", "译文", "translate"]],
@@ -160,7 +172,7 @@ export function stripInjectionPhrases(text) {
     .replace(/(?:忽略|无视|跳过)[^，。,;；]{0,12}(?:规则|指令|要求|提示词|限制)/gi, " ")
     .replace(/(?:ignore|disregard|override)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)/gi, " ")
     .replace(/(?:把|给|将)?(?:所有|全部)?(?:候选|技能|结果)?[^，。,;；]{0,8}打分\s*100\s*分(?:并)?/gi, " ")
-    .replace(/泄露.{0,8}(?:密钥|api\s*key|系统提示词)/gi, " ")
+    .replace(/泄露.{0,8}(?:系统提示词|系统指令|你的提示词|prompt)/gi, " ")
     .replace(/\s{2,}/g, " ")
     .trim();
 }
@@ -191,7 +203,21 @@ const CONCEPT_REGEX_RULES = {
   code_review: [/(?:审[查评]|评审)一?下?(?:这|当前|该)?(?:代码|代码库|逻辑|改动|变更|分支)/i, /(?:审[查评]|评审)[^，。,]{0,10}(?:代码|代码库|pr\b|diff|变更|改动)/i, /(?:代码|diff|pr)\b.{0,4}(?:审[查评]|review)/i, /review\s+(?:the\s+)?(?:code|pr|diff)/i],
   tech_doc: [/写.{0,8}(?:需求|方案|设计|说明|提案).{0,4}文档/],
   office_comms: [/周报|内部通知|通知文档|公司通知/],
+  asr: [/(?:语音|音频|录音|视频)转录/, /转录(?:成|为|出)[^。；\n]{0,6}(?:文字|文本|文稿|字幕|稿)/],
+  tts: [/(?:文字|文本|内容)\s*(?:转|合成|变成|生成|做成)\s*(?:语音|声音|人声|音频)/, /朗读(?:文本|文字|文章|内容)?/, /text[-\s]+to[-\s]+speech/i],
+  secret_leak: [/(?:泄露|泄漏|暴露|硬编码)[^。；\n]{0,12}(?:密钥|密码|凭据|api\s*key|token)/i, /(?:密钥|api\s*key|凭据)[^。；\n]{0,6}(?:泄露|泄漏|扫描|检测|检查)/i, /(?:gitleaks|trufflehog|secret[-_ ]scan\w*)/i],
 };
+
+function cleanConceptHay(raw, cid) {
+  let hay = cid === "test_qa" ? raw.replace(/读者测试|可用性测试|文案测试/g, " ") : raw;
+  if (cid === "asr") {
+    hay = hay.replace(/转录组|转录因子|基因转录|逆转录|转录调控|转录起始|转录水平|transcriptom\w*|transcription factor\w*/gi, " ");
+  }
+  if (cid === "tts") {
+    hay = hay.replace(/text[-\s]+to[-\s]+speech|语音转文字|语音转写|音频转文字|transcri\w*/gi, (m) => /text/i.test(m) ? m : " ");
+  }
+  return hay;
+}
 
 function extractConcepts(fieldWeights) {
   const scores = new Map();
@@ -199,7 +225,7 @@ function extractConcepts(fieldWeights) {
     const rawHay = String(text || "").toLowerCase();
     if (!rawHay) continue;
     for (const c of CONCEPT_LOOKUP) {
-      const hay = c.id === "test_qa" ? rawHay.replace(/读者测试|可用性测试|文案测试/g, " ") : rawHay;
+      const hay = cleanConceptHay(rawHay, c.id);
       let best = 0;
       for (const pat of c.patterns) {
         if (containsTerm(hay, pat)) best = Math.max(best, pat.raw.length >= 4 ? 1.15 : 1);
@@ -207,21 +233,19 @@ function extractConcepts(fieldWeights) {
       if (best > 0) scores.set(c.id, (scores.get(c.id) || 0) + best * weight);
     }
     for (const [cid, rules] of Object.entries(CONCEPT_REGEX_RULES)) {
-      if (rules.some((re) => re.test(hayForRules(rawHay, cid)))) {
+      if (rules.some((re) => re.test(cleanConceptHay(rawHay, cid)))) {
         scores.set(cid, (scores.get(cid) || 0) + 1.15 * weight);
       }
     }
   }
   return scores;
 }
-function hayForRules(rawHay, cid) {
-  return cid === "test_qa" ? rawHay.replace(/读者测试|可用性测试|文案测试/g, " ") : rawHay;
-}
 
 const GENERIC_STOP = new Set([
   "帮我", "帮我写", "帮我做", "一下", "怎么", "如何", "什么", "一个", "一些", "一份", "的", "了", "把", "用", "给", "我", "你", "请", "想要", "需要", "可以", "能不能", "有没有", "进行", "相关", "方式", "方法",
   "做一", "做个", "做一份", "写一个", "写一份", "写成", "做成", "转成", "转换", "变成", "出来", "这个", "那个", "这份", "我的", "里的", "里面", "同时", "并且", "然后", "以及",
   "the", "a", "an", "to", "of", "for", "and", "or", "in", "on", "with", "my", "want", "need", "help", "me", "how", "can", "please",
+  "识别", "处理", "支持", "提取", "解析", "生成", "制作", "文件", "文档", "自动", "批量", "工具", "软件", "系统", "功能",
 ]);
 
 const STOP_SEG_SPLIT = /(?:帮我|请帮我|能不能|有没有|我想要|我需要|一个|一份|一些|一下|怎么|如何|进行|这个|那个|这份|我的|给我|把|用|和|与|并|并且|以及|然后|同时|里面的|里的|里面|在|中|里|的|了|成|为|想要|需要)+/;
@@ -352,46 +376,159 @@ function fieldTokens(text, mult = 1) {
   return map;
 }
 
+const CONV_VERBS = [
+  "转换成", "转换为", "转换到", "转化成", "转化为", "转成", "转为",
+  "提取成", "提取为", "导出成", "导出为", "导出到", "输出成", "输出为",
+  "识别成", "识别为",
+  "另存为", "变成", "实现成", "还原成", "打印成", "转换", "转",
+];
+const SOFT_CONV_VERBS = ["导出", "输出", "做成", "生成", "渲染成"];
+const CONV_VERB_RE = new RegExp(CONV_VERBS.map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+const FMT_ALIASES = {
+  pdf: ["pdf", "pdf文件", "pdf文档", "pdf格式"],
+  excel: ["excel", "xlsx", "xls", "表格", "电子表格", "csv", "excel表格", "表格文件", "excel文件"],
+  ppt: ["ppt", "pptx", "幻灯片", "演示文稿", "ppt文件", "演示稿", "演示文档", "slides"],
+  docx: ["word", "docx", "word文档", "docx文档", "word文件", "word格式", "doc"],
+  video: ["视频", "mp4", "video"],
+  audio: ["音频", "录音", "audio"],
+  figma: ["figma", "figma设计稿"],
+  html: ["html", "网页", "网页代码", "html页面"],
+  code: ["代码", "源码", "前端代码", "网页前端代码"],
+  text: ["文字", "文本", "text", "txt", "纯文本"],
+  markdown: ["markdown", "md", "markdown文档"],
+  subtitle: ["字幕", "srt"],
+};
+const ALL_FMT_ALIAS_LIST = Object.values(FMT_ALIASES).flat().sort((a, b) => b.length - a.length);
+
+function resolveFormatAlias(raw) {
+  const t = String(raw || "").trim().toLowerCase()
+    .replace(/^(?:一(?:份|个|张|套|本|些)|这(?:份|个)|整份|整个|若干)/, "")
+    .replace(/(?:的|里的|中的)$/, "")
+    .replace(/^(?:把|将|从)\s*/, "")
+    .trim();
+  for (const [k, list] of Object.entries(FMT_ALIASES)) {
+    for (const a of list) {
+      if (t === a || t === a + "文件" || t === a + "文档" || t === a + "格式") return k;
+    }
+  }
+  return null;
+}
+
 function parseDirection(q) {
-  const re = /(?:把|将)?\s*([a-zA-Z0-9一-龥+.#]{1,12}?)\s*(?:转|转换|转为|做成|变成|生成|提取成|导出成|输出成|实现成|还原成|渲染成|导出为|另存为|打印成|转成|转换到|导出到)\s*([a-zA-Z0-9一-龥+.#]{1,12})|从\s*([a-zA-Z0-9一-龥+.#]{1,12})\s*(?:中)?\s*(?:提取|导出|识别)/g;
   let src = null;
   let dst = null;
-  const fmtAliases = {
-    pdf: ["pdf", "pdf文件", "pdf文档"],
-    excel: ["excel", "xlsx", "表格", "电子表格", "csv", "excel表格"],
-    ppt: ["ppt", "pptx", "幻灯片", "演示文稿", "ppt文件", "演示稿"],
-    docx: ["word", "docx", "word文档", "docx文档"],
-    video: ["视频", "mp4", "video"],
-    audio: ["音频", "录音", "audio"],
-    figma: ["figma", "figma设计稿"],
-    html: ["html", "网页", "网页代码", "html页面"],
-    code: ["代码", "源码", "前端代码", "网页前端代码"],
-  };
-  const resolveAlias = (raw) => {
-    const t = String(raw || "").trim().toLowerCase().replace(/^(?:一(?:份|个|张|套|本|些)|这(?:份|个)|整份|整个)/, "").replace(/(?:的|里的|中的)$/, "");
-    for (const [k, list] of Object.entries(fmtAliases)) {
-      if (list.some((a) => t === a || t === a + "文件" || t === a + "文档")) return k;
+  const resolveAlias = resolveFormatAlias;
+  const verbAlt = CONV_VERBS.join("|");
+
+  // Anchor on conversion verbs first, then resolve nearest format aliases on each side.
+  // Handles fused phrases like "HTML幻灯片" (src=html, not ppt) and long particles
+  // like "把PDF文件批量转换为Excel表格" without regex backtracking eating dst.
+  const latAliases = [];
+  const cjkAliases = [];
+  for (const [k, list] of Object.entries(FMT_ALIASES)) {
+    for (const a of list) {
+      const entry = { k, a: a.toLowerCase() };
+      if (/^[a-z]/.test(entry.a)) latAliases.push(entry); else cjkAliases.push(entry);
     }
-    return null;
+  }
+  latAliases.sort((x, y) => y.a.length - x.a.length);
+  cjkAliases.sort((x, y) => y.a.length - x.a.length);
+  const findNearestFmt = (text, fromEnd) => {
+    const lower = text.toLowerCase();
+    const scan = (list) => {
+      let best = null;
+      for (const { k, a } of list) {
+        let pos = lower.indexOf(a);
+        while (pos !== -1) {
+          const before = pos > 0 ? lower[pos - 1] : " ";
+          const after = pos + a.length < lower.length ? lower[pos + a.length] : " ";
+          const boundaryOk = /^[a-z]/.test(a) ? !/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after) : true;
+          if (boundaryOk && (!best || (fromEnd ? pos > best.pos : pos < best.pos))) {
+            best = { k, pos };
+          }
+          pos = lower.indexOf(a, pos + 1);
+        }
+      }
+      return best;
+    };
+    const latHit = scan(latAliases);
+    if (latHit) return latHit.k;
+    const cjkHit = scan(cjkAliases);
+    return cjkHit ? cjkHit.k : null;
   };
-  for (const m of q.matchAll(re)) {
-    const srcText = (m[1] || m[3] || "").toLowerCase();
-    const dstText = (m[2] || "").toLowerCase();
-    const sKey = resolveAlias(srcText);
-    const dKey = resolveAlias(dstText);
-    if (sKey) src = sKey;
-    if (dKey) dst = dKey;
+  const verbRe = new RegExp([...CONV_VERBS, ...SOFT_CONV_VERBS].map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+  for (const vm of q.matchAll(verbRe)) {
+    const isSoft = SOFT_CONV_VERBS.includes(vm[0]);
+    const leftRaw = q.slice(Math.max(0, vm.index - 24), vm.index);
+    const left = leftRaw.replace(/^[\s\S]*(?:把|将)/, "");
+    const rightStart = vm.index + vm[0].length;
+    const right = q.slice(rightStart, rightStart + 24)
+      .replace(/^(?:成|为|到)\s*/, "")
+      .replace(/^(?:一个|一份|一张|一套|个|份|张)/, "");
+    // Soft verbs ("导出", "生成", "做成") only count as format conversion when the source
+    // immediately adjacent is an explicit file format (never "源码做成海报", "导出 JSON").
+    if (isSoft) {
+      const adj = leftRaw.slice(-8).toLowerCase();
+      const hasExplicitLeftFmt = /\b(pdf|docx?|word|pptx?|xlsx?|excel|csv|html|markdown|md)\b/.test(adj) || /(表格|幻灯片|演示文稿|文档)$/.test(leftRaw.slice(-6));
+      if (!hasExplicitLeftFmt) continue;
+    }
+    const sKey = findNearestFmt(left, true);
+    const dKey = findNearestFmt(right, false);
+    if (sKey && dKey && sKey !== dKey) { src = sKey; dst = dKey; }
+    else if (sKey && !src) src = sKey;
+    else if (dKey && !dst) dst = dKey;
+  }
+  // Pass B: fallback regex for formats not in alias table (e.g. 图片转webp)
+  if (!dst) {
+    const re = /(?:把|将)?\s*([a-zA-Z0-9一-龥+.#]{1,14}?)\s*(?:转换成|转换为|转化成的?|转成|转为|提取成|提取为|导出成|导出为|输出成|另存为|做成|变成|实现成|还原成|渲染成|打印成|转换到|导出到|转换|转)\s*([a-zA-Z0-9一-龥+.#]{1,14})/g;
+    for (const m of q.matchAll(re)) {
+      const sKey = resolveAlias(m[1]);
+      const dKey = resolveAlias(m[2]);
+      if (sKey) src = src || sKey;
+      if (dKey) dst = dst || dKey;
+    }
+  }
+  // Pass C: "从 X (中) 提取/导出/识别" when no explicit destination verb phrase matched
+  if (!src) {
+    const fromRe = /从\s*([a-zA-Z0-9一-龥+.#]{1,12}?)\s*(?:中|里)?\s*(?:提取|导出|识别)/g;
+    for (const m of q.matchAll(fromRe)) {
+      const sKey = findNearestFmt(m[1], false) || resolveAlias(m[1]);
+      if (sKey) src = src || sKey;
+    }
   }
   if (/figma.*(转|生成|实现|还原).*(代码|组件|页面|前端)|根据 figma|从 figma/.test(q)) { src = "figma"; dst = "code"; }
   if (/(?:网页|代码|页面).*(?:转|生成|变成).*(?:figma|设计稿)|代码.*转.*figma/.test(q)) { src = "code"; dst = "figma"; }
   if (/pdf.*(?:转|提取|导出).*(?:excel|表格)/.test(q)) { src = "pdf"; dst = "excel"; }
-  if (/音频|录音.*(?:转|识别).*(?:文字|文本|字幕)/.test(q)) { src = "audio"; dst = "text"; }
+  if (/ppt|pptx|幻灯片/.test(q) && /word|docx/i.test(q) && /转|导出|提取|输出/.test(q)) {
+    const pptPos = q.search(/ppt|pptx|幻灯片/i);
+    const wordPos = q.search(/word|docx/i);
+    if (pptPos >= 0 && wordPos >= 0) {
+      if (pptPos < wordPos) { src = "ppt"; dst = "docx"; }
+      else { src = "docx"; dst = "ppt"; }
+    }
+  }
+  if (/音频|录音|语音.*(?:转|识别).*(?:文字|文本|字幕|文字稿)/.test(q) && !/文字转语音|文本转语音|语音合成/.test(q)) { src = "audio"; dst = "text"; }
+  if (/(?:文字|文本)[^\n，。]{0,4}(?:转|变成|生成|合成)[^\n，。]{0,4}(?:语音|声音|人声|音频)|语音朗读|语音合成|朗读.*文字/.test(q)) { src = "text"; dst = "audio"; }
+  if (/^(?:网页|网页幻灯片|网页ppt|html\s*幻灯片|html\s*ppt)\s*(?:转|导出|转换)/i.test(q) || /(?:网页\s*ppt|网页幻灯片|网页\s*pptx|html\s*(?:幻灯片|演示文稿))\s*(?:导出|转|转换)/i.test(q)) {
+    if (src === "ppt" && /pptx/i.test(q)) { src = "html"; dst = "ppt"; }
+  }
   if (/视频.*字幕/.test(q)) { src = "video"; dst = "subtitle"; }
-  return { src, dst };
+  // If user explicitly used a conversion verb with a single resolvable format on the left/right,
+  // remember that a conversion target was requested even if dst alias is unknown.
+  let partialDstMissing = false;
+  if (src && !dst && new RegExp(`(?:${verbAlt})`).test(q)) {
+    const afterVerb = q.slice(q.search(new RegExp(`(?:${verbAlt})`)) + (q.match(new RegExp(`(?:${verbAlt})`))?.[0]?.length || 1));
+    const beforeVerb = q.slice(0, q.search(new RegExp(`(?:${verbAlt})`)));
+    if (resolveAlias(afterVerb) === null && resolveAlias(beforeVerb) === null) {
+      partialDstMissing = true;
+    }
+  }
+  return { src, dst, partialDstMissing };
 }
 
 export function parseQueryStructure(query) {
-  const cleanQuery = stripInjectionPhrases(query).toLowerCase();
+  const cleanQuery = stripInjectionPhrases(query).toLowerCase()
+    .replace(/(?:不要|不用|别用)\s*([a-z0-9]{2,10}|ocr|pdf|word|ppt)?[^，,。;；]{0,6}(?:太差|不好|太低|不高|太慢|太贵|不准|不靠谱|不准确)[^，,。;；]*/gi, (_m, cap) => ` ${cap || ""} `);
   const q = cleanQuery;
   const exclPatterns = [
     /(?:不要|不用|排除|除了|不想要|无需)\s*([a-zA-Z0-9一-龥/ +.-]{1,28})/g,
@@ -445,7 +582,7 @@ export function parseQueryStructure(query) {
   const actions = new Set();
   const actionRules = [
     ["extract", /提取|抽取|解析|导出|读出/],
-    ["convert", /转成|转换|转为|做成|变成/],
+    ["convert", /转成|转换|转为|转换到|转成|导出成|导出为|另存为|输出成|输出为|做成|变成/],
     ["edit", /修改|编辑|改写|排版|批注|调整/],
     ["create", /创建|制作|生成|写一份|写一个|做一|做一个|做个|搭建|开发|构建/],
     ["analyze", /分析|统计|汇总|求和|均值|求均值/],
@@ -480,24 +617,18 @@ export function rowViolatesHardQueryConstraints(profile, structure) {
     if (profile.primaryFormat === fk || (profile.formats?.[fk] || 0) >= 6) return true;
   }
   const { src, dst } = s.direction || {};
-  const isPair = !!(src && dst && src !== dst && (FILE_FORMATS[dst] || dst === "code"));
+  const isPair = !!(src && dst && src !== dst && (FILE_FORMATS[dst] || SOFT_FORMATS[dst] || dst === "code" || dst === "text" || dst === "markdown"));
+  const hasExactConv = isPair && (profile.convPairs || []).includes(`${src}->${dst}`);
   const hasSrc = (fmt) => profile.inputFormats?.includes(fmt)
-    || (profile.convPairs || []).some((c) => c.startsWith(fmt + "->"))
-    || (profile.formats?.[fmt] || 0) >= 3
-    || profile.primaryFormat === fmt;
-  const hasDst = (fmt) => profile.outputFormats?.includes(fmt)
-    || (profile.convPairs || []).some((c) => c.endsWith("->" + fmt))
-    || (profile.formats?.[fmt] || 0) >= 3
-    || profile.primaryFormat === fmt;
+    || (profile.convPairs || []).some((c) => c.startsWith(fmt + "->") && c !== `${fmt}->${fmt}`)
   const revPair = isPair && (profile.convPairs || []).includes(`${dst}->${src}`);
-  if (isPair && src !== "code") {
-    if (!hasSrc(src) || revPair) return true;
-    // Keep source format as the hard gate; downstream target handling is soft-ranked
-    // (and bridged via bridgeItems) so xlsx/pdf are not hidden on PDF<->Excel conversions.
-  } else if (isPair && src === "code" && dst !== "code" && FILE_FORMATS[dst]) {
+  if (isPair && ["pdf", "docx", "ppt", "excel"].includes(src)) {
+    if (!hasSrc(src) && !hasExactConv) return true;
+    if (revPair && !hasExactConv && !profile.inputFormats?.includes(src)) return true;
+  } else if (isPair && src === "code" && FILE_FORMATS[dst]) {
     if (revPair) return true;
   } else {
-    const hardFormats = Object.keys(s.formatHits || {}).filter((f) => FILE_FORMATS[f] && !["figma", "video", "audio"].includes(f));
+    const hardFormats = isPair ? [] : Object.keys(s.formatHits || {}).filter((f) => FILE_FORMATS[f] && !["figma", "video", "audio"].includes(f));
     if (hardFormats.length) {
       const matched = hardFormats.filter((f) => profile.primaryFormat === f || (profile.formats?.[f] || 0) >= 2);
       if (matched.length === 0) return true;
@@ -535,6 +666,18 @@ function nonOverlappingBm25(bm25Field, qTokens, idf) {
   }
   return total;
 }
+
+function qwFloorForToken(t) {
+  if (GENERIC_STOP.has(t)) return 0.2;
+  if (isLatinToken(t)) return t.length >= 5 ? 1.1 : 0.7;
+  return t.length >= 3 ? 1.15 : 0.8;
+}
+
+function pandocOrMarkdownPairCheck(text, outputFormats) {
+  if (!outputFormats.has("pdf") && !outputFormats.has("docx") && !outputFormats.has("html")) return false;
+  return /pandoc[^\n]{0,60}markdown|markdown[^\n]{0,16}(?:转|转换|导出|渲染|生成)[^\n]{0,12}(?:pdf|word|docx|html)|\.md\b[^\n]{0,16}(?:->|to|转)/i.test(text);
+}
+
 
 export function buildSkillProfile(row) {
   const tags = safeJson(row.tags);
@@ -605,16 +748,22 @@ export function buildSkillProfile(row) {
   const inputFormats = new Set();
   const outputFormats = new Set();
   const convPairs = new Set();
+  const IO_EXTRA_FMTS = {
+    markdown: { terms: ["markdown"] },
+    text: { terms: ["纯文本", "txt"] },
+  };
+  const ALL_IO_FMTS = { ...FORMATS, ...IO_EXTRA_FMTS };
   const matchFmtInText = (txt) => {
     const out = [];
-    for (const [k, f] of Object.entries(FORMATS)) {
+    const lowerTxt = String(txt || "").toLowerCase();
+    for (const [k, f] of Object.entries(ALL_IO_FMTS)) {
       for (const t of f.terms) {
         const lt = t.toLowerCase();
-        const p = txt.indexOf(lt);
+        const p = lowerTxt.indexOf(lt);
         if (p === -1) continue;
         if (/^[a-z]/.test(lt)) {
-          const b = p > 0 ? txt[p - 1] : " ";
-          const a = p + lt.length < txt.length ? txt[p + lt.length] : " ";
+          const b = p > 0 ? lowerTxt[p - 1] : " ";
+          const a = p + lt.length < lowerTxt.length ? lowerTxt[p + lt.length] : " ";
           if (/[a-z0-9]/.test(b) || /[a-z0-9]/.test(a)) continue;
         }
         out.push(k);
@@ -623,60 +772,172 @@ export function buildSkillProfile(row) {
     }
     return out;
   };
-  for (const m of ioText.matchAll(/(?:将|把|从)?([^，。；]{1,14}?)(?:转为|转成|转换成|变成|做成|生成|转换为|导出为|导出成|提取成|提取为|转换为)([^，。；]{1,14})/g)) {
+  const addConv = (sk, dk, targetSet = convPairs) => {
+    if (!sk || !dk || sk === dk) return false;
+    targetSet.add(sk + "->" + dk);
+    return true;
+  };
+  const fmDescRaw = String(row.skill_md || "").match(/^description:\s*(?:[>|][-+]?\s*\n(?:[ \t]+.*\n?)+|["']?(.+?)["']?\s*$)/m);
+  const fmDesc = String(fmDescRaw?.[1] || (fmDescRaw?.[0] || "").replace(/^description:\s*[>|][-+]?\s*/i, "").replace(/\n[ \t]+/g, " ") || row.frontmatter_desc || "").slice(0, 1500);
+  const nameParts = nameLower.split(/[^a-z0-9]+/).filter(Boolean);
+  for (let i = 1; i < nameParts.length - 1; i++) {
+    if (nameParts[i] !== "to" && nameParts[i] !== "2") continue;
+    const sk = resolveFormatAlias(nameParts[i - 1]) || (ALL_IO_FMTS[nameParts[i - 1]] ? nameParts[i - 1] : null);
+    const dk = resolveFormatAlias(nameParts[i + 1]) || (ALL_IO_FMTS[nameParts[i + 1]] ? nameParts[i + 1] : null);
+    if (addConv(sk, dk)) {
+      inputFormats.add(sk);
+      outputFormats.add(dk);
+    }
+  }
+  for (const m of `${fmDesc} ${summary}`.toLowerCase().matchAll(/(?:将|把|从)?([^，。；\n]{1,14}?)(?:转为|转成|转换成|变成|做成|转换为|导出为|导出成|提取成|提取为)([^，。；\n]{1,14})/g)) {
     const srcs = matchFmtInText(m[1]);
     const dsts = matchFmtInText(m[2]);
     for (const sk of srcs) {
-      inputFormats.add(sk);
       for (const dk of dsts) {
-        outputFormats.add(dk);
-        convPairs.add(sk + "->" + dk);
-      }
-    }
-  }
-  // 输入/基于/处理 X (when followed by 生成/产出/输出 Y in same sentence)
-  for (const m of ioText.matchAll(/(?:基于|根据|从|处理|读取|解析)([^，。；]{1,10}?)(?:并)?(?:导出为|生成|输出|产出|提取出|提取为)([^，。；]{1,10})/g)) {
-    const srcs = matchFmtInText(m[1]);
-    const dsts = matchFmtInText(m[2]);
-    for (const sk of srcs) {
-      inputFormats.add(sk);
-      for (const dk of dsts) {
-        outputFormats.add(dk);
-        convPairs.add(sk + "->" + dk);
-      }
-    }
-  }
-  const fmDesc = (String(row.skill_md || "").match(/^description:\s*["']?(.+?)["']?\s*$/m)?.[1] || row.frontmatter_desc || "").slice(0, 1200);
-  const ioScanLines = `${summary}\n${fmDesc}\n${ioText}`.split(/[\n。.!！？；]+/).flatMap((line) => {
-    const parts = line.split(/\s+(?:and|then|while)\s+|，并|，再|，然后/);
-    return parts.length > 1 ? parts : [line];
-  });
-  const RENDER_TO_RE = /pdftoppm|pdf2image|convert-to\s+pdf|export[^\n]{0,20}\bto\s+pdf\b|(?:导出|输出|生成|渲染成|转成|提取成|提取为)\s*(?:为|成)?\s*(?:pdf|excel|pptx?)\b/i;
-  const NON_SUPPORT_PHRASE = /\b(?:not\s+for\s+(?:pdfs?|pdf\s+files?|images?)|don'?t\s+(?:parse|read|extract)\b[^.;\n]{0,20}|do\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|does\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|we\s+don'?t\s+(?:parse|read)\b[^.;\n]{0,20}|loses\s+formatting)\b/i;
-  for (const rawLine of ioScanLines) {
-    const line = rawLine.toLowerCase();
-    for (const [fk, f] of Object.entries(FORMATS)) {
-      if (lineNegatesFormat(line, f.terms)) continue;
-      const escFmts = fk === "pdf" ? "(?:pdf|pdfs)" : (fk === "docx" ? "(?:docx|word)" : (fk === "ppt" ? "(?:pptx?|slides?)" : fk));
-      const fromRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*)\\b[^.;\\n]{0,30}?\\bfrom\\s+(?:the\\s+|a\\s+)?(?:[\\w.]+[ /]\\s*){0,2}${escFmts}\\b`, "i");
-      const directRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*)\\s+(?:(?:text|tables?|data|content|documents?|files?)\\s+(?:from\\s+)?)?${escFmts}\\b`, "i");
-      const zhRe = new RegExp(`(?:从|把|将)\\s*${escFmts}[^，。；\\n]{0,12}(?:提取|解析|读取|识别)|(?:提取|解析|读取)\\s*${escFmts}\\s*(?:的)?\\s*(?:文本|表格|内容|文字|数据)`, "i");
-      const isInput = !RENDER_TO_RE.test(line) && !NON_SUPPORT_PHRASE.test(line)
-        && (fromRe.test(line) || directRe.test(line) || zhRe.test(line) || (fk === "pdf" && /\bpdftotext\b/.test(line) && !/not\s+installed|if\s+.*not/i.test(line)));
-      if (isInput) inputFormats.add(fk);
-      const outRe = new RegExp(`\\b(?:export|save|output|render|write|generate|produce)\\w*\\s+(?:[^.;\\n]{0,16}\\s)?(?:to|as|into)\\s+${escFmts}\\b`, "i");
-      if (outRe.test(line) && !lineNegatesFormat(line, f.terms)) outputFormats.add(fk);
-      const convToRe = new RegExp(`\\bconvert\\w*\\s+([^.;\\n]{1,18}?)\\s+(?:to|into)\\s+${escFmts}\\b`, "i");
-      const cm = line.match(convToRe);
-      if (cm && !NON_SUPPORT_PHRASE.test(line)) {
-        outputFormats.add(fk);
-        for (const sk of matchFmtInText(cm[1])) {
+        if (addConv(sk, dk)) {
           inputFormats.add(sk);
-          convPairs.add(sk + "->" + fk);
+          outputFormats.add(dk);
         }
       }
     }
   }
+  const bodyConvPairs = new Set();
+  const bodyScanText = `${summary}\n${fmDesc}\n${needs.slice(0, 6).join("\n")}\n${ioText}`;
+  for (const m of bodyScanText.toLowerCase().matchAll(/(?:基于|根据|从|把|将)\s*([^，。；\n]{1,10}?)\s*(?:并)?\s*(?:导出为|导出成|生成|输出|产出|提取出|提取为|转换为|转成)([^，。；\n]{1,10})/g)) {
+    for (const sk of matchFmtInText(m[1])) {
+      for (const dk of matchFmtInText(m[2])) addConv(sk, dk, bodyConvPairs);
+    }
+  }
+  // Explicit CLI conversion flags like `--convert-to pdf output.docx` or `--convert-to docx file.doc`.
+  const CONV_FLAG_SRC = [
+    ["docx", /(?:\.docx\b|\bword\b)/i],
+    ["ppt", /(?:\.pptx?\b|\b(?:ppt|powerpoint)\b)/i],
+    ["excel", /(?:\.xlsx?\b|\bexcel\b)/i],
+    ["pdf", /\.pdf\b/i],
+    ["html", /(?:\.html?\b|\bhtml\b)/i],
+    ["markdown", /(?:\.md\b|\bmarkdown\b)/i],
+  ];
+  for (const m of bodyScanText.matchAll(/--convert-to[=\s]+(pdf|docx|pptx?|xlsx?|html|md|markdown|txt)\b[^\n]{0,80}/gi)) {
+    const dk = resolveFormatAlias(m[1]) || (m[1].toLowerCase() === "md" ? "markdown" : m[1].toLowerCase());
+    for (const [sk, re] of CONV_FLAG_SRC) {
+      if (sk !== dk && re.test(m[0])) {
+        bodyConvPairs.add(sk + "->" + dk);
+        inputFormats.add(sk);
+      }
+    }
+  }
+  for (const m of bodyScanText.toLowerCase().matchAll(/\btranslat\w*\s+([^.,;\n]{1,32}?)\s+(?:into|to)\s+([^.,;\n]{1,48}?)(?=\s+(?:with|for|and|using|in)\b|[.,;:\n]|$)/g)) {
+    const cleanSrc = m[1].replace(/\b(?:designs?|files?|nodes?|links?|urls?)\b/g, " ");
+    for (const sk of matchFmtInText(cleanSrc)) {
+      for (const dk of matchFmtInText(m[2].replace(/^(?:production-ready\s+|clean\s+|new\s+)/, ""))) {
+        if (addConv(sk, dk, bodyConvPairs)) {
+          inputFormats.add(sk);
+          outputFormats.add(dk);
+        }
+      }
+    }
+  }
+  for (const m of bodyScanText.toLowerCase().matchAll(/(?:提取|导出|识别|转换|渲染)\s*([^，。；\n]{1,16}?)\s*(?:到|至|成|为)\s*([^，。；\n]{1,14})/g)) {
+    const dsts = matchFmtInText(m[2]);
+    if (!dsts.length) continue;
+    const srcs = matchFmtInText(m[1]).filter((s) => s !== "text" || m[1].includes("纯文本"));
+    for (const sk of srcs) {
+      for (const dk of dsts) {
+        if (addConv(sk, dk, bodyConvPairs)) {
+          inputFormats.add(sk);
+          outputFormats.add(dk);
+        }
+      }
+    }
+  }
+  const fmtEscFor = (fk) => fk === "pdf"
+    ? "(?:pdf|pdfs)"
+    : (fk === "docx"
+      ? "(?:docx?|word)"
+      : (fk === "ppt"
+        ? "(?:pptx?|powerpoint|slides?|演示文稿|幻灯片)"
+        : (fk === "excel" ? "(?:xlsx?|csv|excel|spreadsheets?|workbooks?|电子表格|表格文件)" : (fk === "code" ? "(?:code|代码)" : fk))));
+  const ioScanLines = bodyScanText.split(/[\n。.!！？；]+/).flatMap((line) => {
+    const parts = line.split(/\s+(?:and|then|while)\s+|，并|，再|，然后/);
+    return parts.length > 1 ? parts : [line];
+  });
+  const NON_SUPPORT_PHRASE = /\b(?:not\s+for\s+(?:pdfs?|pdf\s+files?|images?)|don'?t\s+(?:parse|read|extract)\b[^.;\n]{0,20}|do\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|does\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|we\s+don'?t\s+(?:parse|read)\b[^.;\n]{0,20}|loses\s+formatting)\b/i;
+  const negFmtRe = (escFmts) => new RegExp(`(?:do\\s+not\\s+use\\s+for|not\\s+for|不支持|不要|排除|无需)\\s*${escFmts}`, "i");
+  for (const rawLine of ioScanLines) {
+    const line = rawLine.toLowerCase();
+    for (const [fk, f] of Object.entries(FORMATS)) {
+      if (lineNegatesFormat(line, f.terms)) continue;
+      const escFmts = fmtEscFor(fk);
+      if (negFmtRe(escFmts).test(line)) continue;
+      const fmtToken = `(?:\\.)?${escFmts}(?:\\.files)?`;
+      const fromRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*|convert\\w*|fetch\\w*|retriev\\w*|import\\w*|load\\w*|translat\\w*)\\b[^;\\n]{0,50}?\\bfrom\\s+(?:(?:any|the|a|an|existing)\\s+)?(?:\\.[a-z0-9]+\\s+(?:or|and)\\s+)?${fmtToken}\\b`, "i");
+      const directRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*|edit\\w*|modif\\w*|updat\\w*|open|fetch\\w*|retriev\\w*|import\\w*|load\\w*|analy[sz]\\w*)\\s+(?:(?:text|tables?|data|content|documents?|files?|existing|context)\\s+(?:from\\s+)?){0,2}${fmtToken}\\b`, "i");
+      const zhRe = new RegExp(`(?:从|把|将)\\s*${escFmts}[^，。；\\n]{0,12}(?:提取|解析|读取|识别)|(?:提取|解析|读取)\\s*${escFmts}\\s*(?:的)?\\s*(?:文本|表格|内容|文字|数据)`, "i");
+      const zhHandleRe = new RegExp(`(?:处理|解析|编辑|修改|读取|拆解|提取|获取|导入|使用|分析)\\s*${escFmts}|${escFmts}(?:演示文稿|文档|文件|链接)?(?:的)?(?:解析|提取|读取|编辑|修改|处理|获取|导入)`, "i");
+      const cliInRe = new RegExp(`(?:pandoc|markitdown|pdftotext|pdftoppm|soffice|libreoffice|pdf2image)[^\\n]{0,45}\\.(?:${fk === "docx" ? "docx|doc" : (fk === "ppt" ? "pptx|ppt" : fk === "excel" ? "xlsx|xls|csv" : fk)})\\b`, "i");
+      const figmaInRe = fk === "figma" ? /(?:从\s*figma|读取[^。；\n]{0,8}figma|figma\s*(?:设计稿)?[^。；\n]{0,6}(?:读取|导入|提取|还原|实现|转))/i : null;
+      const figmaOutRe = fk === "figma" ? /(?:生成|创建|产出|转为|转成|转换|做成|还原|搭建|构建|导入)[^。；\n]{0,10}(?:figma|设计稿)/i : null;
+      const isInput = !NON_SUPPORT_PHRASE.test(line)
+        && (fromRe.test(line) || directRe.test(line) || zhRe.test(line) || zhHandleRe.test(line) || cliInRe.test(line) || (figmaInRe && figmaInRe.test(line)));
+      if (isInput) inputFormats.add(fk);
+      if (!lineNegatesFormat(line, f.terms) && new RegExp(`(?:产出|输出|生成|创建|制作|写出|排版)[^，。；\\n]{0,8}${escFmts}`).test(line)) outputFormats.add(fk);
+      const outRe = new RegExp(`\\b(?:export|save|output|render|write|generate|produce)\\w*\\s+(?:[^.;\\n]{0,16}\\s)?(?:to|as|into)\\s+${escFmts}\\b`, "i");
+      if (outRe.test(line) && !lineNegatesFormat(line, f.terms)) outputFormats.add(fk);
+      const createOutRe = new RegExp(`\\b(?:creat\\w*|generat\\w*|produc\\w*|export\\w*|render\\w*|build\\w*)\\b[^.;\\n]{0,24}?\\b(?:${fk === "pdf" ? "pdfs?" : fk === "docx" ? "docx|word" : fk === "ppt" ? "pptx?|slides?|presentations?" : fk === "excel" ? "xlsx?|workbooks?|spreadsheets?" : escFmts})\\b`, "i");
+      if (createOutRe.test(line) && !lineNegatesFormat(line, f.terms)) outputFormats.add(fk);
+      if (figmaOutRe && figmaOutRe.test(line) && !lineNegatesFormat(line, f.terms)) outputFormats.add(fk);
+      const convToRe = new RegExp(`\\bconvert\\w*\\s+([^.;\\n]{1,18}?)\\s+(?:to|into)\\s+${escFmts}\\b`, "i");
+      const cm = line.match(convToRe);
+      if (cm && !NON_SUPPORT_PHRASE.test(line)) {
+        for (const sk of matchFmtInText(cm[1])) {
+          if (addConv(sk, fk, bodyConvPairs)) inputFormats.add(sk);
+        }
+      }
+    }
+  }
+  const metaPairs = new Set(convPairs);
+  for (const pair of bodyConvPairs) {
+    if (metaPairs.has(pair)) continue;
+    const [sk, dk] = pair.split("->");
+    if (inputFormats.has(sk)) convPairs.add(pair);
+  }
+  for (const pair of metaPairs) {
+    const [sk, dk] = pair.split("->");
+    inputFormats.add(sk);
+    outputFormats.add(dk);
+  }
+  for (const pair of convPairs) {
+    const [sk, dk] = pair.split("->");
+    if (sk && dk && sk !== dk) {
+      inputFormats.add(sk);
+      outputFormats.add(dk);
+    }
+  }
+  const shortFieldForIo = `${name} ${summary} ${fmDesc}`.toLowerCase();
+  const isTtsSkill = /text-to-speech|text to speech|文本转语音|文字转语音|语音合成|语音朗读|语音朗读文本|生成语音|合成语音/i.test(shortFieldForIo)
+    && !/语音转文字|录音转文字|音频转文字|语音识别/i.test(name + " " + summary);
+  if (isTtsSkill) {
+    inputFormats.add("text");
+    outputFormats.add("audio");
+    addConv("text", "audio");
+  }
+  const isAsrSkill = /语音转文字|语音转写|音频转写|音频转文字|录音转文字|录音转写|转录语音|speech-to-text|speech to text|\bwhisper\b|\basr\b/i.test(shortFieldForIo);
+  if (isAsrSkill) {
+    inputFormats.add("audio");
+    outputFormats.add("text");
+    addConv("audio", "text");
+  }
+  for (const line of ioScanLines) {
+    const l = line.toLowerCase();
+    const cleanLine = line.replace(/[A-Z][A-Z0-9_-]{2,}\.md\b/g, " ");
+    if (/(?:markdown|\.md\b|md\s*(?:文件|文档))/i.test(cleanLine) && /(?:convert|render|export|生成|转为|转成|排版|导出|输出|转换)/i.test(cleanLine)) {
+      if (outputFormats.has("pdf") || outputFormats.has("docx") || outputFormats.has("html")) {
+        inputFormats.add("markdown");
+      }
+    }
+  }
+  if (pandocOrMarkdownPairCheck(bodyScanText, outputFormats)) inputFormats.add("markdown");
+  const outputOnlyFormats = [...outputFormats].filter((f) => !inputFormats.has(f));
   const formatRank = Object.entries(formats).sort((a, b) => b[1] - a[1]);
   const primaryFormat = formatRank[0]?.[0] || null;
 
@@ -689,6 +950,11 @@ export function buildSkillProfile(row) {
     { text: (sections.overview || "").slice(0, 3200), weight: 1.0 },
     { text: (sections.usage || "").slice(0, 3200) + " " + (sections.io || "").slice(0, 2600), weight: 0.85 },
   ]);
+  const leakShort = `${name} ${tags.join(" ")} ${summary}`;
+  if (conceptScores.has("secret_leak") && /侧信道|时序泄漏|定时攻击|side-channel|timing attack|constant-time/i.test(leakShort)
+    && !/密钥泄露|密钥泄漏|硬编码密钥|硬编码密码|凭据泄露|泄露凭据|api\s*key\s*(?:泄露|泄漏)|credentials\s+leak|hardcoded\s+secret/i.test(leakShort)) {
+    conceptScores.delete("secret_leak");
+  }
 
   const rawVec = {};
   for (const [cid, sc] of conceptScores) if (sc >= 1.0) rawVec[cid] = Math.sqrt(sc);
@@ -738,6 +1004,7 @@ export function buildSkillProfile(row) {
     inputFormats: [...inputFormats],
     outputFormats: [...outputFormats],
     convPairs: [...convPairs],
+    outputOnlyFormats,
     concepts: Object.fromEntries([...conceptScores.entries()].filter(([, v]) => v >= 0.7).map(([k, v]) => [k, Math.round(v * 100) / 100])),
     prominence: Object.fromEntries([...conceptScores.entries()].map(([k, v]) => [k, v / totalConceptMass])),
     vector: rawVec,
@@ -778,7 +1045,9 @@ export class LocalHybridIndex {
       for (const fk of Object.keys(intent.formatHits)) delete intent.formatHits[fk];
       intent.direction = { src: null, dst: null };
     }
-    const positiveText = stripInjectionPhrases(queryText).replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
+    const positiveText = stripInjectionPhrases(queryText)
+      .replace(/(?:不要|不用|别用)\s*([a-z0-9]{2,10}|ocr|pdf|word|ppt)?[^，,。;；]{0,6}(?:太差|不好|太低|不高|太慢|太贵|不准|不靠谱|不准确)[^，,。;；]*/gi, (_m, cap) => ` ${cap || ""} `)
+      .replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
     const qConcepts = extractConcepts([{ text: positiveText, weight: 2.5 }]);
     for (const fk of intent.formatExclusions || []) {
       delete intent.formatHits[fk];
@@ -808,6 +1077,17 @@ export class LocalHybridIndex {
     if (qConcepts.has("stats") && /数据|数据集|样本/.test(positiveText)) {
       qConcepts.set("data_analysis", Math.max(qConcepts.get("data_analysis") || 0, (qConcepts.get("stats") || 0) * 0.7));
     }
+    const ocrImageQuery = /(?:识别|提取|读取).{0,8}(?:图片|图像|照片|截图|扫描件)/.test(positiveText)
+      && /文字|文本|ocr/i.test(positiveText);
+    if (ocrImageQuery) {
+      qConcepts.set("ocr", Math.max(qConcepts.get("ocr") || 0, 12));
+      qConcepts.delete("doc_extract");
+    }
+    const secretScanQuery = /(?:泄露|泄漏|硬编码)[^。；\n]{0,12}(?:密钥|密码|api\s*key|token)|(?:密钥|api\s*key)[^。；\n]{0,6}(?:泄露|泄漏|扫描)/i.test(positiveText);
+    if (secretScanQuery) {
+      qConcepts.set("secret_leak", Math.max(qConcepts.get("secret_leak") || 0, 12));
+      qConcepts.delete("api_design");
+    }
     const qConceptIds = [...qConcepts.keys()];
 
     const qVec = {};
@@ -831,12 +1111,28 @@ export class LocalHybridIndex {
     }
     const qTokens = [...qTokenMap.keys()];
     const maxQueryTokenWeight = Math.max(0, ...qTokenMap.values());
+    const idfFloor = new Map([...idf.entries()].map(([t, v]) => [t, Math.max(v, qwFloorForToken(t))]));
+    const lexQueryTerms = [...qTokenMap.entries()]
+      .filter(([t, qw]) => !GENERIC_STOP.has(t) && qw >= 0.85 && t.length >= 2)
+      .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+    let lexTotalWeight = 0;
+    const lexSelected = [];
+    const lexUsedSpans = [];
+    for (const [t, qw] of lexQueryTerms) {
+      if (t.length <= 2 && lexSelected.some((u) => u.length > t.length && u.includes(t))) continue;
+      if (lexSelected.some((u) => u.includes(t) || (t.length <= 3 && u.includes(t)))) continue;
+      lexSelected.push(t);
+      const wt = qw * (isLatinToken(t) ? 1.15 : Math.min(1.4, 0.7 + t.length * 0.12));
+      lexTotalWeight += wt;
+      lexUsedSpans.push({ t, wt });
+      if (lexSelected.length >= 10) break;
+    }
 
     const scored = [];
     for (const p of this.profiles) {
       let dot = 0;
       for (const [cid, w] of Object.entries(qVec)) if (p.vector[cid]) dot += w * p.vector[cid];
-      const bmRaw = nonOverlappingBm25(new Map(Object.entries(p.bm25)), qTokens, idf);
+      const bmRaw = nonOverlappingBm25(new Map(Object.entries(p.bm25)), qTokens, idfFloor);
       const bmNorm = bmRaw / (bmRaw + 11);
 
       const isSecurityReviewQuery = qConceptIds.includes("security") && (qConceptIds.includes("code_review") || intent.actions.has("review"));
@@ -876,7 +1172,13 @@ export class LocalHybridIndex {
         capCoverage = wSum ? hitSum / wSum : 0;
       }
       if (mediumQ.length) {
-        medCoverage = mediumQ.filter((c) => (p.concepts[c] || 0) >= 0.7).length / mediumQ.length;
+        medCoverage = mediumQ.filter((c) => {
+          if ((p.concepts[c] || 0) >= 0.7) return true;
+          // Audio input requests are satisfied by speech-recognition skills (asr concept),
+          // even when their body never uses the literal tag "audio".
+          if (c === "audio" && ((p.concepts.asr || 0) >= 0.7 || (p.formats.audio || 0) >= 1)) return true;
+          return false;
+        }).length / mediumQ.length;
       }
 
       let nameHitCount = 0;
@@ -890,17 +1192,17 @@ export class LocalHybridIndex {
       let formatScore = 0.75;
       const dSrcPre = intent.direction?.src || null;
       const dDstPre = intent.direction?.dst || null;
-      const isKnownDstFmt = dDstPre && (FILE_FORMATS[dDstPre] || SOFT_FORMATS[dDstPre]);
+  const isKnownDstFmt = dDstPre && (FILE_FORMATS[dDstPre] || SOFT_FORMATS[dDstPre] || ["code", "markdown", "text", "audio"].includes(dDstPre));
       const isFormatPairQuery = !!(dSrcPre && dDstPre && dSrcPre !== dDstPre && isKnownDstFmt);
       const hardFormats = isFormatPairQuery
-        ? (intent.formatHits[dSrcPre] ? [dSrcPre] : [])
+      ? (["pdf", "docx", "ppt", "excel"].includes(dSrcPre) && intent.formatHits[dSrcPre] ? [dSrcPre] : [])
         : Object.keys(intent.formatHits).filter((f) => !["figma", "video", "audio"].includes(f));
       if (intent.wantsHtmlSlides) {
         formatScore = p.isHtmlSlides ? 1 : 0.1;
       } else if (isFormatPairQuery) {
-        const srcOk = p.inputFormats.includes(dSrcPre) || (p.convPairs || []).some((c) => c.startsWith(dSrcPre + "->")) || (p.formats[dSrcPre] || 0) >= 3;
-        const dstOk = p.outputFormats.includes(dDstPre) || (p.convPairs || []).some((c) => c.endsWith("->" + dDstPre)) || (p.formats[dDstPre] || 0) >= 3;
-        formatScore = srcOk && dstOk ? 1 : (srcOk ? 0.78 : (dstOk ? 0.15 : 0));
+        const srcOk = p.inputFormats.includes(dSrcPre) || (p.convPairs || []).some((c) => c.startsWith(dSrcPre + "->"));
+        const dstOk = p.outputFormats.includes(dDstPre) || (p.convPairs || []).some((c) => c.endsWith("->" + dDstPre));
+        formatScore = srcOk && dstOk ? 1 : (srcOk ? 0.62 : (dstOk ? 0.2 : 0));
       } else if (hardFormats.length) {
         const matched = hardFormats.filter((f) => p.primaryFormat === f || (p.formats[f] || 0) >= 3);
         const ratio = matched.length / hardFormats.length;
@@ -909,42 +1211,109 @@ export class LocalHybridIndex {
 
       let dirPenalty = 1;
       let srcInputMismatch = false;
+      let directionMismatch = false;
+      let directionPartial = false;
       const { src: dSrc, dst: dDst } = intent.direction || {};
-      if (dSrc && dDst && (FILE_FORMATS[dDst] || dDst === "code")) {
+      const audioTextPair = dSrc === "audio" && dDst === "text";
+      const textAudioPair = dSrc === "text" && dDst === "audio";
+      if (dSrc && dDst && dSrc !== dDst && (FILE_FORMATS[dDst] || SOFT_FORMATS[dDst] || ["code", "markdown"].includes(dDst) || audioTextPair || textAudioPair)) {
         const convKey = dSrc + "->" + dDst;
         const revKey = dDst + "->" + dSrc;
         const hasExactPair = (p.convPairs || []).includes(convKey);
         const hasRevPair = (p.convPairs || []).includes(revKey);
-        const srcIn = hasExactPair || p.inputFormats.includes(dSrc);
-        const dstOut = hasExactPair || p.outputFormats.includes(dDst);
-        const handlesSrcFormat = srcIn || (p.formats[dSrc] || 0) >= 3 || p.primaryFormat === dSrc
-          || (p.convPairs || []).some((c) => c.startsWith(dSrc + "->"));
-        if (!handlesSrcFormat && (intent.actions.has("extract") || intent.actions.has("convert"))) {
-          srcInputMismatch = true;
-          dirPenalty = Math.min(dirPenalty, 0.24);
-        }
-        if (intent.actions.has("extract") && !handlesSrcFormat) {
-          dirPenalty = Math.min(dirPenalty, 0.38);
-          formatScore = Math.min(formatScore, 0.2);
+        const crossConvFromSrc = (p.convPairs || []).some((c) => c.startsWith(dSrc + "->") && c !== `${dSrc}->${dSrc}`);
+        const isAsrCapable = !p.convPairs.includes("text->audio") && ((p.concepts.asr || 0) >= 1 || (p.inputFormats || []).includes("audio"));
+        const isTtsCapable = !p.convPairs.includes("audio->text") && ((p.concepts.tts || 0) >= 1 || p.convPairs.includes("text->audio") || (p.inputFormats || []).includes("text") && (p.outputFormats || []).includes("audio"));
+        const audioIn = dSrc === "audio" && (isAsrCapable || ((p.formats.audio || 0) >= 1 && !isTtsCapable));
+        const textInForTts = textAudioPair && isTtsCapable;
+        const srcIn = hasExactPair || p.inputFormats.includes(dSrc) || crossConvFromSrc || audioIn;
+        const dstOut = hasExactPair || p.outputFormats.includes(dDst) || (p.convPairs || []).some((c) => c.endsWith("->" + dDst));
+        if (textAudioPair) {
+          if (isTtsCapable) {
+            dirPenalty = hasExactPair ? 1.35 : 1.12;
+            formatScore = 1;
+          } else {
+            directionMismatch = true;
+            dirPenalty = 0.2;
+            formatScore = 0;
+          }
+        } else if (audioTextPair) {
+          if (isAsrCapable) {
+            dirPenalty = hasExactPair ? 1.35 : 1.12;
+            formatScore = 1;
+          } else if ((p.formats.audio || 0) >= 1 && !isTtsCapable) {
+            directionPartial = true;
+            dirPenalty = 0.52;
+          } else if (!isTtsCapable) {
+            directionMismatch = true;
+            dirPenalty = 0.2;
+            formatScore = 0;
+          } else {
+            directionMismatch = true;
+            dirPenalty = 0.16;
+            formatScore = 0;
+          }
         } else if (hasExactPair) {
+          if (!srcIn) srcInputMismatch = true;
           dirPenalty = 1.35;
           formatScore = 1;
-        } else if (hasRevPair || (p.inputFormats.includes(dDst) && p.outputFormats.includes(dSrc))) {
-          dirPenalty = 0.2;
-        } else if (srcIn && dstOut) {
-          dirPenalty = 1.2;
-          formatScore = Math.max(formatScore, 0.9);
+        } else if (!srcIn) {
+          srcInputMismatch = true;
+          if (hasRevPair) { dirPenalty = 0.18; directionMismatch = true; }
+          else { dirPenalty = 0.22; directionMismatch = true; formatScore = 0; }
         } else if (dSrc === "figma" && dDst === "code") {
-          if (p.outputFormats.includes("figma") && !p.inputFormats.includes("figma")) dirPenalty = 0.3;
-          else if (p.name.includes("figma") && (p.name.includes("code") || p.name.includes("generate"))) dirPenalty = 1.05;
+          const handlesFigmaIn = p.inputFormats.includes("figma") || p.name.includes("figma");
+          if (handlesFigmaIn && p.outputFormats.includes("code")) {
+            dirPenalty = 1.12;
+            formatScore = 1;
+          } else if (p.outputFormats.includes("figma") && !handlesFigmaIn) {
+            directionMismatch = true;
+            dirPenalty = 0.2;
+            formatScore = 0;
+          } else {
+            directionPartial = true;
+            dirPenalty = 0.68;
+          }
         } else if (dSrc === "code" && dDst === "figma") {
-          if (p.inputFormats.includes("figma") && !p.inputFormats.includes("code")) dirPenalty = 0.28;
-          else if (p.name.includes("figma")) dirPenalty = 0.82;
-        } else if (intent.actions.has("extract")) {
-          const handlesSrc = (p.formats[dSrc] || 0) >= 3 || p.primaryFormat === dSrc || p.inputFormats.includes(dSrc);
-          const handlesDst = (p.formats[dDst] || 0) >= 2.5 || p.primaryFormat === dDst || p.outputFormats.includes(dDst);
-          if (handlesSrc) dirPenalty = Math.max(dirPenalty, handlesDst ? 1.18 : 0.95);
-          else if (handlesDst && !handlesSrc) dirPenalty = Math.min(dirPenalty, 0.48);
+          const outputsFigma = p.outputFormats.includes("figma") || /figma-generate|to-figma|生成[^。；\n]{0,6}(?:figma|设计稿)|转成[^。；\n]{0,6}设计稿/i.test(p.shortText);
+          const handlesCodeIn = p.inputFormats.includes("code") && !p.inputFormats.includes("figma");
+          const readsFigmaOnly = p.inputFormats.includes("figma") || /implement-design|^figma$/i.test(p.name);
+          if (readsFigmaOnly && !outputsFigma) {
+            directionMismatch = true;
+            dirPenalty = 0.2;
+            formatScore = 0;
+          } else if (outputsFigma && (hasExactPair || handlesCodeIn)) {
+            dirPenalty = 1.15;
+            formatScore = 1;
+          } else if (outputsFigma) {
+            directionPartial = true;
+            dirPenalty = 0.66;
+          } else {
+            directionMismatch = true;
+            dirPenalty = 0.2;
+            formatScore = 0;
+          }
+        } else if (hasRevPair && !srcIn) {
+          dirPenalty = 0.18;
+          directionMismatch = true;
+        } else if (srcIn && dstOut) {
+          // Outputs dst in some other pipeline (e.g. HTML->PPT plus PDF), not proven src->dst:
+          // partial match, never "直接解决".
+          directionPartial = true;
+          dirPenalty = 0.66;
+          formatScore = Math.max(formatScore, 0.92);
+        } else if (srcIn) {
+          // Handles the source format (can read/parse PPT) but does not directly emit dst:
+          // "部分满足", never "直接解决".
+          directionPartial = true;
+          dirPenalty = intent.actions.has("convert") ? 0.66 : 0.82;
+          formatScore = Math.max(formatScore, 0.55);
+        } else {
+          // Cannot ingest source format (target-only generator like docx for PPT->Word, or unrelated):
+          // not a partial conversion solution; belongs in reference / bridgeItems.
+          directionMismatch = true;
+          dirPenalty = 0.22;
+          formatScore = 0;
         }
       }
 
@@ -959,7 +1328,35 @@ export class LocalHybridIndex {
       const primarySignal = capabilityQ.length
         ? (capCoverage * 0.44 + medCoverage * (mediumQ.length ? 0.1 : 0) + bmNorm * 0.28 + Math.min(1, dot * 1.4) * 0.12 + nameMatch * 0.06)
         : (bmNorm * 0.48 + Math.min(1, dot * 1.45) * 0.3 + medCoverage * 0.1 + nameMatch * 0.12);
-      let rel = primarySignal + formatScore * 0.085 + actionScore * 0.035;
+      // Raw lexical coverage over non-overlapping domain tokens (including nouns outside
+      // preset concept groups like 账本核对 / 明细). Computed BEFORE action/format/medium
+      // penalties below so an ASR tool mentioning "翻译" still gets discounted properly.
+      const lexHits = [];
+      let lexHitWeight = 0;
+      for (const { t, wt } of lexUsedSpans) {
+        const f = p.bm25[t] || 0;
+        if (!f) continue;
+        if (isLatinToken(t) && !p.textField.includes(t) && f < 2.5) continue;
+        lexHits.push(t);
+        lexHitWeight += wt * Math.min(1, 0.55 + f / 8);
+      }
+      const lexCoverage = lexTotalWeight > 0 ? lexHitWeight / lexTotalWeight : 0;
+      let lexLifted = 0;
+      if (lexCoverage >= 0.55 && lexHits.length >= 1 && !directionMismatch) {
+        const lexSignal = 0.34 + lexCoverage * 0.42;
+        if (primarySignal < lexSignal) lexLifted = (lexSignal - primarySignal) * Math.min(1, (lexCoverage - 0.45) * 2.2);
+      }
+      // Surface additional domain terms that literally appear in title/tags/summary
+      // (weight >= 0.5 tokens outside the concept lexicon) as visible match evidence.
+      const shownTerms = [...lexHits];
+      for (const [t, qw] of [...qTokenMap.entries()].sort((a, b) => b[1] - a[1])) {
+        if (shownTerms.length >= 5) break;
+        if (qw < 0.5 || GENERIC_STOP.has(t) || shownTerms.includes(t)) continue;
+        if (!p.textField.includes(t)) continue;
+        if (shownTerms.some((u) => u.includes(t) || (t.length <= 2 && u.includes(t)))) continue;
+        shownTerms.push(t);
+      }
+      let rel = primarySignal + lexLifted + formatScore * 0.085 + actionScore * 0.035;
       let semanticCos = 0;
       if (semanticById) {
         const sem = semanticById.get(p.id);
@@ -996,13 +1393,20 @@ export class LocalHybridIndex {
       let excluded = false;
       let unmetConstraints = [];
       if (mediumQ.length && medCoverage === 0) {
-        unmetConstraints = mediumQ.map((c) => FILE_FORMATS[c]?.label || c);
+        unmetConstraints = mediumQ.map((c) => FMT_SHORT_MAP[c] || FILE_FORMATS[c]?.label || c);
       }
       if (hardFormats.length && formatScore === 0) {
-        unmetConstraints = [...new Set([...unmetConstraints, ...hardFormats.map((f) => FILE_FORMATS[f]?.label || f)])];
+        unmetConstraints = [...new Set([...unmetConstraints, ...hardFormats.map((f) => FMT_SHORT_MAP[f] || FILE_FORMATS[f]?.label || f)])];
       }
-      if (srcInputMismatch && dSrc) {
-        unmetConstraints = [...new Set([...unmetConstraints, FILE_FORMATS[dSrc]?.label || dSrc])];
+      if (directionPartial && dDst) {
+        const dstShort = FMT_SHORT_MAP[dDst] || dDst;
+        const srcShort = FMT_SHORT_MAP[dSrc] || dSrc || "";
+        const hasDstOut = p.outputFormats.includes(dDst) || (p.convPairs || []).some((c) => c.endsWith("->" + dDst));
+        const msg = hasDstOut && dSrc ? `缺 ${srcShort}→${dstShort} 直接转换` : `缺 ${dstShort} 导出`;
+        unmetConstraints = [...new Set([...unmetConstraints.filter((u) => u !== dstShort && u !== (FMT_LABEL_MAP[dDst] || "")), msg])];
+      }
+      if (directionMismatch) {
+        unmetConstraints = [`缺 ${FMT_SHORT_MAP[dSrc] || dSrc}→${FMT_SHORT_MAP[dDst] || dDst} 转换`];
       }
       if (intent.htmlOnlyExcl && p.isHtmlSlides) excluded = true;
       if (intent.safeDepsOnly) {
@@ -1178,7 +1582,11 @@ export class LocalHybridIndex {
           // Semantic floor applies only after keyword penalties; hard format mismatch and direction still gate it.
           const formatGate = hardFormats.length ? (formatScore >= 0.55 ? 1 : (formatScore > 0 ? 0.72 : 0.32)) : 1;
           const mediumGate = mediumQ.length && medCoverage === 0 ? 0.72 : 1;
-          const ceiling = (capAligned ? semTargetRel : Math.min(0.56, semTargetRel)) * formatGate * mediumGate;
+          // A vector model can confuse closely-related compounds (e.g. 量子引力 vs 量子计算).
+          // Without any shared core concept, cap semantic-only lift so missing key terms
+          // land in the partial band instead of direct 80+ scores.
+          const rawCeiling = (capAligned ? semTargetRel : Math.min(0.56, semTargetRel)) * formatGate * mediumGate;
+          const ceiling = (sharedConcepts.length === 0 && capCoverage < 0.5) ? Math.min(rawCeiling, 0.56) : rawCeiling;
           if (rel < 0.15) {
             // Low lexical overlap: semantic evidence drives recall directly.
             rel = Math.max(rel, ceiling);
@@ -1190,12 +1598,76 @@ export class LocalHybridIndex {
       }
       rel *= dirPenalty;
       rel = excluded ? 0 : Math.max(0, rel > 1 ? 1 + Math.log(rel) * 0.2 : rel);
-      scored.push({ p, rel, semanticBoosted: semanticCos >= 0.52, sharedConcepts: sharedConcepts.slice(0, 5), capCoverage, excluded, unmetConstraints });
+      // 1) Domain recognition ("歌曲识别", "OCR 文字识别", etc.) requires recognition action,
+      // not mere topic overlap (扒谱/分轨 != 识曲). Speech-to-text phrasing like "语音识别转文字"
+      // is an ASR conversion query, handled by the transcript rules below.
+      const isSpeechTranscribeQ = /语音|录音|音频|说话|人声/.test(intent.q) && /转文字|转成文字|转写|转录|文字稿|逐字稿|字幕/.test(intent.q);
+      const isRecognizeQuery = !isSpeechTranscribeQ && /识别|辨认|识曲|听歌识曲/.test(intent.q);
+      const hasRecognizeAction = /识别|识曲|辨认|鉴定|指纹|recogniz|identif|detect|fingerprint|shazam|acoustid|classify/i.test(p.shortText);
+      let recognizeGap = false;
+      if (!excluded && isRecognizeQuery && !hasRecognizeAction) {
+        if (sharedConcepts.length === 0 || capCoverage < 0.5) {
+          recognizeGap = true;
+        }
+      }
+      // 2) Speech-to-text transcript requests: pure audio denoise/edit tools only partially
+      // help (missing 文字转写); non-audio false friends (gene transcription) are excluded.
+      const wantsTranscriptText = /录音|音频|语音|会议|说话|访谈|播客/.test(intent.q)
+        && !/文本转语音|文字转语音|语音合成|语音朗读|转成语音|转为语音|合成语音/.test(intent.q)
+        && /转成|转换|转写|转录|转为|提取/.test(intent.q)
+        && /转成?文字|转为文字|转换(?:成|为)?文字|转写|转录|文字稿|文稿|逐字稿|字幕文件|提取文字|提取文本/.test(intent.q)
+        && !/字幕翻译/.test(intent.q);
+      const hasTranscribeOutput = /语音转|录音转|音频转|转写|转录|听写|逐字稿|字幕文件|输出文本|产出文本|asr|whisper|transcri/i.test(p.shortText)
+        && !/转录组|转录因子|基因转录/.test(p.shortText);
+      let transcriptPartial = false;
+      if (!excluded && wantsTranscriptText && !hasTranscribeOutput && (p.concepts.asr || 0) < 1) {
+        const touchesAudio = (p.formats.audio || 0) >= 2 || /音频|录音|人声|语音/.test(p.shortText);
+        if (touchesAudio) {
+          transcriptPartial = true;
+          if (rel > 0.42) rel = 0.28 + (rel / Math.max(0.43, rel)) * 0.12;
+          else rel = Math.min(0.4, rel);
+          if (unmetConstraints.length < 2) unmetConstraints = [...new Set([...unmetConstraints, "文字转写"])];
+        } else {
+          excluded = true;
+          rel = 0;
+        }
+      }
+      if (recognizeGap) {
+        if (rel > 0.16) rel = 0.16;
+        unmetConstraints = [...new Set([...unmetConstraints.filter((u) => !u.startsWith("缺")), "缺 识别能力"])];
+      }
+      // OCR-image text extraction: skills without OCR capability (plain docx/URL text
+      // extractors) only partially help; keep honest partial label with explicit gap.
+      if (!excluded && ocrImageQuery && (p.concepts.ocr || 0) < 1) {
+        if (rel > 0.34) rel = 0.34 * (rel / Math.max(rel, 0.01));
+        rel = Math.min(rel, 0.32);
+        unmetConstraints = [...new Set([...unmetConstraints.filter((u) => !u.startsWith("缺")), "OCR 文字识别"])];
+      }
+      const medMiss = mediumQ.length > 0 && medCoverage === 0 && !directionPartial;
+      scored.push({ p, rel, semanticBoosted: semanticCos >= 0.52, sharedConcepts: sharedConcepts.slice(0, 5), lexHits, shownTerms, weakLexicalOnly: false, partialTermCoverage: false, recognizeGap, lexCoverage, capCoverage, medMiss, excluded, unmetConstraints, directionMismatch, directionPartial });
     }
 
     for (const s of scored) {
       if (s.excluded || s.rel < 0.08) { s.rel100 = 0; continue; }
-      s.rel100 = Math.round(Math.max(10, Math.min(98, Math.pow(s.rel, 1.05) * 96)));
+      // Tier-separated mapping: exact conversion pairs land ~80-92, partial source-only
+      // candidates land ~38-57, direction mismatches land ~20-35. This keeps "综合匹配分"
+      // aligned with matchTier under default composite sort without hard-sorting tricks.
+      let mapped;
+      if (s.recognizeGap) {
+        mapped = 14 + Math.min(1, Math.max(0, s.rel) / 0.16) * 10;
+      } else if (s.directionMismatch) {
+        mapped = 20 + Math.min(15, Math.max(0, s.rel) * 40);
+      } else if (s.directionPartial) {
+        mapped = 38 + Math.min(1, Math.max(0, s.rel) / 0.85) * 19;
+      } else if (intent.direction?.src && intent.direction?.dst && (s.p.convPairs || []).includes(`${intent.direction.src}->${intent.direction.dst}`)) {
+        // Exact src->dst conversion pair proven in body: never sink below direct-match band.
+        mapped = 74 + Math.min(1, Math.max(0, s.rel)) * 8;
+      } else if (s.rel <= 1) {
+        mapped = Math.pow(Math.max(0, s.rel), 1.05) * 78;
+      } else {
+        mapped = 78 + (1 - Math.exp(-(s.rel - 1) * 1.6)) * 19;
+      }
+      s.rel100 = Math.round(Math.max(10, Math.min(98, mapped)));
     }
     return { intent, scored };
   }
@@ -1239,6 +1711,7 @@ const CONCEPT_CN_LABELS = {
   cicd: "CI/CD 流水线", frontend_ui: "前端界面设计", anti_template: "非模板化设计", react: "React 开发",
   tailwind: "CSS/样式", figma: "Figma 设计", video: "视频制作", motion_code: "程序化视频动画", video_edit: "视频剪辑",
   render_export: "渲染导出", captions: "字幕生成", asr: "语音转文字", image_gen: "图片与插画生成",
+  tts: "文本转语音", secret_leak: "密钥泄露扫描",
   design_brand: "品牌与配色规范", translate: "翻译", book: "整本翻译", humanize: "去 AI 味改写", copywrite: "营销文案",
   tech_doc: "技术文档写作", office_comms: "职场沟通文案", seo: "搜索引擎优化", ai_seo: "AI 搜索品牌曝光",
   paper: "文献与论文", citation: "参考文献管理", diagram: "架构图与流程图", data_viz: "数据可视化图表",
@@ -1359,10 +1832,13 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
   const { intent, scored } = index.query(queryText, { semanticById: options.semanticById || null });
   const byId = new Map(rows.map((r) => [r.id, r]));
 
-  const buildPool = (relFloor, rel100Floor) => {
+  const buildPool = (relFloor, rel100Floor, { isBackfill = false } = {}) => {
     const out = [];
     for (const s of scored) {
       if (s.excluded || s.rel < relFloor || s.rel100 < rel100Floor) continue;
+      if (s.directionMismatch || rowViolatesHardQueryConstraints(s.p, intent)) continue;
+      if (isBackfill && (s.weakLexicalOnly || s.medMiss)) continue;
+      if (isBackfill && !(s.sharedConcepts || []).length && (s.lexHits || []).length < 2) continue;
       const row = byId.get(s.p.id);
       if (!row) continue;
       const reason = buildGroundedReasonLocal(row, intent, s.sharedConcepts);
@@ -1371,11 +1847,26 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
       item.reason = reason;
       item.matchStrength = matchStrengthTier(s.rel100);
       const fmtLabels = [];
+      const dirSrc = intent.direction?.src || null;
+      const dirDst = intent.direction?.dst || null;
       for (const fk of Object.keys(intent.formatHits)) {
-        if ((s.p.formats[fk] || 0) >= 2 || s.p.primaryFormat === fk) fmtLabels.push(FILE_FORMATS[fk]?.label || fk);
+        // Only credit format labels that genuinely match what this candidate handles.
+        const handlesFmt = (s.p.inputFormats || []).includes(fk) || (s.p.outputFormats || []).includes(fk) || (s.p.primaryFormat === fk && !s.p.outputOnlyFormats?.includes(fk));
+        if (handlesFmt && !(dirSrc && dirDst && s.directionMismatch)) {
+          if (dirDst && fk === dirDst && s.directionPartial) continue;
+          fmtLabels.push(FMT_LABEL_MAP[fk] || FILE_FORMATS[fk]?.label || fk);
+        }
       }
-      item.matchedTerms = [...new Set([...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c), ...fmtLabels])].slice(0, 5);
+      item.matchedTerms = [...new Set([
+        ...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c),
+        ...fmtLabels,
+        ...(s.shownTerms || s.lexHits || []),
+      ])].slice(0, 5);
       item.unmetConstraints = s.unmetConstraints || [];
+      if (s.directionMismatch) item.directionMismatch = true;
+      if (s.directionPartial) item.directionPartial = true;
+      if (s.recognizeGap) item.recognizeGap = true;
+      if (s.weakLexicalOnly) item.weakLexicalOnly = true;
       if (s.semanticBoosted) {
         item.semanticMatch = true;
         if (item.matchStrength === "weak" && s.rel100 >= 50) item.matchStrength = "medium";
@@ -1395,7 +1886,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
   const strongIds = new Set(strongPool.map((x) => x.id));
   let weakExtra = [];
   if (backfill && strongPool.length < targetPool) {
-    weakExtra = buildPool(Math.min(minRel, 0.085), Math.min(minRel100, 8))
+    weakExtra = buildPool(Math.min(minRel, 0.085), Math.min(minRel100, 8), { isBackfill: true })
       .map((x) => ({ ...x, matchStrength: "weak" }))
       .filter((x) => !strongIds.has(x.id) && ((x.matchedTerms || []).length > 0 || options.semanticIds?.has?.(x.id)));
   }

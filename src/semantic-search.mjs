@@ -163,7 +163,7 @@ async function doEnsureSemanticIndex(rows) {
       }
     }
     matrixCache = { key: sig, ids: liveIds, matrix: nextMatrix, hashes: new Map(liveIds.map((id, i) => [id, nextHashes[i]])) };
-    if (process.env.NODE_ENV !== "test" && !process.env.SKILLS_CATCH_DATA_DIR) {
+    if (process.env.NODE_ENV !== "test") {
       try { saveStoredVectors(liveIds, nextHashes, nextMatrix); } catch {}
     }
     initError = "";

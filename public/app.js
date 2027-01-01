@@ -22,7 +22,9 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     keyword: "",
     searchMode: false,
     searchQuery: "",
+    searchPending: false,
     searchItems: [],
+    referenceItems: [],
     searchPool: [],
     searchTotal: 0,
     searchFacets: null,
@@ -634,7 +636,15 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const trimmed = bridgeItems.slice(0, 3);
     const up = trimmed.filter((s) => s.bridgeKind === "upstream");
     const down = trimmed.filter((s) => s.bridgeKind === "downstream");
-    const title = up.length ? "上下游衔接技能" : (down.length ? "下游处理与导出技能" : "上游解析技能");
+    const dir = state.searchMeta?.queryInfo?.structure?.direction || {};
+    const fmtNames = { pdf: "PDF", excel: "Excel", ppt: "PPT", docx: "Word", html: "HTML", markdown: "Markdown" };
+    const srcName = fmtNames[dir.src] || "源文件";
+    const dstName = fmtNames[dir.dst] || "目标文件";
+    const title = up.length && down.length
+      ? `分步方案：先解析 ${srcName}，再生成 ${dstName}`
+      : (up.length
+          ? `分步第一步：用以下技能解析 ${srcName}（配合下方生成 ${dstName} 的技能）`
+          : `分步第二步：用上方 ${srcName} 技能提取内容后，交给以下工具生成 ${dstName}`);
     extra.innerHTML = `<div class="ser-head"><span class="ser-title">${esc(title)}</span><span class="ser-count">${trimmed.length} 个</span></div><div class="card-grid ser-grid bridge-grid">${trimmed.map((s, i) => skillCardHtml(s, i, true)).join("")}</div>`;
   }
   function updateLoadMoreBar() {
@@ -701,7 +711,8 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const tc = state.searchFacets?.tiers || {};
     const direct = Number(tc.direct) || 0;
     const partial = Number(tc.partial) || 0;
-    const reference = Number(tc.reference) || 0;
+    const refPool = (state.referenceItems && state.referenceItems.length) ? state.referenceItems : (items || []).filter((s) => s.matchTier === "reference");
+    const reference = Math.max(Number(tc.reference) || 0, refPool.length);
     const refOnly = state.searchMode && !state.tier && direct === 0 && partial === 0 && reference > 0;
     const notice = $("searchTierNotice");
     updateInlineTitle();
@@ -716,13 +727,29 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       if (!state.refRevealed) {
         $("cardGrid").innerHTML = "";
         $("skillsLoadMoreWrap").classList.add("hidden");
-        paintFallbackBrowse(bridgeItems);
+        const extraRow = $("searchExtraRow");
+        if (extraRow && (!bridgeItems || !bridgeItems.length)) {
+          extraRow.classList.add("hidden");
+          extraRow.innerHTML = "";
+        }
         if ($("inlineTitleText")) $("inlineTitleText").textContent = `没有直接解决方案（相关参考 ${reference}）`;
         $("feedInlineTitle").textContent = `没有直接解决方案（相关参考 ${reference}）`;
         $("feedEyebrowText").textContent = "0 个直接匹配";
         announce(`没有直接解决方案，找到 ${reference} 个相关参考，已默认收起`);
         return;
       }
+      // User explicitly chose to inspect weak references: render them without mixing into total.
+      renderSkillGrid(refPool, true, false);
+      renderBridgeItems(bridgeItems);
+      return;
+    } else if (direct === 0 && partial > 0 && !state.tier && notice) {
+      // Honest framing: partial tools are shown immediately, with a clear explanation
+      // of what is missing so users do not mistake them for one-click converters.
+      notice.classList.remove("hidden");
+      const partialSample = (items || []).find((s) => s.matchTier === "partial");
+      const missingHint = partialSample?.unmetConstraints?.length ? `，普遍${partialSample.unmetConstraints[0].replace(/^缺\s*/, "缺少 ")}` : "";
+      const fallbackHint = partialSample ? "与需求只覆盖部分能力" : "覆盖部分环节";
+      notice.innerHTML = `<div class="tn-main"><div class="tn-title">暂无一步到位方案 <span class="tn-ref-n">${partial} 个部分满足</span></div><div class="tn-desc">以下技能${missingHint ? "覆盖部分环节" + esc(missingHint) : fallbackHint}，可按卡片下方提示配合分步使用${reference > 0 ? `，另有 ${reference} 个相关参考` : ""}。</div></div>`;
     } else if (notice) {
       notice.classList.add("hidden");
       notice.innerHTML = "";
@@ -730,27 +757,6 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     }
     renderSkillGrid(items, true, false);
     renderBridgeItems(bridgeItems);
-  }
-
-  async function paintFallbackBrowse(bridgeItems) {
-    const extra = $("searchExtraRow");
-    if (!extra) return;
-    if (bridgeItems && bridgeItems.length) {
-      renderBridgeItems(bridgeItems);
-      return;
-    }
-    const seq = (state.fallbackBrowseSeq = (state.fallbackBrowseSeq || 0) + 1);
-    extra.classList.remove("hidden");
-    extra.innerHTML = `<div class="ser-head"><span class="ser-title">库内热门参考</span><span class="ser-sub">非当前需求匹配</span></div>`;
-    try {
-      const res = await api("/api/skills?sort=hot&limit=8");
-      if (seq !== state.fallbackBrowseSeq || !state.searchMode) return;
-      const items = (res.items || []).slice(0, 8);
-      for (const s of items) if (s.scores) state.scoreCache[s.id] = s.scores;
-      extra.innerHTML = `<div class="ser-head"><span class="ser-title">库内热门参考</span><span class="ser-sub">非当前需求匹配</span></div><div class="card-grid ser-grid">${items.map((s, i) => skillCardHtml(s, i, false)).join("")}</div>`;
-    } catch {
-      if (seq === state.fallbackBrowseSeq) extra.classList.add("hidden");
-    }
   }
 
   function searchFilters() {
@@ -911,6 +917,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       if (seq !== state.searchPageSeq || !state.searchMode) return;
       state.searchMeta = { ...state.searchMeta, ...res, cacheKey: res.cacheKey || state.searchMeta.cacheKey };
       state.searchItems = res.items || [];
+      if (res.referenceItems) state.referenceItems = res.referenceItems;
       state.searchTotal = res.total || 0;
       state.searchFacets = res.facets || state.searchFacets;
       state.searchPool = state.searchItems;
@@ -1029,7 +1036,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
 
   function updateInlineTitle() {
     if (state.searchMode) {
-      $("feedInlineTitle").textContent = `需求检索结果 ${state.searchTotal}`;
+      $("feedInlineTitle").textContent = state.searchPending ? "需求检索中" : `需求检索结果 ${state.searchTotal}`;
       if ($("resultSearchInput") && document.activeElement !== $("resultSearchInput")) $("resultSearchInput").value = state.searchQuery;
       $("feedEyebrowText").textContent = "";
     } else {
@@ -1054,9 +1061,12 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     switchView("skills");
     state.searchMode = true;
     state.searchQuery = q;
+    state.searchPending = true;
     if (!keepFilters) resetSearchFilters();
     state.refRevealed = false;
     $("searchTierNotice")?.classList.add("hidden");
+    $("searchExtraRow")?.classList.add("hidden");
+    $("feedInlineTitle").textContent = "需求检索中";
     syncPageChrome();
     $("searchBanner").classList.remove("hidden");
     $("searchFilterPanel").classList.add("hidden");
@@ -1090,6 +1100,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       saveRecentSearch(q);
       state.searchMeta = res;
       state.searchItems = res.items || [];
+      state.referenceItems = res.referenceItems || [];
       state.searchTotal = res.total ?? state.searchItems.length;
       state.searchFacets = res.facets || null;
       state.searchPool = state.searchItems;
@@ -1099,10 +1110,12 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       renderActiveFilterBar();
       syncSortTabs();
       syncVerifiedBtn();
+      state.searchPending = false;
       updateInlineTitle();
       paintSearchResults(state.searchItems, res.bridgeItems);
     } catch (e) {
       if (e.name === "AbortError" || seq !== state.searchSeq) return;
+      state.searchPending = false;
       if (ai && state.searchItems.length) {
         $("sbMeta").innerHTML = `<span>AI 精排未完成（${esc(e.message)}），已保留本地检索结果。</span>`;
         paintSearchResults(state.searchItems, []);

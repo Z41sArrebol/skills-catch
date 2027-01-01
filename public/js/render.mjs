@@ -18,13 +18,13 @@ export function skillTrustBadges(skill, isSearch, compact = true) {
   const badges = [];
   if (isSearch && skill.matchTier) {
     const tierMap = {
-      direct: ["直接解决", "trust-direct"],
-      partial: ["部分满足", "trust-partial"],
+      direct: ["直接解决", "trust-direct", "覆盖当前任务的核心能力与格式约束"],
+      partial: ["部分满足", "trust-partial", "能解决任务的一部分，但未完全覆盖全部要求（详见同行提示）"],
       reference: ["相关参考", "trust-ref"],
       bridge: ["衔接推荐", "trust-ref"],
     };
     const t = tierMap[skill.matchTier];
-    if (t) badges.push(`<span class="trust-tag ${t[1]}" title="任务相关度分层">${t[0]}</span>`);
+    if (t) badges.push(`<span class="trust-tag ${t[1]}" title="${esc(t[2] || "任务相关度分层")}">${t[0]}</span>`);
   }
   if (compact) {
     const risk = skill.riskLevel || skill.risk?.level || "";
@@ -55,10 +55,20 @@ export function skillCardHtml(skill, idx, isSearch, ctx) {
     ? `<span class="ev-txt" title="${esc(skill.bodyMatch.excerpt)}">正文：${esc(skill.bodyMatch.excerpt)}</span>`
     : "";
   const matchedHtml = !bodyMatchHtml && isSearch && skill.matchedTerms && skill.matchedTerms.length
-    ? `<span class="ev-txt" title="${esc(skill.matchedTerms.slice(0, 4).join("、"))}">命中：${skill.matchedTerms.slice(0, 3).map((m) => esc(m)).join(" · ")}${(skill.unmetConstraints || []).length ? ` <span class="ev-unmet">未满足 ${esc(skill.unmetConstraints.slice(0, 2).join("、"))}</span>` : ""}</span>`
+    ? `<span class="ev-txt" title="${esc(skill.matchedTerms.slice(0, 4).join("、"))}">命中：${skill.matchedTerms.slice(0, 3).map((m) => esc(m)).join(" · ")}</span>`
     : "";
+  const unmetList = isSearch && Array.isArray(skill.unmetConstraints) ? skill.unmetConstraints.filter(Boolean) : [];
+  const unmetHtml = unmetList.length
+    ? (() => {
+        const shortText = unmetList.slice(0, 2).map((u) => (/^缺\s/.test(u) ? u.replace(/^缺\s*/, "") : u)).join("、");
+        const fullText = unmetList.slice(0, 3).map((u) => (/^缺\s/.test(u) ? u : `缺 ${u}`)).join("；");
+        return `<span class="ev-txt ev-unmet" title="未满足：${esc(fullText)}">缺：${esc(shortText)}</span>`;
+      })()
+    : (isSearch && skill.matchTier === "partial"
+      ? `<span class="ev-txt ev-partial-note" title="与需求部分匹配，未覆盖全部细节，请结合摘要和正文确认">需确认细节</span>`
+      : "");
   const originHtml = isSearch && skill.fromHistory
-    ? `<span class="ev-txt ev-hist" title="${esc(skill.historySourceQuery ? `相似需求「${skill.historySourceQuery}」中验证有效` : "在历史相似需求中反复被验证有效")}">经验复用${skill.historySourceQuery ? ` · ${esc(skill.historySourceQuery.slice(0, 14))}` : ""}</span>`
+    ? `<span class="ev-txt ev-hist" title="${esc(skill.historySourceQuery ? `相似需求「${skill.historySourceQuery}」中验证有效` : "在历史相似需求中反复被验证有效")}">经验复用</span>`
     : (isSearch && skill.semanticMatch && !bodyMatchHtml && !matchedHtml
       ? `<span class="ev-txt ev-sem" title="通过本地语义向量模型匹配，含义与需求相近">语义相近</span>`
       : "");
@@ -67,12 +77,20 @@ export function skillCardHtml(skill, idx, isSearch, ctx) {
   const skillUrl = `${location.origin}${detailUrl}`;
   const badgesHtml = skillTrustBadges(skill, isSearch, true);
   const evidenceText = bodyMatchHtml || matchedHtml;
+  const bridgeHtml = skill.bridgeKind && skill.reason
+    ? `<span class="ev-txt" title="${esc(skill.reason)}">${esc(skill.reason)}</span>`
+    : "";
   const clientList = Array.isArray(skill.clients) ? skill.clients.filter(Boolean) : [];
   const clientsText = clientList.length
     ? `适用 ${clientList.slice(0, 2).map((c) => esc(c)).join(" / ")}${clientList.length > 2 ? ` 等 ${clientList.length} 端` : ""}`
     : "CLI 一键安装";
   const showInlineBadges = !isSearch && badgesHtml;
-  const evidenceParts = [badgesHtml, evidenceText, originHtml].filter(Boolean);
+  const compactEvidenceParts = skill.bridgeKind || skill.matchTier === "bridge"
+    ? [badgesHtml, bridgeHtml].filter(Boolean)
+    : unmetList.length
+      ? [badgesHtml, unmetHtml]
+      : [badgesHtml, evidenceText, unmetHtml || originHtml].filter(Boolean);
+  const evidenceParts = compactEvidenceParts;
   const subLine = isSearch
     ? `<div class="card-evidence" aria-hidden="${evidenceParts.length ? "false" : "true"}">${evidenceParts.join(`<span class="ev-sep">·</span>`)}</div>`
     : "";
