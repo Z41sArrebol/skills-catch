@@ -8,10 +8,10 @@ import { config, ROOT } from "./env.mjs";
 import db, { getStats, rowToSkill, getVotesMap, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData, getTaskBacklogStats, getLlmBudgetSnapshot, listSkillsForSearch, backfillSourceHealthFromHistory, backfillInitialTrustFields, refreshAllVerificationStates, recordAdminAudit, cleanHistoricalMentionSpam, DATA_DIR } from "./db.mjs";
 import {
   handleTrustApi, buildFullSkillDetailPayload, renderSkillPageHtml, renderSitemapXml,
-  getCachedHealthReport, recordEvent, issueEventTokensForSkills,
+  getCachedHealthReport, recordEvent, issueEventTokensForSkills, resolveCanonicalRow,
 } from "./api-trust.mjs";
 import { getGithubUsageStats } from "./github.mjs";
-import { logEvent } from "./logger.mjs";
+import { logEvent, flushLogsNow } from "./logger.mjs";
 import { createOnlineBackup, maybeRunScheduledBackup } from "./db-backup.mjs";
 import { CATEGORIES } from "./categories.mjs";
 import { naturalSearch, applySearchQuery, queryFullSearchResults, getSearchIndex, warmSemanticSearch, getSignalsFromResult, runLocalViewSearch } from "./search.mjs";
@@ -25,15 +25,38 @@ import { nextCronOccurrence } from "./cron.mjs";
 import { renderVersionedIndexHtml, readVersionedPublicFile } from "./static-assets.mjs";
 import {
   getClientIp, hashIp, hashIpMonthly, hashIpMonthlyPrev, rateLimit, checkDailyVoteQuota,
-  isSameOrigin, isAuthorizedAdmin, cleanUntrustedText,
+  isSameOrigin, isAuthorizedAdmin, cleanUntrustedText, hashIpStable, clientIpGroup,
   isAllowedHostHeader, resolvePublicOrigin,
 } from "./security.mjs";
 import { computeTrustScore, computeSocialScore, computeMaintainScore, computeQualityScore, computeBaseScore, diversifyRepoWindow } from "./scoring.mjs";
 
 const publicDir = path.join(ROOT, "public");
+const sitemapGzipCache = new Map();
+
+function safeDecodeURIComponent(value) {
+  try {
+    return decodeURIComponent(String(value || ""));
+  } catch {
+    throw Object.assign(new Error("URL 编码不合法"), { status: 400 });
+  }
+}
+
+function wantsGzip(res) {
+  return /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""));
+}
+
+function gzipCached(key, buf) {
+  let entry = sitemapGzipCache.get(key);
+  if (!entry) {
+    entry = { buf: zlib.gzipSync(buf, { level: 6 }), raw: buf };
+    if (sitemapGzipCache.size >= 64) sitemapGzipCache.delete(sitemapGzipCache.keys().next().value);
+    sitemapGzipCache.set(key, entry);
+  }
+  return entry;
+}
 
 function sendJson(res, status, data, extraHeaders = {}) {
-  let bodyBuf = Buffer.from(JSON.stringify(data), "utf8");
+  const bodyBuf = Buffer.from(JSON.stringify(data), "utf8");
   const headers = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
@@ -42,10 +65,16 @@ function sendJson(res, status, data, extraHeaders = {}) {
     "referrer-policy": "strict-origin-when-cross-origin",
     ...extraHeaders,
   };
-  if (bodyBuf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
-    bodyBuf = zlib.gzipSync(bodyBuf, { level: 6 });
+  if (bodyBuf.length >= 4096 && wantsGzip(res) && !res.writableEnded && !res.destroyed) {
     headers["content-encoding"] = "gzip";
     headers["vary"] = "Accept-Encoding";
+    res.writeHead(status, headers);
+    const gz = zlib.createGzip({ level: 6 });
+    gz.on("error", () => { if (!res.destroyed) res.destroy(); });
+    res.on("close", () => gz.destroy());
+    gz.pipe(res);
+    gz.end(bodyBuf);
+    return;
   }
   headers["content-length"] = String(bodyBuf.length);
   res.writeHead(status, headers);
@@ -54,7 +83,11 @@ function sendJson(res, status, data, extraHeaders = {}) {
 
 function sendHtml(res, status, html, cspHash = "") {
   let bodyBuf = Buffer.from(html, "utf8");
-  const scriptSrc = `'self'${cspHash ? " " + cspHash : ""}`;
+  const ldHashes = [];
+  for (const m of html.matchAll(/<script[^>]*\btype=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/g)) {
+    ldHashes.push(`'sha256-${crypto.createHash("sha256").update(m[1]).digest("base64")}'`);
+  }
+  const scriptSrc = [`'self'`, cspHash, ...ldHashes].filter(Boolean).join(" ");
   const headers = {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-cache",
@@ -63,10 +96,16 @@ function sendHtml(res, status, html, cspHash = "") {
     "referrer-policy": "strict-origin-when-cross-origin",
     "content-security-policy": `default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src ${scriptSrc}; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
   };
-  if (bodyBuf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
-    bodyBuf = zlib.gzipSync(bodyBuf, { level: 6 });
+  if (bodyBuf.length >= 1024 && wantsGzip(res) && !res.writableEnded && !res.destroyed) {
     headers["content-encoding"] = "gzip";
     headers["vary"] = "Accept-Encoding";
+    res.writeHead(status, headers);
+    const gz = zlib.createGzip({ level: 6 });
+    gz.on("error", () => { if (!res.destroyed) res.destroy(); });
+    res.on("close", () => gz.destroy());
+    gz.pipe(res);
+    gz.end(bodyBuf);
+    return;
   }
   headers["content-length"] = String(bodyBuf.length);
   res.writeHead(status, headers);
@@ -82,8 +121,10 @@ function recordApiTiming(ms) {
 function sendBufferText(res, status, contentType, text) {
   let buf = Buffer.from(text, "utf8");
   const headers = { "content-type": contentType, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" };
-  if (buf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
-    buf = zlib.gzipSync(buf, { level: 6 });
+  if (buf.length >= 1024 && wantsGzip(res)) {
+    buf = contentType.startsWith("application/xml")
+      ? gzipCached("xml:" + crypto.createHash("sha1").update(text).digest("hex"), buf).buf
+      : zlib.gzipSync(buf, { level: 6 });
     headers["content-encoding"] = "gzip";
     headers["vary"] = "Accept-Encoding";
   }
@@ -184,6 +225,7 @@ function runMaintenanceSweep() {
     }
     for (const h of getSourceHealth()) {
       if ((h.consecutive_failures || 0) >= 3) pushOpsAlert("source_failing:" + h.source, `数据源 ${h.source} 连续失败 ${h.consecutive_failures} 次`);
+      if ((h.parse_empty_runs || 0) >= 3) pushOpsAlert("source_parse_empty:" + h.source, `数据源 ${h.source} 连续 ${h.parse_empty_runs} 次返回空解析，可能上游页面结构已变更`);
     }
     const backlog = getTaskBacklogStats();
     if ((backlog.totalBacklog || 0) > config.alertBacklogTasks) pushOpsAlert("backlog_high", `任务积压 ${backlog.totalBacklog} 超过阈值 ${config.alertBacklogTasks}`);
@@ -239,27 +281,34 @@ function getSourceOverview() {
     FROM posts GROUP BY COALESCE(NULLIF(source_key, ''), platform)
   `).all();
   const postMap = new Map(postStats.map((r) => [r.skey, r]));
-  const skillStmt = db.prepare(`
-    SELECT COUNT(DISTINCT skill_id) AS c FROM (
-      SELECT m.skill_id FROM mentions m JOIN posts p ON p.id = m.post_id
-      JOIN skills s ON s.id = m.skill_id AND s.duplicate_of IS NULL
-      WHERE (p.source_key = ? OR (p.source_key = '' AND p.platform = ?)) AND p.id NOT LIKE 'ghrepo:%'
-    )
-  `);
-  const repoSkillStmt = db.prepare(`
-    SELECT COUNT(DISTINCT rm.repo) AS c FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id
-    WHERE (p.source_key = ? OR (p.source_key = '' AND p.platform = ?)) AND p.id NOT LIKE 'ghrepo:%'
-  `);
+  const mentionRows = db.prepare(`
+    SELECT COALESCE(p.source_key, '') AS skey, p.platform AS platform, m.skill_id AS sid, NULL AS repo
+    FROM mentions m JOIN posts p ON p.id = m.post_id
+    JOIN skills s ON s.id = m.skill_id AND s.duplicate_of IS NULL
+    WHERE p.id NOT LIKE 'ghrepo:%'
+    UNION ALL
+    SELECT COALESCE(p.source_key, '') AS skey, p.platform AS platform, NULL AS sid, LOWER(rm.repo) AS repo
+    FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id
+    WHERE p.id NOT LIKE 'ghrepo:%'
+  `).all();
+  const sourceStats = records.map((p) => {
+    const skills = new Set();
+    const repos = new Set();
+    for (const r of mentionRows) {
+      if (r.skey !== p.key && !(r.skey === "" && r.platform === p.platform)) continue;
+      if (r.sid !== null) skills.add(r.sid);
+      if (r.repo !== null) repos.add(r.repo);
+    }
+    return { p, skillsLinked: skills.size, reposLinked: repos.size };
+  });
   return {
     ...sched,
     dataUpdatedAt: db.prepare("SELECT MAX(updated_at) AS m FROM skills WHERE duplicate_of IS NULL").get()?.m || null,
     backlog: getTaskBacklogStats(),
     kinds: SOURCE_KIND_META,
     participationModes: PARTICIPATION_MODES,
-    sources: records.map((p) => {
+    sources: sourceStats.map(({ p, skillsLinked, reposLinked }) => {
       const ps = postMap.get(p.key) || postMap.get(p.platform) || {};
-      const skillsLinked = skillStmt.get(p.key, p.platform)?.c || 0;
-      const reposLinked = repoSkillStmt.get(p.key, p.platform)?.c || 0;
       return {
         key: p.key,
         label: p.label,
@@ -294,7 +343,7 @@ function getSourceOverview() {
 function getCategoryCounts() {
   const counts = {};
   for (const c of CATEGORIES) counts[c.key] = 0;
-  for (const r of db.prepare("SELECT category, COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL AND takedown_status != 'removed' GROUP BY category").all()) {
+  for (const r of db.prepare("SELECT category, COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL AND COALESCE(takedown_status, 'none') != 'removed' AND availability NOT IN ('deleted', 'repo_missing') GROUP BY category").all()) {
     counts[r.category] = r.c;
   }
   return counts;
@@ -383,6 +432,7 @@ function getApiPerfStats() {
 async function handleApi(req, res, url, ctx) {
   const p = url.pathname;
   const { ip, ipHash, monthlyIpHash, monthlyPrevIpHash, requestId, searchAbortController } = ctx;
+  const actorId = hashIpStable(clientIpGroup(ip));
   const adminOk = isAuthorizedAdmin(req, ip);
 
   if (
@@ -542,8 +592,8 @@ async function handleApi(req, res, url, ctx) {
   if (req.method === "GET" && p.startsWith("/api/skills/")) {
     const rl = rateLimit(ip, "detail", { capacity: 60, refillPerSec: 3 });
     if (!rl.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(rl.retryAfter) });
-    const id = decodeURIComponent(p.slice("/api/skills/".length));
-    const row = resolveSkillDetailRow(id);
+    const id = safeDecodeURIComponent(p.slice("/api/skills/".length));
+    const row = resolveCanonicalRow(id);
     if (!row || row.takedown_status === "removed") return sendJson(res, 404, { error: "Skill not found" });
     const detailPayload = buildFullSkillDetailPayload(row, { monthlyIpHash, monthlyPrevIpHash, ip, decorateSkills });
     return sendJson(res, 200, { ...detailPayload, eventTokens: { [row.id]: detailPayload.eventTokens } });
@@ -609,7 +659,7 @@ async function handleApi(req, res, url, ctx) {
       }
     } else {
       try {
-        result = await naturalSearch(query, { forceRerank: true, filters: f, signal: searchAbortController.signal, quotaIdentity: ipHash });
+        result = await naturalSearch(query, { forceRerank: true, filters: f, signal: searchAbortController.signal, quotaIdentity: actorId });
         view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0, _signals: getSignalsFromResult(result) }, { sharedResult: result });
       } catch (e) {
         result = await runLocalViewSearch(query, { ...f, filters: f }, { skipCache: true, limit: 30 }).catch(() => null);
@@ -632,7 +682,7 @@ async function handleApi(req, res, url, ctx) {
     if ((view.total || 0) === 0) recordEvent({ event: "search_zero", page: "search", device: dev, query });
     if (!wantsAi) {
       const toRecord = (view.items || []).slice(0, 16);
-      void recordSearchHistory(query, toRecord, { ipHash, structure: result?.queryInfo?.structure || null }).catch(() => {});
+      void recordSearchHistory(query, toRecord, { ipHash: actorId, actorId, structure: result?.queryInfo?.structure || null }).catch(() => {});
     }
     const votes = getVotesMap();
     const cacheKey = result.cacheKey;
@@ -777,14 +827,32 @@ async function handleApi(req, res, url, ctx) {
       ORDER BY ${orderSql}
       LIMIT ? OFFSET ?
     `).all(...args, limit, offset);
-    const skillStmt = db.prepare(`
-      SELECT s.id, s.name, s.repo, s.category FROM mentions m JOIN skills s ON s.id = m.skill_id
-      WHERE m.post_id = ? AND s.duplicate_of IS NULL
-    `);
-    const noteStmt = db.prepare("SELECT skill_id, note FROM mentions WHERE post_id = ?");
-    const repoStmt = db.prepare("SELECT rm.repo, rm.note, COUNT(s.id) AS skillCount FROM repo_mentions rm LEFT JOIN skills s ON LOWER(s.repo) = LOWER(rm.repo) AND s.duplicate_of IS NULL WHERE rm.post_id = ? GROUP BY LOWER(rm.repo) ORDER BY skillCount DESC, rm.repo ASC");
+    const postIds = posts.map((p) => p.id);
+    const ph = postIds.map(() => "?").join(",");
+    const mentionRows = postIds.length ? db.prepare(`
+      SELECT m.post_id, m.note, s.id, s.name, s.repo, s.category
+      FROM mentions m JOIN skills s ON s.id = m.skill_id
+      WHERE m.post_id IN (${ph}) AND s.duplicate_of IS NULL
+      ORDER BY s.stars DESC
+    `).all(...postIds) : [];
+    const repoRows = postIds.length ? db.prepare(`
+      SELECT rm.post_id, rm.repo, rm.note, COUNT(s.id) AS skillCount
+      FROM repo_mentions rm LEFT JOIN skills s ON LOWER(s.repo) = LOWER(rm.repo) AND s.duplicate_of IS NULL
+      WHERE rm.post_id IN (${ph})
+      GROUP BY rm.post_id, LOWER(rm.repo)
+      ORDER BY skillCount DESC, rm.repo ASC
+    `).all(...postIds) : [];
+    const skillsByPost = new Map();
+    for (const r of mentionRows) {
+      if (!skillsByPost.has(r.post_id)) skillsByPost.set(r.post_id, []);
+      skillsByPost.get(r.post_id).push({ id: r.id, name: r.name, repo: r.repo, category: r.category, note: r.note || "" });
+    }
+    const reposByPost = new Map();
+    for (const r of repoRows) {
+      if (!reposByPost.has(r.post_id)) reposByPost.set(r.post_id, []);
+      reposByPost.get(r.post_id).push({ repo: r.repo, note: r.note || "", skillCount: Number(r.skillCount || 0) });
+    }
     const pageItems = posts.map((post) => {
-        const noteMap = new Map(noteStmt.all(post.id).map((n) => [n.skill_id, n.note]));
         const rawContent = post.content || "";
         const headContent = rawContent.slice(0, 2400);
         const tailLinks = [...new Set(rawContent.slice(2400).match(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/g) || [])]
@@ -802,8 +870,8 @@ async function handleApi(req, res, url, ctx) {
           comments: post.comments ?? null,
           content: tailLinks.length ? `${headContent}\n${tailLinks.map((u) => `https://${u}`).join(" ")}` : headContent,
           createdAt: post.created_at,
-          skills: skillStmt.all(post.id).map((s) => ({ ...s, note: noteMap.get(s.id) || "" })),
-          repoLinks: repoStmt.all(post.id).map((r) => ({ repo: r.repo, note: r.note || "", skillCount: Number(r.skillCount || 0) })),
+          skills: skillsByPost.get(post.id) || [],
+          repoLinks: reposByPost.get(post.id) || [],
         };
     });
     const nextOffset = offset + limit;
@@ -815,19 +883,6 @@ async function handleApi(req, res, url, ctx) {
   }
 
   return sendJson(res, 404, { error: "Not found" });
-}
-
-function resolveSkillDetailRow(id) {
-  let row = db.prepare("SELECT * FROM skills WHERE id = ? OR (repo = ? AND path = 'SKILL.md') LIMIT 1").get(id, id);
-  if (!row) return null;
-  const visited = new Set([row.id]);
-  while (row.duplicate_of && !visited.has(row.duplicate_of)) {
-    visited.add(row.duplicate_of);
-    const next = db.prepare("SELECT * FROM skills WHERE id = ?").get(row.duplicate_of);
-    if (!next) break;
-    row = next;
-  }
-  return row;
 }
 
 export function createAppServer() {
@@ -893,7 +948,7 @@ export function createAppServer() {
       }
 
       const isStaticAsset = /^\/(?:fonts\/|js\/)/.test(url.pathname)
-        || /\.(?:woff2?|css|m?js|json|svg|png|jpe?g|webp|ico)$/i.test(url.pathname);
+        || /\.(?:woff2?|css|m?js|json|webmanifest|svg|png|jpe?g|webp|ico)$/i.test(url.pathname);
       if (!isStaticAsset) {
         const pageLimit = rateLimit(ip, "page_get", { capacity: 150, refillPerSec: 5 });
         if (!pageLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(pageLimit.retryAfter) });
@@ -913,14 +968,14 @@ Sitemap: ${origin}/sitemap.xml
       }
       const skillPageMatch = url.pathname.match(/^\/skill\/([^/]+)$/);
       if (req.method === "GET" && skillPageMatch) {
-        const out = renderSkillPageHtml(req, decodeURIComponent(skillPageMatch[1]));
+        const out = renderSkillPageHtml(req, safeDecodeURIComponent(skillPageMatch[1]));
         return sendHtml(res, out.status, out.html, out.cspHash);
       }
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-        return sendHtml(res, 200, renderVersionedIndexHtml());
+        return sendHtml(res, 200, renderVersionedIndexHtml(resolvePublicOrigin(req)));
       }
 
-      let relPath = decodeURIComponent(url.pathname);
+      let relPath = safeDecodeURIComponent(url.pathname);
       const filePath = path.resolve(publicDir, "." + relPath);
       if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
         res.writeHead(403);
@@ -934,7 +989,7 @@ Sitemap: ${origin}/sitemap.xml
           return res.end();
         }
         if ([".html", ".css", ".js", ".mjs", ".json"].includes(ext) && body.length >= 1024 && /\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) {
-          const gz = zlib.gzipSync(body, { level: 6 });
+          const gz = gzipCached(fileOut.etag, body).buf;
           headers["content-encoding"] = "gzip";
           headers["vary"] = "Accept-Encoding";
           headers["content-length"] = String(gz.length);
@@ -977,6 +1032,12 @@ function urlSafePathname(req) {
   return (q === -1 ? raw : raw.slice(0, q)).slice(0, 80);
 }
 
+let cronTimerHandle = null;
+export function stopScheduledCrawl() {
+  if (cronTimerHandle) clearTimeout(cronTimerHandle);
+  cronTimerHandle = null;
+}
+
 export function scheduleCrawl() {
   const next = nextCronOccurrence(config.crawlCron);
   if (!next) {
@@ -984,7 +1045,8 @@ export function scheduleCrawl() {
     return null;
   }
   const delay = Math.min(next.getTime() - Date.now(), 2 ** 31 - 1);
-  setTimeout(async () => {
+  cronTimerHandle = setTimeout(async () => {
+    cronTimerHandle = null;
     if (!crawlState.running) {
       try {
         await runPipeline();
@@ -1067,11 +1129,76 @@ export function startServer({ port = config.port, host = config.host } = {}) {
     startupSweepTimer.unref();
     const maintenanceTimer = setInterval(runMaintenanceSweep, 15 * 60 * 1000);
     maintenanceTimer.unref();
+    server.maintenanceTimers = [warmTimer, sourceScheduleTimer, initialDueTimer, startupSweepTimer, maintenanceTimer].filter(Boolean);
   });
   return server;
 }
 
 export { createOnlineBackup };
 
+export function validateProductionConfig(c = config) {
+  if (!c.isProduction) return;
+  const problems = [];
+  if (!c.adminToken || c.adminToken.length < 32) problems.push("ADMIN_TOKEN 必须设置为至少 32 字符的强随机口令");
+  if (c.allowLocalAdmin || process.env.ALLOW_LOCAL_ADMIN === "1") problems.push("生产环境禁止开启 ALLOW_LOCAL_ADMIN=1");
+  if (c.trustProxy && (!Array.isArray(c.trustedProxyCidrs) || !c.trustedProxyCidrs.length)) {
+    problems.push("TRUST_PROXY 开启时必须显式配置 TRUSTED_PROXY_CIDRS");
+  }
+  const bindHost = String(c.host || "");
+  if (!["127.0.0.1", "::1", "localhost"].includes(bindHost) && !c.publicOrigin) {
+    problems.push("监听非回环地址时必须配置 PUBLIC_ORIGIN");
+  }
+  if (c.publicOrigin) {
+    try {
+      const u = new URL(c.publicOrigin);
+      if (!["http:", "https:"].includes(u.protocol)) problems.push("PUBLIC_ORIGIN 必须是合法的 http(s) 地址");
+    } catch {
+      problems.push("PUBLIC_ORIGIN 必须是合法的 http(s) 地址");
+    }
+  }
+  if (problems.length) {
+    throw new Error("生产配置校验未通过：\n  - " + problems.join("\n  - "));
+  }
+}
+
+function registerGracefulShutdown(server) {
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logEvent("server_shutdown", { signal });
+    for (const t of server.maintenanceTimers || []) {
+      clearTimeout(t);
+      clearInterval(t);
+    }
+    stopScheduledCrawl();
+    try { cancelPipeline(); } catch {}
+    const forceTimer = setTimeout(() => process.exit(1), 8000);
+    forceTimer.unref?.();
+    try {
+      await new Promise((resolve) => {
+        const fallback = setTimeout(resolve, 4000);
+        fallback.unref?.();
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+        server.closeIdleConnections?.();
+      });
+      await flushLogsNow();
+      try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+      try { db.close(); } catch {}
+      clearTimeout(forceTimer);
+      process.exit(0);
+    } catch {
+      process.exit(1);
+    }
+  };
+  process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
+  process.on("SIGINT", () => { void shutdown("SIGINT"); });
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) startServer();
+if (isMain) {
+  validateProductionConfig();
+  const server = startServer();
+  registerGracefulShutdown(server);
+}

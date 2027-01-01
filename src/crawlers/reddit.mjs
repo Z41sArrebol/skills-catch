@@ -64,7 +64,7 @@ export async function crawlReddit(signal, onLog = () => {}, srcCtx = {}) {
     executablePath,
     headless: true,
     proxy: proxy ? { server: proxy } : undefined,
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: ["--disable-blink-features=AutomationControlled", ...(config.chromeNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : [])],
   });
 
   const onAbort = () => { browser.close().catch(() => {}); };

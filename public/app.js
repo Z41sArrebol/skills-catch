@@ -5,15 +5,55 @@ import {
 import { skillCardHtml as renderCardHtml } from "./js/render.mjs";
 import { renderDetailView, renderDetailSkeleton, renderDetailError } from "./js/detail.mjs";
 import { createReportModal } from "./js/report-modal.mjs";
-import { renderHealthAndQueue } from "./js/sources-admin.mjs";
-import { createSourceManager } from "./js/source-manager.mjs";
 import { postCardHtml } from "./js/post-card.mjs";
 
-const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSearch, {
-  catByKey, upvoted: state.upvoted, saved: state.saved, sort: state.sort,
-});
+function readStorageText(key, session = false) {
+  try {
+    return (session ? sessionStorage : localStorage).getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageText(key, value, session = false) {
+  try {
+    (session ? sessionStorage : localStorage).setItem(key, value);
+  } catch {}
+}
+
+function readStorageArray(key) {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function shouldSendAdminToken(url) {
+  const path = String(url || "").split("?")[0];
+  return path.startsWith("/api/admin/") || path === "/api/crawl" || path.startsWith("/api/crawl/")
+    || path === "/api/bootstrap" || path === "/api/health" || path === "/api/sources";
+}
+
+const HOME_TITLE = "skills.catch - 按需求查找 Agent Skills";
+const HOME_DESC = "按需求查找、核验并一键安装 Agent Skills（SKILL.md），支持 Claude Code、Codex、Cursor 等客户端。";
+
+function upsertHeadMeta(attr, key, content) {
+  let el = document.head.querySelector(`meta[${attr}="${key}"]`);
+  if (!el) {
+    el = document.createElement("meta");
+    el.setAttribute(attr, key);
+    document.head.appendChild(el);
+  }
+  el.setAttribute("content", content);
+  if (!el.hasAttribute("data-base-seo")) el.dataset.pageSeo = "1";
+}
 
   const $ = (id) => document.getElementById(id);
+  const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSearch, {
+    catByKey, upvoted: state.upvoted, saved: state.saved, sort: state.sort,
+  });
   const state = {
     view: "skills",
     category: "",
@@ -45,8 +85,8 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     adminEnabled: false,    categories: [],
     stats: { skills: 0, posts: 0, mentions: 0, byPlatform: {}, postPlatforms: {} },
     modelConfigured: false,
-    upvoted: new Set(JSON.parse(localStorage.getItem("sc_upvoted") || "[]")),
-    saved: new Set(JSON.parse(localStorage.getItem("sc_saved") || "[]")),
+    upvoted: new Set(readStorageArray("sc_upvoted")),
+    saved: new Set(readStorageArray("sc_saved")),
     postsOffset: 0,
     postsPlatform: "",
     postsLinkedOnly: true,
@@ -300,18 +340,35 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   function resetCanonical() {
-    document.title = "skills.catch";
+    document.title = HOME_TITLE;
     const link = $("canonicalLink");
     if (link) link.href = location.origin + "/";
-    document.querySelectorAll('meta[name="description"], meta[property^="og:"], script[type="application/ld+json"]').forEach((el) => {
-      if (el.closest("#view-detail")) return;
-      el.remove();
-    });
+    document.querySelectorAll('meta[name="description"], meta[property^="og:"], meta[name^="twitter:"], meta[data-page-seo="1"]').forEach((el) => el.remove());
+    document.querySelectorAll('script[type="application/ld+json"]:not([data-base-seo])').forEach((el) => el.remove());
+    const baseMetas = [
+      ["name", "description", HOME_DESC],
+      ["property", "og:type", "website"],
+      ["property", "og:site_name", "skills.catch"],
+      ["property", "og:title", HOME_TITLE],
+      ["property", "og:description", HOME_DESC],
+      ["name", "twitter:card", "summary"],
+      ["name", "twitter:title", HOME_TITLE],
+      ["name", "twitter:description", HOME_DESC],
+    ];
+    const anchor = link || null;
+    for (const [attr, key, value] of baseMetas) {
+      const el = document.createElement("meta");
+      el.setAttribute(attr, key);
+      el.setAttribute("content", value);
+      el.setAttribute("data-base-seo", "1");
+      if (anchor) anchor.before(el);
+      else document.head.appendChild(el);
+    }
   }
 
   function saveSets() {
-    localStorage.setItem("sc_upvoted", JSON.stringify([...state.upvoted]));
-    localStorage.setItem("sc_saved", JSON.stringify([...state.saved]));
+    writeStorageText("sc_upvoted", JSON.stringify([...state.upvoted]));
+    writeStorageText("sc_saved", JSON.stringify([...state.saved]));
   }
 
   function showToast(msg) {
@@ -332,8 +389,8 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   async function api(url, opts = {}) {
-    const savedToken = sessionStorage.getItem("sc_admin_token");
-    if (savedToken && String(url).startsWith("/api/")) {
+    const savedToken = readStorageText("sc_admin_token", true);
+    if (savedToken && (opts.admin === true || shouldSendAdminToken(url))) {
       opts = { ...opts, headers: { ...(opts.headers || {}), authorization: "Bearer " + savedToken } };
     }
     const res = await fetch(url, opts);
@@ -1202,9 +1259,24 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   function paintDetailData(data) {
     const s = data.skill;
     state.detailData = data;
-    document.title = `${s.name} · skills.catch`;
+    resetCanonical();
+    const fullTitle = `${s.name} · skills.catch`;
+    const desc = String(s.summary || s.repoDesc || s.name || "").slice(0, 155);
+    document.title = fullTitle;
     const link = $("canonicalLink");
     if (link) link.href = `${location.origin}/skill/${encodeURIComponent(s.id)}`;
+    const headTags = [
+      { attr: 'name="description"', key: "description", value: desc },
+      { attr: 'property="og:type"', key: "og:type", value: "website" },
+      { attr: 'property="og:title"', key: "og:title", value: fullTitle },
+      { attr: 'property="og:description"', key: "og:description", value: desc },
+      { attr: 'property="og:url"', key: "og:url", value: location.origin + "/skill/" + encodeURIComponent(s.id) },
+      { attr: 'name="twitter:title"', key: "twitter:title", value: fullTitle },
+      { attr: 'name="twitter:description"', key: "twitter:description", value: desc },
+    ];
+    for (const t of headTags) {
+      upsertHeadMeta(t.key.startsWith("og:") ? "property" : "name", t.key, t.value);
+    }
     renderDetailView($("detailPageRoot"), data, {
       clientId: state.detailClient,
       categoryLabel: catByKey(s.category).label,
@@ -1580,7 +1652,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const runbar = document.querySelector(".source-runbar");
     if (runbar) runbar.style.display = state.adminEnabled ? "" : "none";
     fillSourcesSummary(srcs, s, ov);
-    getSourceManager().render(ov);
+    getSourceManager().then((m) => m?.render(ov)).catch(() => {});
     renderSourcesPanels();
   }
 
@@ -1611,9 +1683,9 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     state.lastRunPublic = b.lastRun || null;
     state.adminBoot = b;
     paintCoverageStrip(b);
-    getSourceManager().render(state.sourceOverview);
     const lowerEl = document.querySelector("#view-sources .sources-lower");
     if (lowerEl) lowerEl.style.display = b.adminEnabled ? "" : "none";
+    getSourceManager().then((m) => m?.render(state.sourceOverview)).catch(() => {});
     if (!b.adminEnabled) return;
     fillSourcesSummary(state.sourceOverview?.sources || srcPlaceholderSources(), state.stats, state.sourceOverview);
     const runs = b.recentRuns || [];
@@ -1649,16 +1721,19 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
 
   async function renderSourcesPanels() {
     if (!state.adminEnabled) {
-      renderHealthAndQueue({
-        api, adminPost, adminEnabled: false, showToast,
-        onOpenSkill: (id) => openSkillDetail(id, { pushUrl: true }),
-        publicData: publicDataForSources(),
-      });
+      loadSourcesAdminModule()
+        .then(({ renderHealthAndQueue }) => renderHealthAndQueue({
+          api, adminPost, adminEnabled: false, showToast,
+          onOpenSkill: (id) => openSkillDetail(id, { pushUrl: true }),
+          publicData: publicDataForSources(),
+        }))
+        .catch(() => {});
       return;
     }
     if (state.sourcePanelsLoading) return state.sourcePanelsLoading;
     state.sourcePanelsLoading = (async () => {
       try {
+        const [{ renderHealthAndQueue }] = await Promise.all([loadSourcesAdminModule(), getSourceManager()]);
         await refreshBootstrap();
         if (!state.adminEnabled) return;
         const st = await api("/api/crawl/status");
@@ -1802,15 +1877,15 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
 
   async function adminPost(url, body = "{}") {
     const headers = { "content-type": "application/json" };
-    const saved = sessionStorage.getItem("sc_admin_token");
+    const saved = readStorageText("sc_admin_token", true);
     if (saved) headers.authorization = "Bearer " + saved;
     try {
-      return await api(url, { method: "POST", headers, body });
+      return await api(url, { method: "POST", headers, body, admin: true });
     } catch (e) {
       if (/无权限/.test(e.message)) {
         const token = window.prompt("需要管理口令（ADMIN_TOKEN）才能执行抓取操作，请输入：");
         if (!token) throw e;
-        sessionStorage.setItem("sc_admin_token", token.trim());
+        writeStorageText("sc_admin_token", token.trim(), true);
         await refreshBootstrap().catch(() => {});
         return adminPost(url, body);
       }
@@ -1871,10 +1946,15 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   let reportModal = null;
-  let sourceManager = null;
-  const getSourceManager = () => {
-    if (!sourceManager) {
-      sourceManager = createSourceManager({
+  let sourcesAdminModulePromise = null;
+  let sourceManagerPromise = null;
+  function loadSourcesAdminModule() {
+    if (!sourcesAdminModulePromise) sourcesAdminModulePromise = import("./js/sources-admin.mjs");
+    return sourcesAdminModulePromise;
+  }
+  function getSourceManager() {
+    if (!sourceManagerPromise) {
+      sourceManagerPromise = import("./js/source-manager.mjs").then(({ createSourceManager }) => createSourceManager({
         adminPost,
         api,
         showToast,
@@ -1883,16 +1963,19 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
           if (ov) {
             state.sourceOverview = ov;
             fillSourcesSummary(ov.sources || [], state.stats, ov);
-            sourceManager?.render(ov);
+            sourceManagerPromise?.then((m) => m?.render(ov)).catch(() => {});
             renderPostsFilterControls();
           } else {
             refreshBootstrap().then(() => { if (state.view === "sources") renderSourcesView(); }).catch(() => {});
           }
         },
+      })).catch((err) => {
+        sourceManagerPromise = null;
+        throw err;
       });
     }
-    return sourceManager;
-  };
+    return sourceManagerPromise;
+  }
 
   async function init() {
     readUrlState();

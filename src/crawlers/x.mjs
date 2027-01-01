@@ -136,7 +136,7 @@ async function discoverViaYahooJpBrowser(queries, signal, onLog) {
     executablePath,
     headless: true,
     proxy: config.proxyUrl ? { server: config.proxyUrl } : undefined,
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: ["--disable-blink-features=AutomationControlled", ...(config.chromeNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : [])],
   });
   const onAbort = () => { browser.close().catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -290,7 +290,7 @@ async function crawlXViaProfiles(signal, onLog, profiles = BASE_PROFILES.slice(0
     executablePath,
     headless: true,
     proxy: config.proxyUrl ? { server: config.proxyUrl } : undefined,
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: ["--disable-blink-features=AutomationControlled", ...(config.chromeNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : [])],
   });
   const onAbort = () => { browser.close().catch(() => {}); };
   signal?.addEventListener("abort", onAbort, { once: true });

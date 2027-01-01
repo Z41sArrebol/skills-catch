@@ -7,7 +7,7 @@ import { SCHEMA_VERSION } from "./db/schema.mjs";
 export { db, DATA_DIR, inTransaction, SCHEMA_VERSION };
 
 export {
-  bumpDataEpoch, getDataEpoch, getIndexEpoch, bumpIndexEpoch, bumpHistoryEpoch,
+  bumpDataEpoch, getDataEpoch, getVoteEpoch, getIndexEpoch, bumpIndexEpoch, bumpHistoryEpoch,
   upsertPost, getUnprocessedPosts, getAllPosts, markPostsProcessed,
   getRepoCache, setRepoCache, getSkillByRepoPath, getSkillById, upsertSkill,
   updateDuplicateOf, linkMention, getMentionsForSkill,
@@ -20,7 +20,7 @@ export {
 
 export {
   consumeLlmBudget, reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, consumeDailyQuota, releaseDailyQuota, consumeRateLimitBucket, applyRateLimitBucketDelta,
-  markStaleReceipts, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput,
+  markStaleReceipts, peekReceipt, reserveReceipt, releaseReceiptHold, settleReceiptDispatch, rejectReceiptOutput,
 } from "./db/receipts.mjs";
 
 export {

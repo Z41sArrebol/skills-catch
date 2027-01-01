@@ -1,0 +1,15 @@
+node_modules
+data
+logs
+shots
+.git
+.github
+.sbom
+.env
+.env.*
+!.env.example
+*.log
+*.bak*
+test
+evals
+.gitignore

@@ -6,13 +6,29 @@ import { ROOT } from "./env.mjs";
 const publicDir = path.join(ROOT, "public");
 let versionCache = { hash: "", version: "" };
 
+function assetFilesFingerprint() {
+  const jsDir = path.join(publicDir, "js");
+  const names = [
+    "index.html", "style.css", "fonts.css", "icons-data.js", "app.js",
+    ...fs.readdirSync(jsDir).filter((f) => f.endsWith(".mjs")).map((f) => `js/${f}`),
+  ].sort();
+  let fp = "";
+  for (const rel of names) {
+    try {
+      const st = fs.statSync(path.join(publicDir, rel));
+      fp += `${rel}:${st.size}:${st.mtimeMs}\0`;
+    } catch {
+      fp += `${rel}:missing\0`;
+    }
+  }
+  return { fp, names };
+}
+
 // One shared version across the whole frontend module graph: any edit to HTML, CSS or any
 // JS/MJS module bumps every asset URL together, so parent and child modules can never mix.
 export function currentAssetVersion() {
-  const files = [
-    "index.html", "style.css", "fonts.css", "icons-data.js", "app.js",
-    ...fs.readdirSync(path.join(publicDir, "js")).filter((f) => f.endsWith(".mjs")).map((f) => `js/${f}`),
-  ].sort();
+  const { fp, names: files } = assetFilesFingerprint();
+  if (versionCache.fingerprint === fp) return versionCache.version;
   const sha = crypto.createHash("sha256");
   for (const rel of files) {
     try {
@@ -23,31 +39,39 @@ export function currentAssetVersion() {
   }
   const hash = sha.digest("hex");
   if (versionCache.hash !== hash) {
-    versionCache = { hash, version: hash.slice(0, 12) };
+    versionCache = { hash, version: hash.slice(0, 12), fingerprint: fp };
+  } else {
+    versionCache.fingerprint = fp;
   }
   return versionCache.version;
 }
 
 function versionImports(source, version) {
   return source.replace(
-    /((?:import|export)\s+(?:[^"';]*?\s+from\s+)?|import\s*\(\s*)(["'])(\.[^"']+)\2/g,
-    (full, prefix, quote, specifier) => {
+    /(^|[\n;=({][ \t]*)((?:import|export)\s+(?:[^"'`;]*?\s+from\s+)?|import\s*\(\s*)(["'])(\.[^"']+)\3/gm,
+    (full, sep, clause, quote, specifier) => {
       const clean = specifier.split("?")[0];
-      return `${prefix}${quote}${clean}?v=${version}${quote}`;
+      return `${sep}${clause}${quote}${clean}?v=${version}${quote}`;
     }
   );
 }
 
-export function renderVersionedIndexHtml() {
+export function renderVersionedIndexHtml(publicOrigin = "") {
   const version = currentAssetVersion();
   const raw = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");
-  return raw.replace(/(\s(?:href|src)=")(\/(?:style\.css|app\.js|icons-data\.js|fonts\.css))(?:\?v=[^"]*)?"/g, `$1$2?v=${version}"`);
+  return raw
+    .replace(/(\s(?:href|src)=")(\/(?:style\.css|app\.js|icons-data\.js|fonts\.css))(?:\?v=[^"]*)?"/g, `$1$2?v=${version}"`)
+    .replaceAll("__PUBLIC_ORIGIN__", String(publicOrigin || "http://127.0.0.1:5190").replace(/\/+$/, ""));
 }
 
 const CODE_MIME = {
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 export function readVersionedPublicFile(filePath, url, reqHeaders = {}) {

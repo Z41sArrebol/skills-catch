@@ -235,7 +235,7 @@ function parseHostPort(rawHost, defaultProto = "http:") {
 }
 
 export function isAllowedHostHeader(req) {
-  const parsed = parseHostPort(req.headers.host);
+  const parsed = parseHostPort(req.headers.host, resolveRequestProtocol(req));
   if (!parsed) return false;
   const allowed = allowedCanonicalHosts();
   // Always allow direct loopback probes (local uptime monitors / health checks);

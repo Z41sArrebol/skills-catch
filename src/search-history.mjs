@@ -126,17 +126,17 @@ function computeUserStatus(distinctActors, verifiedSignals, trustScore) {
   return "corroborated";
 }
 
-export async function recordSearchHistory(rawQuery, items = [], { ipHash = "", structure = null } = {}) {
+export async function recordSearchHistory(rawQuery, items = [], { ipHash = "", actorId = "", structure = null } = {}) {
   if (!config.searchHistoryEnabled) return null;
   const check = assessHistoryEligibility(rawQuery);
   if (!check.ok) return null;
-  if (!consumeDailyQuota("sh_write", String(ipHash || "local"), 40)) return null;
+  const actor = actorHashOf(actorId || ipHash || "anonymous");
+  if (!consumeDailyQuota("sh_write", actor, 40)) return null;
 
   const norm = normalizeHistoryQuery(rawQuery);
   const s = structure || parseQueryStructure(norm);
   const sig = buildIntentSignature(norm, s);
   const now = Date.now();
-  const actor = actorHashOf(ipHash || "anonymous");
   const organic = (items || []).filter((it) =>
     it?.id && !it.fromHistory && it.riskLevel !== "high" && !(it.unmetConstraints || []).length
       && (it.matchStrength !== "weak") && (it.scores?.relevance || 0) >= 55
@@ -188,7 +188,7 @@ export async function recordSearchHistory(rawQuery, items = [], { ipHash = "", s
   return historyId;
 }
 
-export function recordHistoryFeedback(rawQuery, skillId, eventKind, { ipHash = "" } = {}) {
+export function recordHistoryFeedback(rawQuery, skillId, eventKind, { ipHash = "", prevIpHash = "", actorId = "" } = {}) {
   if (!config.searchHistoryEnabled || !rawQuery || !skillId) return false;
   const norm = normalizeHistoryQuery(rawQuery);
   if (norm.length < 2 || norm.length > 120) return false;
@@ -198,7 +198,8 @@ export function recordHistoryFeedback(rawQuery, skillId, eventKind, { ipHash = "
   const now = Date.now();
   let changed = false;
   let promoted = false;
-  const actor = ipHash ? actorHashOf(ipHash) : "";
+  const actor = (actorId || ipHash) ? actorHashOf(actorId || ipHash) : "";
+  const evHashes = [String(ipHash || ""), String(prevIpHash || ipHash || "")];
   inTransaction(() => {
     const rows = db.prepare("SELECT * FROM search_history WHERE norm_query = ? AND status != 'rejected' ORDER BY last_used_at DESC LIMIT 3").all(norm);
     for (const row of rows) {
@@ -212,7 +213,7 @@ export function recordHistoryFeedback(rawQuery, skillId, eventKind, { ipHash = "
         SELECT COUNT(*) AS c FROM skill_events WHERE skill_id = ? AND verified = 1 AND ip_hash IN (?, ?)
         AND event = ?
         AND created_at >= ?
-      `).get(String(skillId), String(ipHash), String(ipHash), eventKind, now - 3600_000).c : 0;
+      `).get(String(skillId), evHashes[0], evHashes[1], eventKind, now - 3600_000).c : 0;
       if (!verifiedCnt) continue;
       let fb = {};
       try { fb = JSON.parse(row.skill_feedback || "{}"); } catch {}

@@ -25,6 +25,7 @@
 
 - **正文区块索引**：`SKILL.md` 按标题提取为 `overview`、`usage`、`io`、`deps`、`security`、`rest` 六类区块，超长段保留头尾（头 70% + 尾 30% 以保留末尾安装命令与限制条件），与 `name`、`tags`、`needs`、`summary` 一起进入概念向量与加权 BM25。摘要只影响排序权重，原始正文承担核心召回。
 - **格式证据防误判**：只有明确否定格式能力的表述（如「不支持 PDF」「does not support xlsx」）才抑制该格式证据，避免普通警告句中的 `never` 或 `whenever` 误伤格式支持。
+- **技能列表全量 SQL 排序**：列表查询不在 SQL 中预截断 Top N 再排序，而是通过 SQLite 自定义打分函数在 SQL 层对全部符合条件的技能排序并只分页返回一页（卡片所需的信任标签用正文长度与安装静态检查计算，不回传完整 `skill_md` 正文）；投票单独递增 `vote_epoch` 使搜索排序缓存失效，不触发 `index_epoch` 的全库文本索引与向量重算。
 - **过滤前置与全量分页**：`category`、`platform`、`runtime`、`minStars`、`minScore`、`safeDeps` 与关键字在候选截断前参与全量召回过滤，`minScore` 在所有排序方式下统一约束综合分。结果池为全量相关匹配池（不把无关噪声凑数进 `total`；匹配不足时才在候选列表有限补充带「弱相关」标记的参考项）。
 - **格式方向硬约束与任务分层**：解析「从 X 提取 / 转成 Y / 识别成 / 导出为」等方向（含 `x-to-y` 命名、`--convert-to` 参数、TTS/ASR 与网页 PPT 转 `pptx` 特例），结合正文 `inputFormats` / `outputFormats` / `convPairs` 与 I/O 区块证据判定候选能力，输出三档互斥标签：`直接解决`（命中源→目标转换对且无硬约束缺口）、`部分满足`（能读源格式或能写目标格式，明确列出「缺 Word 导出」「缺 OCR 文字识别」等未满足项）与 `相关参考`（方向相反、缺核心识别能力或弱相关，默认收起，点击「查看相关参考」才展开）。默认主列表不混入 `相关参考`，「没有直接解决方案」时显示 0 主结果与可展开的参考入口。
 - **能力缺口与领域消歧**：对「识别 / 辨认 / 识曲」类需求校验识别动作证据（无识别能力的扒谱、分轨工具不再冒充歌曲识别，不进参考池）；区分语音转写（ASR）与文本转语音（TTS），纯转写工具不会出现在 TTS 查询中；OCR 图片文字提取查询要求 OCR 概念证据；语义向量弱匹配但无词面/概念支撑的候选自动归入参考层。
@@ -40,7 +41,7 @@
 - **本地向量召回**：使用 `@huggingface/transformers` 在进程内运行 `Xenova/bge-small-zh-v1.5`（量化 ONNX，约 23MB），对技能名称、摘要、适用场景与标签编码为 512 维向量，与 BM25/概念词法召回融合。全程离线运行，不调用任何外部模型 API，不消耗 API Token。模型文件通过 `npm run model:fetch` 从镜像站拉取并逐文件校验 SHA-256；未下载模型或设置 `SEMANTIC_SEARCH_ENABLED=0` 时自动退回纯词法检索。
 - **搜索经验复用**：用户搜索的自然语言需求会提取意图签名（输入/输出格式方向、动作、排除项、硬约束）并保存向量与命中的有机结果（不含历史加成项，避免回声室自我强化）。后续出现语义相近且意图签名兼容的需求时，复用历史验证过的候选，并在卡片上标明经验来源。
 - **预置种子案例**：内置一组人工核对的需求案例（如「学习新技术」「帮我做一个艺术作品」「把 PDF 里的表格提取成 Excel」），启动后按 `repo + name` 映射到库内真实存在且低风险的技能（不写死哈希 ID），与向量召回共同解决短查询、宽泛需求词法召回不足的问题。
-- **防投毒门控**：搜索词入库前过滤提示词注入、密钥、URL、乱码，仅记录非历史复用、无未满足约束且相关度 ≥55 的有机结果；单 IP 写入的案例隔离为 `pending`，不参与他人结果复用，至少 2 个不同 IP 搜索一致（或叠加跨用户已验签的安装复制反馈）才提升为可复用状态。用户流量永不写入 `origin = 'seed'` 种子行（同名查询保持种子干净隔离）；历史复用按原条目相关度设上限加成且只增不减。行为反馈按「用户 × 技能」去重计权，单人反复点击不会自抬信任分。复用时逐条对照实时数据库复核下架、风险等级、来源可用性以及格式方向/排除项等硬约束；`pending` 案例 30 天未获印证自动清理，定时任务定期修剪历史表。
+- **防投毒门控**：搜索词入库前过滤提示词注入、密钥、URL、乱码，仅记录非历史复用、无未满足约束且相关度 ≥55 的有机结果；单用户写入的案例隔离为 `pending`，不参与他人结果复用，至少 2 个不同稳定网段身份（IPv4 精确地址或 IPv6 `/64` 的稳定 HMAC，跨日轮换不重复计数）搜索一致（或叠加跨用户已验签的安装复制反馈）才提升为可复用状态。用户流量永不写入 `origin = 'seed'` 种子行（同名查询保持种子干净隔离）；历史复用按原条目相关度设上限加成且只增不减。行为反馈按「用户 × 技能」去重计权，单人反复点击不会自抬信任分。复用时逐条对照实时数据库复核下架、风险等级、来源可用性以及格式方向/排除项等硬约束；`pending` 案例 30 天未获印证自动清理，定时任务定期修剪历史表。
 
 ## 能力证据边界
 
@@ -58,7 +59,7 @@
 
 ## 上线安全、审计与运维
 
-- **管理权限**：生产必须设置 `ADMIN_TOKEN`（`Authorization: Bearer`），并设 `ALLOW_LOCAL_ADMIN=0`、`TRUST_PROXY=1`、`PUBLIC_ORIGIN`。未设口令时的隐式本机管理员仅限非生产、`TRUST_PROXY=0`、`ALLOW_LOCAL_ADMIN=1`、回环直连且不含任何 `X-Forwarded-*` / `Forwarded` 头的请求，反代链路下不会被误判为本机管理员。
+- **管理权限与启动校验**：生产必须设置至少 32 字符的 `ADMIN_TOKEN`（`Authorization: Bearer`），并设 `ALLOW_LOCAL_ADMIN=0`、`TRUST_PROXY=1`、`PUBLIC_ORIGIN`。`NODE_ENV=production` 下启动会执行 fail-fast 检查：缺少 32 位以上 `ADMIN_TOKEN`、开启 `ALLOW_LOCAL_ADMIN=1`、`TRUST_PROXY=1` 但 `TRUSTED_PROXY_CIDRS` 为空，或监听非回环地址却未配置 `PUBLIC_ORIGIN` 时直接拒绝启动。前端只在管理接口与需要管理员详情的接口（`/api/admin/*`、`/api/crawl*`、`/api/bootstrap`、`/api/health`、`/api/sources`）附带口令，不随公开列表/搜索请求发送。收到 `SIGTERM`/`SIGINT` 时先停止定时器与抓取、停止接收新连接并取消在途空闲连接，再刷新日志、执行 `wal_checkpoint(TRUNCATE)` 后关闭数据库退出。未设口令时的隐式本机管理员仅限非生产、`TRUST_PROXY=0`、`ALLOW_LOCAL_ADMIN=1`、回环直连且不含任何 `X-Forwarded-*` / `Forwarded` 头的请求，反代链路下不会被误判为本机管理员。
 - **公开接口最小化与只读**：`/api/bootstrap` 与 `/api/sources` 对匿名访客只返回公开统计、调度时间与来源状态摘要；`/api/health` 只返回轻量存活状态（`{ ok, status }`），匿名 `/api/crawl/status` 只返回 `running`/`stage`/`stageLabel`；预算、队列、漏斗、审计、批次日志与告警详情仅对管理员开放。状态回填、验证状态刷新、索引预热与清理均在后台维护任务中执行，不在公开 GET 请求路径上写库。
 - **反作弊与排序门控**：客户端事件携带 `eventId` 去重；只有带 15 分钟签名令牌（绑定 IP 网段组（IPv6 `/64`、IPv4 精确地址）、Skill 与动作 scope）且同 IP 同技能同事件每日 ≤4 次的事件才写入 `verified=1` 口径，超出上限的事件仅作 `verified=0` 统计。排序的行为加权只取正向复制转化率（上限 +2 分且要求最低曝光样本），投票、工单负反馈（`install_fail`/`report_broken`）与 `install_success` 只作统计，绝不加减搜索排序分，防止代理池恶意点踩或刷工单压低竞品。安装成功反馈作为已归档工单（`install_ok`/`resolved`）持久化，不进入待办队列也不改变验证状态。投票与举报使用按月轮换的 IP HMAC（跨月查询兼容上月）。举报需累计 ≥3 个权重（管理员受理 `triaged` 计 3，普通 `open` 计 1）才进入 `needs_review`，纠错工单不计入失效。所有排序模式（含 AI 重排、星数、时间）均将高风险/待复核/已失效项整体后置；社交分限制单作者与单平台集中度。
 - **风险分级口径**：规则扫描命中本地高危项、或第三方平台有 ≥2 家给出 critical 判为 `high`；单家第三方 critical、依赖较多或中等风险项判为 `caution`。
@@ -66,7 +67,7 @@
 - **管理审计与核验限额**：管理员工单操作（含旧/新状态）、下架与认领处理、抓取启停、核验触发与完成均写入 `admin_audit` 表。在线核验有冷却期（默认 10 分钟）、每日次数（默认 6 次）与文件复制实测次数上限（默认 180 次）。
 - **安装文件复制实测边界**：安装验证先从 GitHub 归档下载（压缩包上限 30MB）并用自研解压器做路径穿越/符号链接/单文件（16MB）与解压总量（100MB、1 万个文件）校验，再在**无 API Key 环境变量、V8 堆上限 256MB、子进程内阻断出站网络的隔离子进程**中运行官方 `skills` CLI 的本地目录 `copy` 模式并核对 `SKILL.md` 落盘，超时或中止强制清理整棵进程树。该结果**只证明文件复制流程通过，不代表仓库脚本、外部依赖与代码安全审计通过**。告警对 GitHub 429 按增量去抖，并对 15 分钟窗口内 5xx 突增告警。
 - **日志、监控与备份**：结构化日志异步批量写入并脱敏（剔除 Key、Authorization、提示词与正文），每个请求带 `x-request-id`。后台每 15 分钟检查磁盘可用空间、RSS 内存、Kimi 预算使用率、GitHub 限流、来源连续失败与任务积压并产出告警。支持 SQLite 在线备份（`backup()` API）并自动恢复到临时库执行 `PRAGMA quick_check` 校验、滚动保留最近 5 份。
-- **反代与部署示例**：`deploy/nginx.conf.example` 与 `deploy/Caddyfile.example` 提供限流、超时、请求体上限、管理接口 IP 白名单与 sitemap 边缘缓存示例。生产环境关闭 `7890/7897` 本地代理端口自动探测，也不读取本机 `git credential`。生产进程建议使用独立低权限用户运行，仅数据目录可写。
+- **反代与部署示例**：`deploy/nginx.conf.example`（精确匹配 `= /api/search`、仅 `/api/crawl` 与 `/api/crawl/stop` 进管理白名单、`proxy_cache_path` sitemap 缓存）与 `deploy/Caddyfile.example` 提供边缘限流与超时示例；`Dockerfile` / `.dockerignore` 与 `deploy/skills-catch.service.example` 提供容器与 systemd 模板（均只提供配置模板，部署需自行传生产环境变量）。生产环境关闭 `7890/7897` 本地代理端口自动探测，也不读取本机 `git credential`。
 
 ## 调度与生命周期
 
@@ -90,6 +91,7 @@
 | `devto` | dev.to | 官方 Articles API + 文章详情正文解析 | `hot_signal` | 720 分钟 |
 | `juejin` | 掘金 | 掘金公开搜索接口 + 文章详情页解析 | `hot_signal` | 720 分钟 |
 
+- **上游解析空跑告警**：`source_health` 记录 `parse_empty_runs`（HTTP 成功但解析结果为 0 条的连续轮数），连续 ≥3 次时在维护巡检中产生 `source_parse_empty:<source>` 告警，用于及时发现上游页面结构改版。
 - **信源角色分层**：借鉴 AIHOT 的一手与信号源分层，`participation = editorial` 的信源作为推荐证据主体；`participation = hot_signal`（如 dev.to、掘金或自行添加的转载/聚合源）正常走提炼入库，但仅作热度与交叉佐证信号，其关联在社区推荐与近期热度权重中按折扣计入（权重 0.25）。确定性零 Token 提炼仅用于 `deterministicSourceKeys` 指定的源（默认仅 `anthropic` 官方文档，按正文精准匹配 GitHub 仓库与子技能路径直接建立关联）。管理员可在信源管理页修改角色。
 - **自适应独立调度**：内置调度器每分钟巡检 `source_health.next_run_at` 到期的启用信源（每轮最多 4 个），通过 `runSourceBatch` 做轻量采集（只抓源与更新健康度、游标 `cursor_json` 水位线和 `next_run_at`，不立即消耗 Kimi 额度；`SOURCE_AUTO_SCHEDULE=0` 可关闭）。空跑 ≥2 次或极低产（`perDay <= 0.1`）自动拉长间隔，连续失败 ≥2 次按 1.5 倍退避（封顶各源 `maxMinutes`）。手动点「抓一次」会执行 `runSourceBatch` 并立即联动一次增量提炼（`runPipeline({ skipCrawl: true })`）。
 - **子技能精准追踪与证据收敛**：子技能推荐线索按子路径持久化在仓库任务的 `meta.subMentions` 中，后续新发现子技能 hint 可重开已完成任务做精准补抓，安装命令 `--skill <name>` 解析为对应 `subPath`。推荐关系拆为两张表——`mentions` 只存**点名推荐具体技能**（帖子给出具体子路径 URL、`--skill` 参数、`repo@skill` 或推荐根目录 `SKILL.md`），`repo_mentions` 存**推荐整个仓库**（帖子只贴 `owner/repo` 根链接且未点名具体子技能）。`reconcileAllMentionEvidence`（支持按 `scopePostIds` / `scopeRepos` 局部收敛）在发布与定时维护中统一清理越界关联、防串号与超量扩散。`issues` / `pull` / `releases` 等非仓库推荐链接不计入仓库出处，bot 账号一律过滤。
@@ -147,7 +149,7 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `PORT` / `HOST` | `5190` / `127.0.0.1` | 监听地址，反代部署保持监听 127.0.0.1 |
 | `PUBLIC_ORIGIN` / `ALLOWED_HOSTS` | 空 | 站点正式 Origin（用于 canonical/sitemap/Host 校验）与额外允许 Host |
 | `TRUST_PROXY` / `TRUSTED_PROXY_CIDRS` | `0` / `127.0.0.1/32,::1/128` | 反代时设 `TRUST_PROXY=1`，只填真实反代来源网段 |
-| `ADMIN_TOKEN` / `ALLOW_LOCAL_ADMIN` | 空 / `0` | 管理口令（生产必填）与隐式本机管理员开关（仅非生产可用） |
+| `ADMIN_TOKEN` / `ALLOW_LOCAL_ADMIN` | 空 / `0` | 管理口令（生产必填且 ≥32 字符）与隐式本机管理员开关（仅非生产可用） |
 | `SEARCH_DAILY_PER_IP` | `8` | 单 IP 每日 AI 深度检索实际模型调用次数上限 |
 | `SEARCH_LLM_DAILY_BUDGET` / `CRAWL_LLM_DAILY_BUDGET` | `300` / `6000` | 搜索/抓取通道每日 HTTP 尝试预算 |
 | `LLM_GLOBAL_DAILY_HTTP_BUDGET` / `LLM_GLOBAL_DAILY_TOKEN_BUDGET` | `1500` / `8000000` | 全局共享每日 HTTP 尝试与 Token 预算上限 |
@@ -159,6 +161,7 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `BACKUP_ENABLED` / `BACKUP_INTERVAL_MS` | `1` / `86400000` | 自动在线备份开关与间隔（毫秒），备份写入数据目录 `backups/` |
 | `SKILLS_CATCH_DATA_DIR` | `./data` | SQLite 数据目录、备份目录与安全盐文件目录 |
 | `SEMANTIC_SEARCH_ENABLED` | `1` | 本地 ONNX 向量召回开关（设 `0` 关闭，退回纯词法检索） |
+| `CHROME_NO_SANDBOX` | `0` | 仅容器内 Chromium 沙箱无法启动时设为 `1`，自动附加 `--no-sandbox --disable-dev-shm-usage` |
 | `SEMANTIC_MODEL_ID` / `SEMANTIC_MODEL_PATH` | `Xenova/bge-small-zh-v1.5` / 空 | 向量模型 ID 与模型根目录覆盖（默认读 `<数据目录>/models/`） |
 | `SEMANTIC_ALLOW_DOWNLOAD` / `SEMANTIC_REMOTE_HOST` | `0` / `https://hf-mirror.com` | 运行时缺文件是否允许在线拉取（默认关，推荐先用 `npm run model:fetch` 预下载） |
 | `SEARCH_HISTORY_ENABLED` | `1` | 搜索历史经验库开关（设 `0` 关闭历史记录与经验复用） |

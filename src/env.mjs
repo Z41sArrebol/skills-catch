@@ -54,6 +54,7 @@ export const config = {
   githubToken: process.env.GITHUB_TOKEN || "",
   proxyUrl: process.env.PROXY_URL || "",
   chromePath: process.env.CHROME_PATH || "",
+  chromeNoSandbox: process.env.CHROME_NO_SANDBOX === "1",
   redlibBaseUrl: (process.env.REDLIB_BASE_URL || "https://redlib.tiekoetter.com").replace(/\/+$/, ""),
   crawlCron: process.env.CRAWL_CRON || "20 3 * * *",
   serverRequestTimeoutMs: Number(process.env.SERVER_REQUEST_TIMEOUT_MS || 45000),

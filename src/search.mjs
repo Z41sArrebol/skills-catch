@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import db, {
   rowToSkill, getSkillSocialMetrics, getVotesMap, getCachedSearch, setCachedSearch,
-  getIndexEpoch, loadSkillIndexCache, saveSkillIndexCache, listSkillsForSearch,
+  getIndexEpoch, getVoteEpoch, loadSkillIndexCache, saveSkillIndexCache, listSkillsForSearch,
 } from "./db.mjs";
 import { chatJson, getLaneCircuitState } from "./kimi.mjs";
 import { cleanUntrustedText, wrapUntrustedPayload, checkDailySearchQuota } from "./security.mjs";
@@ -403,12 +403,13 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
     return { verification: labelMap[state] || { label: "正文可读", state, tone: "muted" }, installVerified: !!row.install_verified_at && row.install_last_status !== "failed" };
   };
   const capsOf = (row) => {
-    const sharedCaps = capsCache.epoch === getIndexEpoch() ? capsCache.map.get(row.id) : null;
-    if (sharedCaps) return sharedCaps;
+    if (capsCache.epoch !== getIndexEpoch()) capsCache = { epoch: getIndexEpoch(), map: new Map() };
+    const sharedCaps = row.capabilities_json ? capsCache.map.get(row.id) : null;
+    if (sharedCaps?.v === CAPABILITIES_VERSION) return sharedCaps;
     if (!capsMemo.has(row.id)) {
-      try { capsMemo.set(row.id, row.capabilities_json ? JSON.parse(row.capabilities_json) : computeCapabilities(row)); }
-      catch { capsMemo.set(row.id, computeCapabilities(row)); }
-      if (capsCache.epoch === getIndexEpoch() && capsCache.map.size < 6000) capsCache.map.set(row.id, capsMemo.get(row.id));
+      const val = computeCapabilities(row);
+      capsMemo.set(row.id, val);
+      if (row.capabilities_json && val?.v === CAPABILITIES_VERSION && capsCache.map.size < 6000) capsCache.map.set(row.id, val);
     }
     return capsMemo.get(row.id);
   };
@@ -787,8 +788,9 @@ export async function naturalSearch(query, options = {}) {
   const behaviorBoosts = getBehaviorBoosts();
   const epoch = getIndexEpoch();
   const historyEpoch = getHistoryEpoch();
+  const voteEpoch = getVoteEpoch();
   const hashKey = (modeName) => crypto.createHash("sha1")
-    .update(`${normalizeQuery(q)}|${modeName}|${JSON.stringify(filters)}|${config.kimiBaseUrl}|${config.kimiModel}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}|${signals ? "sem1" : "sem0"}`)
+    .update(`${normalizeQuery(q)}|${modeName}|${JSON.stringify(filters)}|${config.kimiBaseUrl}|${config.kimiModel}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}|${voteEpoch}|${signals ? "sem1" : "sem0"}`)
     .digest("hex");
   let cacheKey = hashKey(useLlm ? "llm" : "local");
   if (!options.skipCache) {
@@ -1007,8 +1009,9 @@ export async function runLocalViewSearch(query, params = {}, { skipCache = false
   const signals = await prepareSearchSignals(q, { filters, awaitIndex: true, skipCache, allRows, maxWaitMs: Number(params.maxVectorWaitMs ?? 1200) }).catch(() => null);
   const epoch = getIndexEpoch();
   const historyEpoch = getHistoryEpoch();
+  const voteEpoch = getVoteEpoch();
   const cacheKey = crypto.createHash("sha1")
-    .update(`localview-v3|${normalizeQuery(q)}|${JSON.stringify(filters)}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}`)
+    .update(`localview-v3|${normalizeQuery(q)}|${JSON.stringify(filters)}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}|${voteEpoch}`)
     .digest("hex");
   if (!skipCache) {
     const cached = getCachedSearch(cacheKey);

@@ -5,7 +5,8 @@ import { computeQualityScore, computeTrustScore, computeSocialScore, computeMain
 import { extractCapabilities, extractReferencedAssets, redactPersonalInfo, redactDeep, CAPABILITIES_VERSION } from "../capabilities.mjs";
 import {
   computeVerificationState, buildFieldEvidence, extractIoExample,
-  buildCanonicalInstallCmd, extractOriginalInstallCommand, VERIFICATION_STATES,
+  buildCanonicalInstallCmd, extractOriginalInstallCommand, VERIFICATION_STATES, STALE_DAYS,
+  checkInstallCommandStatic,
 } from "../trust-model.mjs";
 import { summarizeRiskScan, normalizeStoredRiskScan, RISK_LEVEL_META, RISK_SCAN_VERSION } from "../risk-scan.mjs";
 import { tweetCreatedAt } from "../crawlers/common.mjs";
@@ -28,6 +29,17 @@ export function bumpDataEpoch() {
 
 export function getDataEpoch() {
   return Number(db.prepare("SELECT value FROM meta_kv WHERE key = 'list_epoch'").get()?.value || 0);
+}
+
+export function getVoteEpoch() {
+  return Number(db.prepare("SELECT value FROM meta_kv WHERE key = 'vote_epoch'").get()?.value || 0);
+}
+
+function bumpVoteEpoch() {
+  db.prepare(`
+    INSERT INTO meta_kv (key, value) VALUES ('vote_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+  `).run();
 }
 
 export function getIndexEpoch() {
@@ -328,35 +340,42 @@ export function addVote(skillId, kind, delta) {
     INSERT INTO votes (skill_id, kind, count) VALUES (?, ?, MAX(0, ?))
     ON CONFLICT(skill_id, kind) DO UPDATE SET count = MAX(0, count + ?)
   `).run(skillId, kind, Math.max(0, delta), delta);
+  votesMapCache = { at: 0, map: null };
   bumpDataEpoch();
+  bumpVoteEpoch();
   return db.prepare("SELECT count FROM votes WHERE skill_id = ? AND kind = ?").get(skillId, kind)?.count || 0;
 }
 
+let votesMapCache = { at: 0, map: null };
 export function getVotesMap() {
+  if (votesMapCache.map && Date.now() - votesMapCache.at < 2000) return votesMapCache.map;
   const map = {};
   for (const r of db.prepare("SELECT skill_id, kind, count FROM votes").all()) {
     map[r.skill_id] = map[r.skill_id] || { up: 0, save: 0 };
     map[r.skill_id][r.kind] = r.count;
   }
+  votesMapCache = { at: Date.now(), map };
   return map;
 }
 
 export function toggleVote(skillId, kind, ipHash) {
-  const hashes = (Array.isArray(ipHash) ? ipHash : [ipHash]).filter(Boolean);
-  const placeholders = hashes.map(() => "?").join(",");
-  const exists = hashes.length
-    ? db.prepare("SELECT 1 AS x FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ? LIMIT 1").get(...hashes, skillId, kind)
-    : null;
-  const delta = exists ? -1 : 1;
-  const now = new Date().toISOString();
-  if (exists) {
-    db.prepare("DELETE FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ?").run(...hashes, skillId, kind);
-  } else if (hashes.length) {
-    db.prepare("INSERT OR IGNORE INTO vote_records (ip_hash, skill_id, kind, created_at) VALUES (?, ?, ?, ?)").run(hashes[0], skillId, kind, now);
-  }
-  const count = addVote(skillId, kind, delta);
-  bumpIndexEpoch();
-  return { active: !exists, count };
+  return inTransaction(() => {
+    const hashes = (Array.isArray(ipHash) ? ipHash : [ipHash]).filter(Boolean);
+    const placeholders = hashes.map(() => "?").join(",");
+    const exists = hashes.length
+      ? db.prepare("SELECT 1 AS x FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ? LIMIT 1").get(...hashes, skillId, kind)
+      : null;
+    const delta = exists ? -1 : 1;
+    const now = new Date().toISOString();
+    if (exists) {
+      db.prepare("DELETE FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ?").run(...hashes, skillId, kind);
+    } else if (hashes.length) {
+      db.prepare("INSERT OR IGNORE INTO vote_records (ip_hash, skill_id, kind, created_at) VALUES (?, ?, ?, ?)").run(hashes[0], skillId, kind, now);
+    }
+    // Votes only affect list/search scoring, never skill_index profiles or semantic vectors.
+    const count = addVote(skillId, kind, delta);
+    return { active: !exists, count };
+  });
 }
 
 export function getUserVotes(ipHash) {
@@ -372,7 +391,7 @@ export function getUserVotes(ipHash) {
 }
 
 export function getStats() {
-  const skillCount = db.prepare("SELECT COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL").get().c;
+  const skillCount = db.prepare(`SELECT COUNT(*) AS c FROM skills s WHERE ${PUBLIC_SKILL_WHERE}`).get().c;
   const postCount = db.prepare("SELECT COUNT(*) AS c FROM posts").get().c;
   const mentionCount = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c
     + db.prepare("SELECT COUNT(*) AS c FROM repo_mentions").get().c;
@@ -422,7 +441,17 @@ export function invalidateSkillCaches() {
   listCache = { key: "", at: 0, payload: null };
 }
 
-const SKILL_LIST_COLUMNS = "id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, updated_at, capabilities_json, md_quality, availability, last_verified_at, verification_state, repo_verified_at, install_verified_at, install_last_status, install_last_message, install_origin, risk_level, risk_json, license_spdx, repo_archived, takedown_status, claim_status";
+const PUBLIC_SKILL_WHERE = "s.duplicate_of IS NULL AND s.availability NOT IN ('deleted', 'repo_missing') AND COALESCE(s.takedown_status, 'none') != 'removed'";
+const SKILL_LIST_COLUMNS = "s.id, s.repo, s.path, s.name, s.summary, s.category, s.tags, s.needs, s.install_cmd, s.clients, s.deps, s.security, s.runtime, s.stars, s.repo_desc, s.pushed_at, s.discovery, s.updated_at, s.capabilities_json, s.md_quality, s.availability, s.last_verified_at, s.verification_state, s.repo_verified_at, s.install_verified_at, s.install_last_status, s.install_origin, s.risk_level, s.license_spdx, s.repo_archived, s.takedown_status, COALESCE(LENGTH(s.skill_md), 0) AS skill_md_len";
+
+function listTrustFields(r, openCounts) {
+  const stateRow = { ...r, skill_md: (r.skill_md_len || 0) >= 120 ? "x".repeat(120) : "" };
+  const base = lightTrustFields(stateRow, openCounts);
+  base.installOrigin = r.install_origin || base.installOrigin;
+  base.installOriginLabel = { original: "原文提取", generated: "规则模板生成", none: "未提供" }[base.installOrigin] || base.installOriginLabel;
+  base.installChecked = checkInstallCommandStatic(r.install_cmd || "", r.repo, r.path, "").ok;
+  return base;
+}
 
 export function getOpenReportCountsMap() {
   const map = new Map();
@@ -514,6 +543,19 @@ export function lightTrustFields(row, openCounts) {
   };
 }
 
+const listScoringCtx = { social: new Map(), votes: {}, openCounts: null, version: 0 };
+db.function("sc_list_base", (id, stars, path, pushedAt, quality) => {
+  const m = listScoringCtx.social.get(id) || {};
+  const vUp = listScoringCtx.votes[id]?.up || 0;
+  const trust = computeTrustScore(stars, path || "");
+  const social = computeSocialScore({ ...m, votesUp: vUp });
+  const maintain = computeMaintainScore(pushedAt || "");
+  const q = quality || 0;
+  return Math.round(trust * 0.25 + social * 0.35 + maintain * 0.2 + q * 0.2);
+});
+db.function("sc_list_mentions", (id) => listScoringCtx.social.get(id)?.mentionsCount || 0);
+db.function("sc_list_votes", (id) => listScoringCtx.votes[id]?.up || 0);
+
 export function querySkillList(params = {}) {
   const category = String(params.category || "");
   const platform = String(params.platform || "");
@@ -536,17 +578,25 @@ export function querySkillList(params = {}) {
 
   const social = getSkillSocialMetrics();
   const votes = getVotesMap();
-  const sqlConds = ["s.duplicate_of IS NULL", "s.availability NOT IN ('deleted', 'repo_missing')", "s.takedown_status != 'removed'"];
+  const openCountsMap = getOpenReportCountsMap();
+  listScoringCtx.social = social.map;
+  listScoringCtx.votes = votes;
+
+  const sqlConds = [PUBLIC_SKILL_WHERE];
   const sqlArgs = [];
   if (category) { sqlConds.push("s.category = ?"); sqlArgs.push(category); }
   if (repo) { sqlConds.push("LOWER(s.repo) = ?"); sqlArgs.push(repo); }
   if (runtime) { sqlConds.push("s.runtime = ?"); sqlArgs.push(runtime); }
   if (discovery) { sqlConds.push("s.discovery = ?"); sqlArgs.push(discovery); }
   if (risk && RISK_LEVEL_META[risk]) { sqlConds.push("s.risk_level = ?"); sqlArgs.push(risk); }
-  if (verification === "install_verified") sqlConds.push("s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed'");
+  if (verification === "install_verified") {
+    sqlConds.push("s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' AND COALESCE(s.last_verified_at, '') >= ?");
+    sqlArgs.push(new Date(Date.now() - STALE_DAYS * 86400000).toISOString());
+  }
   else if (verification === "install_checked") sqlConds.push("s.verification_state = 'install_checked'");
-  else if (verification === "verified_only") sqlConds.push("s.verification_state NOT IN ('needs_review', 'stale', 'deleted', 'discovered')");
-  else if (verification === "needs_review") sqlConds.push("s.verification_state IN ('needs_review', 'stale')");
+  else if (verification === "verified_only") sqlConds.push("s.verification_state NOT IN ('needs_review', 'stale', 'deleted', 'discovered') AND NOT (COALESCE(s.last_verified_at, '') < ? AND (LENGTH(s.skill_md) >= 120 OR s.repo_verified_at IS NOT NULL))")
+  else if (verification === "needs_review") { sqlConds.push("(s.verification_state IN ('needs_review', 'stale') OR (COALESCE(s.last_verified_at, '') < ? AND (LENGTH(s.skill_md) >= 120 OR s.repo_verified_at IS NOT NULL)))"); }
+  if (verification === "verified_only" || verification === "needs_review") sqlArgs.push(new Date(Date.now() - STALE_DAYS * 86400000).toISOString());
   if (minStars) { sqlConds.push("s.stars >= ?"); sqlArgs.push(minStars); }
   if (platform) {
     sqlConds.push(`(
@@ -565,20 +615,38 @@ export function querySkillList(params = {}) {
   const whereSql = sqlConds.join(" AND ");
   const total = db.prepare(`SELECT COUNT(*) AS c FROM skills s WHERE ${whereSql}`).get(...sqlArgs).c;
 
-  const needsComputedSort = sort === "hot" || sort === "mentions" || sort === "top" || sort === "verified";
-  const riskTierSql = "CASE WHEN s.risk_level = 'high' OR s.verification_state IN ('needs_review', 'deleted') THEN 1 ELSE 0 END";
-  const sqlOrder = `${riskTierSql} ASC, ` + (sort === "stars"
-    ? "s.stars DESC, s.id"
-    : (sort === "recent" ? "COALESCE(s.pushed_at, '') DESC, s.id" : "s.stars DESC, s.id"));
-  const poolLimit = needsComputedSort ? Math.min(2000, Math.max(800, offset + limit * 4)) : Math.min(2000, offset + limit + 80);
-  const rows = db.prepare(`
-    SELECT ${SKILL_LIST_COLUMNS} FROM skills s
-    WHERE ${whereSql}
-    ORDER BY ${sqlOrder}
-    LIMIT ? OFFSET ?
-  `).all(...sqlArgs, poolLimit, needsComputedSort ? 0 : offset);
+  // Sort the full matching pool inside SQLite (never truncate to top-N by stars first),
+  // then fetch display columns only for the requested page.
+  const riskTierSql = "CASE WHEN s.risk_level = 'high' OR COALESCE(s.verification_state, '') IN ('needs_review', 'deleted') THEN 1 ELSE 0 END";
+  const baseScoreSql = "sc_list_base(s.id, s.stars, s.path, s.pushed_at, COALESCE(s.md_quality, 0))";
+  const mentionsSql = "sc_list_mentions(s.id)";
+  const votesSql = "sc_list_votes(s.id)";
+  let primaryKey = `s.stars DESC, ${mentionsSql} DESC`;
+  if (sort === "recent") primaryKey = "COALESCE(s.pushed_at, '') DESC";
+  else if (sort === "mentions") primaryKey = `${mentionsSql} DESC, ${votesSql} DESC, s.stars DESC`;
+  else if (sort === "top") primaryKey = `${votesSql} DESC, s.stars DESC`;
+  else if (sort === "verified") primaryKey = `CASE WHEN s.verification_state = 'install_verified' AND s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' THEN 1 ELSE 0 END DESC, ${baseScoreSql} DESC, s.stars DESC`;
+  else if (sort === "hot") primaryKey = `${baseScoreSql} DESC, ${mentionsSql} DESC, s.stars DESC`;
 
-  let items = rows.map((r) => {
+  const orderFull = `${riskTierSql} ASC, ${primaryKey}, s.id ASC`;
+  const outerOrder = sort === "hot"
+    ? "CASE WHEN ranked.repo_rn <= 4 THEN 0 ELSE 1 END ASC, ranked.ord_pos ASC"
+    : "ranked.ord_pos ASC";
+
+  const rows = db.prepare(`
+    WITH ranked AS (
+      SELECT s.id AS rid,
+        ROW_NUMBER() OVER (ORDER BY ${orderFull}) AS ord_pos,
+        ROW_NUMBER() OVER (PARTITION BY s.repo ORDER BY ${orderFull}) AS repo_rn
+      FROM skills s
+      WHERE ${whereSql}
+    )
+    SELECT ${SKILL_LIST_COLUMNS} FROM skills s JOIN ranked ON ranked.rid = s.id
+    ORDER BY ${outerOrder}
+    LIMIT ? OFFSET ?
+  `).all(...sqlArgs, limit, offset);
+
+  const items = rows.map((r) => {
     const s = social.map.get(r.id) || { mentionsCount: 0, platformCount: 0, authorCount: 0, engagement: 0 };
     const platforms = social.platforms.get(r.id) || [];
     const v = votes[r.id] || { up: 0, save: 0 };
@@ -586,10 +654,12 @@ export function querySkillList(params = {}) {
       trust: computeTrustScore(r.stars, r.path),
       social: computeSocialScore({ ...s, votesUp: v.up }),
       maintain: computeMaintainScore(r.pushed_at),
-      quality: r.md_quality || 0,
+      quality: r.md_quality || computeQualityScore({ ...r, skill_md: (r.skill_md_len || 0) >= 120 ? "x".repeat(120) : "" }),
     };
     const baseScore = Math.round(qualityScores.trust * 0.25 + qualityScores.social * 0.35 + qualityScores.maintain * 0.2 + qualityScores.quality * 0.2);
-    return rowToSkill(r, {
+    const { skill_md_len, ...cleanRow } = r;
+    return rowToSkill(cleanRow, {
+      trustOverride: listTrustFields(r, openCountsMap.get(r.id)),
       mentionsCount: s.mentionsCount || 0,
       platforms,
       votes: v,
@@ -598,37 +668,18 @@ export function querySkillList(params = {}) {
     });
   });
 
-  const voteUp = (s) => s.votes?.up || 0;
-  if (sort === "verified") items.sort((a, b) => (b.installVerified ? 1 : 0) - (a.installVerified ? 1 : 0) || b.baseScore - a.baseScore || b.stars - a.stars);
-  else if (sort === "stars") items.sort((a, b) => b.stars - a.stars || b.mentionsCount - a.mentionsCount);
-  else if (sort === "mentions") items.sort((a, b) => b.mentionsCount - a.mentionsCount || voteUp(b) - voteUp(a) || b.stars - a.stars);
-  else if (sort === "recent") items.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
-  else if (sort === "top") items.sort((a, b) => voteUp(b) - voteUp(a) || b.stars - a.stars);
-  else items.sort((a, b) => b.baseScore - a.baseScore || b.mentionsCount - a.mentionsCount || b.stars - a.stars);
-  const trustTierOf = (s) => (s.riskLevel === "high" || ["needs_review", "deleted"].includes(s.verification?.state) ? 1 : 0);
-  items.sort((a, b) => trustTierOf(a) - trustTierOf(b));
-  if (sort === "hot") {
-    const out = [], deferred = [], counts = new Map();
-    for (const item of items) {
-      if (counts.get(item.repo) >= 4) { deferred.push(item); continue; }
-      counts.set(item.repo, (counts.get(item.repo) || 0) + 1);
-      out.push(item);
-    }
-    items = [...out, ...deferred];
-  }
-
+  const tagRows = db.prepare(`SELECT s.tags FROM skills s WHERE ${whereSql} LIMIT 120`).all(...sqlArgs);
   const tagCounts = new Map();
-  for (const s of items.slice(0, 120)) for (const t of s.tags) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+  for (const r of tagRows) for (const t of safeParseArr(r.tags)) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
   const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 28).map(([t, c]) => ({ tag: t, count: c }));
 
-  const pageItems = needsComputedSort ? items.slice(offset, offset + limit) : items.slice(0, limit);
-  const payload = { items: pageItems, total, tags, limit, offset };
+  const payload = { items, total, tags, limit, offset };
   listCache = { key: cacheKey, at: Date.now(), payload };
   return payload;
 }
 
 export function listSkillsForSearch() {
-  return db.prepare("SELECT * FROM skills WHERE duplicate_of IS NULL AND availability NOT IN ('deleted', 'repo_missing') AND (takedown_status IS NULL OR takedown_status != 'removed')").all();
+  return db.prepare(`SELECT * FROM skills s WHERE ${PUBLIC_SKILL_WHERE}`).all();
 }
 
 function rebuildSkillSocialMetrics() {
@@ -707,13 +758,17 @@ export function getCachedSearch(cacheKey) {
   try { return JSON.parse(row.result); } catch { return null; }
 }
 
+let lastSearchCacheSweep = 0;
 export function setCachedSearch(cacheKey, payload, ttlMs = 30 * 60 * 1000) {
   const now = Date.now();
   db.prepare(`
     INSERT INTO search_cache (cache_key, result, expires_at) VALUES (?, ?, ?)
     ON CONFLICT(cache_key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at
   `).run(cacheKey, JSON.stringify(payload), now + ttlMs);
-  db.prepare("DELETE FROM search_cache WHERE expires_at < ?").run(now);
+  if (now - lastSearchCacheSweep > 10 * 60_000) {
+    lastSearchCacheSweep = now;
+    db.prepare("DELETE FROM search_cache WHERE expires_at < ?").run(now);
+  }
 }
 
 export function loadSkillIndexCache(epoch, schemaVersion) {
@@ -732,6 +787,7 @@ export function saveSkillIndexCache(epoch, schemaVersion, entries) {
 }
 
 export function rowToSkill(row, extra = {}) {
+  const { trustOverride, ...restExtra } = extra;
   const rawSummary = String(row.summary || "").trim();
   let summary = rawSummary.length >= 8 && !/^[>|]+$/.test(rawSummary) ? rawSummary : (row.repo_desc || row.name);
   const cjkCount = (summary.match(/[一-龥]/g) || []).length;
@@ -760,10 +816,10 @@ export function rowToSkill(row, extra = {}) {
     updatedAt: row.updated_at,
     availability: row.availability || "active",
     lastVerifiedAt: row.last_verified_at || null,
-    ...(row.skill_md || row.verification_state ? lightTrustFields(row) : {}),
+    ...(trustOverride || (row.skill_md || row.verification_state ? lightTrustFields(row) : {})),
     capabilities: parseCapabilitiesField(row),
     githubUrl: `https://github.com/${row.repo}${row.path !== "SKILL.md" ? "/tree/HEAD/" + row.path.replace(/\/SKILL\.md$/i, "") : ""}`,
-    ...extra,
+    ...restExtra,
   };
 }
 

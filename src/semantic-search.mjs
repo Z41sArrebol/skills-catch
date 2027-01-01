@@ -12,7 +12,9 @@ let extractorPromise = null;
 let initError = "";
 let matrixCache = { key: "", ids: [], matrix: null, hashes: new Map() };
 let buildChain = Promise.resolve();
-let embedChain = Promise.resolve();
+const embedHighQueue = [];
+const embedLowQueue = [];
+let embedWorkerRunning = false;
 const queryVecCache = new Map();
 
 const VEC_JSON = path.join(DATA_DIR, "semantic-vectors.json");
@@ -99,22 +101,42 @@ function loadStoredVectors() {
 
 function saveStoredVectors(ids, hashes, matrix) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmpBin = VEC_BIN + ".tmp";
-  const tmpJson = VEC_JSON + ".tmp";
+  const suffix = `.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  const tmpBin = VEC_BIN + suffix;
+  const tmpJson = VEC_JSON + suffix;
   fs.writeFileSync(tmpBin, Buffer.from(matrix.buffer, matrix.byteOffset, matrix.byteLength));
   fs.writeFileSync(tmpJson, JSON.stringify({ version: EMBED_VERSION, dim: EMBED_DIM, ids, hashes }));
   fs.renameSync(tmpBin, VEC_BIN);
   fs.renameSync(tmpJson, VEC_JSON);
 }
 
-async function embedBatch(texts) {
-  const run = embedChain.then(async () => {
-    const ex = await getExtractor();
-    const out = await ex(texts, { pooling: "cls", normalize: true });
-    return out.data;
+// Single ONNX worker with a priority lane: foreground user queries jump ahead of
+// queued background index batches instead of waiting behind the whole FIFO chain,
+// while avoiding concurrent InferenceSession.run calls on one shared pipeline.
+async function drainEmbedQueue() {
+  if (embedWorkerRunning) return;
+  embedWorkerRunning = true;
+  try {
+    while (embedHighQueue.length || embedLowQueue.length) {
+      const job = (embedHighQueue.length ? embedHighQueue : embedLowQueue).shift();
+      try {
+        const ex = await getExtractor();
+        const out = await ex(job.texts, { pooling: "cls", normalize: true });
+        job.resolve(out.data);
+      } catch (e) {
+        job.reject(e);
+      }
+    }
+  } finally {
+    embedWorkerRunning = false;
+  }
+}
+
+function embedBatch(texts, { priority = false } = {}) {
+  return new Promise((resolve, reject) => {
+    (priority ? embedHighQueue : embedLowQueue).push({ texts, resolve, reject });
+    drainEmbedQueue();
   });
-  embedChain = run.then(() => {}, () => {});
-  return run;
 }
 
 export function ensureSemanticIndex(rows) {
@@ -211,7 +233,7 @@ export function rankSkillsByVector(queryVector, { limit = 60 } = {}) {
   return ranked.slice(0, limit).map((r, i) => ({ ...r, rank: i + 1 }));
 }
 
-export async function embedQueries(texts) {
+export async function embedQueries(texts, { priority = true } = {}) {
   if (!texts.length) return [];
   if (!config.semanticSearchEnabled) return [];
   if (!localModelAvailable() && !config.semanticAllowDownload) {
@@ -221,7 +243,7 @@ export async function embedQueries(texts) {
   await getExtractor();
   const out = [];
   for (let i = 0; i < texts.length; i += 16) {
-    out.push(await embedBatch(texts.slice(i, i + 16)));
+    out.push(await embedBatch(texts.slice(i, i + 16), { priority }));
   }
   const result = [];
   for (const chunk of out) {

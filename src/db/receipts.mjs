@@ -106,6 +106,11 @@ export function applyRateLimitBucketDelta(key, count, capacity, refillPerSec, no
 const RECEIPT_STALE_MS = 10 * 60 * 1000;
 const RECEIPT_AUTO_RELEASE_MS = 30 * 60 * 1000;
 const RECEIPT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const RECEIPT_RETRY_COOLDOWN_MS = 10_000;
+const LOCAL_HOLD_CODES = new Set([
+  "USER_QUOTA_EXCEEDED", "ABORTED", "BUDGET_EXCEEDED",
+  "QUEUE_FULL", "QUEUE_TIMEOUT", "CIRCUIT_OPEN", "CONNECT_FAILED",
+]);
 
 function settlePendingAsUnknown(receiptKey, now, note) {
   db.prepare(`
@@ -158,8 +163,10 @@ export function reserveReceipt(receiptKey, lane, model, { allowRetry = true } = 
       if (r.status === "unknown") {
         const canAutoRelease = !r.auto_released && now - r.updated_at >= RECEIPT_AUTO_RELEASE_MS;
         if (!canAutoRelease) return { kind: "unknown", code: "RECEIPT_UNKNOWN" };
-      } else if (!allowRetry) {
-        return { kind: "retryable_error", code: r.error_code || "LLM_ERROR" };
+      } else if (LOCAL_HOLD_CODES.has(r.error_code)) {
+        // Legacy rows from local pre-dispatch holds must not block fresh callers.
+      } else if (!r.retryable || (!allowRetry && now - r.updated_at < RECEIPT_RETRY_COOLDOWN_MS)) {
+        return { kind: "retryable_error", retryable: !!r.retryable, code: r.error_code || "LLM_ERROR" };
       }
       const nextAttempt = (r.attempts || 0) + 1;
       const autoReleased = r.status === "unknown" ? 1 : (r.auto_released || 0);
@@ -183,6 +190,26 @@ export function reserveReceipt(receiptKey, lane, model, { allowRetry = true } = 
     `).run(receiptKey, lane, model, now);
     return { kind: "send", attempt: 1, autoReleased: false };
   }, { immediate: true });
+}
+
+// Release a pending receipt hold without marking it failed. Used when a request
+// stops before dispatch (per-user quota, abort, local budget/queue) so shared
+// receipt state stays clean for other callers.
+export function releaseReceiptHold(receiptKey, attempt) {
+  const now = Date.now();
+  inTransaction(() => {
+    db.prepare("DELETE FROM llm_receipt_attempts WHERE receipt_key = ? AND attempt = ? AND status = 'pending'").run(receiptKey, attempt);
+    const r = db.prepare("SELECT status FROM llm_receipts WHERE receipt_key = ?").get(receiptKey);
+    if (!r || r.status !== "pending") return;
+    const last = db.prepare("SELECT status, error_code FROM llm_receipt_attempts WHERE receipt_key = ? ORDER BY attempt DESC LIMIT 1").get(receiptKey);
+    if (last) {
+      const status = last.status === "received" ? "received" : last.status === "unknown" ? "unknown" : "failed";
+      db.prepare("UPDATE llm_receipts SET status = ?, error_code = ?, retryable = 1, updated_at = ? WHERE receipt_key = ?")
+        .run(status, last.error_code || "", now, receiptKey);
+    } else {
+      db.prepare("DELETE FROM llm_receipts WHERE receipt_key = ? AND status = 'pending'").run(receiptKey);
+    }
+  });
 }
 
 export function settleReceiptDispatch(receiptKey, attempt, kind, { content = "", code = "", retryable = false } = {}) {

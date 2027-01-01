@@ -1,5 +1,5 @@
 import { config, httpRequest, sleep } from "./env.mjs";
-import { reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
+import { reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, peekReceipt, reserveReceipt, releaseReceiptHold, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
 import crypto from "node:crypto";
 
 export class LlmError extends Error {
@@ -167,7 +167,7 @@ class UnknownOutcomeError extends LlmError {
   }
 }
 
-async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode, beforeDispatch }) {
+async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode }) {
   if (signal?.aborted) throw makeAbortError();
   // Budget is enforced on BOTH per-lane HTTP attempts and a shared global HTTP + token pool
   // so public AI search can never spend the crawler's budget and vice versa.
@@ -189,12 +189,6 @@ async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, re
     tripCircuit(laneName, "budget_exceeded", 10 * 60_000);
     throw new LlmError("Daily LLM budget exceeded", "BUDGET_EXCEEDED");
   }
-  if (typeof beforeDispatch === "function" && beforeDispatch() === false) {
-    settleLlmTokenReservation(budgetRes, 0);
-    refundLlmHttpReservation(budgetLane);
-    throw new LlmError("Per-user AI daily quota exhausted", "USER_QUOTA_EXCEEDED", { retryable: false });
-  }
-
   if (signal?.aborted) {
     settleLlmTokenReservation(budgetRes, 0);
     refundLlmHttpReservation(budgetLane);
@@ -265,6 +259,10 @@ async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, re
 }
 
 const inflightLocal = new Map();
+const LOCAL_HOLD_CODES = new Set([
+  "USER_QUOTA_EXCEEDED", "ABORTED", "BUDGET_EXCEEDED",
+  "QUEUE_FULL", "QUEUE_TIMEOUT", "CIRCUIT_OPEN", "CONNECT_FAILED",
+]);
 
 const API_PROTOCOL = "openai-chat-completions-v1";
 
@@ -304,23 +302,32 @@ async function runWithReceipt({ receiptKey, lane, timeoutMs, maxTokens, reasonin
       throw new LlmError("Previous identical request outcome is unknown; not auto-resent to avoid double billing", "RECEIPT_UNKNOWN");
     }
     if (reservation.kind !== "send") {
-      throw new LlmError("Previous request was refused", reservation.code || "LLM_ERROR");
+      throw new LlmError("Previous request was refused", reservation.code || "LLM_ERROR", { retryable: reservation.retryable === true });
     }
 
     try {
-      const content = await sendHttpOnce(sysForSend, userForSend, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode, beforeDispatch });
+      if (typeof beforeDispatch === "function" && beforeDispatch() === false) {
+        releaseReceiptHold(receiptKey, reservation.attempt);
+        throw new LlmError("Per-user AI daily quota exhausted", "USER_QUOTA_EXCEEDED", { retryable: false });
+      }
+      const content = await sendHttpOnce(sysForSend, userForSend, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
       settleReceiptDispatch(receiptKey, reservation.attempt, "received", { content });
       return { content, reused: false };
     } catch (e) {
       if (e instanceof UnusableOutputError) {
         settleReceiptDispatch(receiptKey, reservation.attempt, "received", { content: e.rawContent || e.message });
         rejectReceiptOutput(receiptKey, "UNUSABLE_OUTPUT");
+      } else if (LOCAL_HOLD_CODES.has(e.code)) {
+        releaseReceiptHold(receiptKey, reservation.attempt);
       } else if (e.code === "TIMEOUT_UNKNOWN") {
         settleReceiptDispatch(receiptKey, reservation.attempt, "unknown", { code: e.code });
+      } else if (e.retryable === false && e.code?.startsWith("HTTP_")) {
+        // Provider/account refusal (401/402/403/quota): circuit breaker handles lane protection.
+        releaseReceiptHold(receiptKey, reservation.attempt);
       } else {
         settleReceiptDispatch(receiptKey, reservation.attempt, "failed", {
           code: e.code || "LLM_ERROR",
-          retryable: e.code === "BUDGET_EXCEEDED" ? false : e.retryable !== false && e.code !== "ABORTED",
+          retryable: e.retryable !== false,
         });
       }
       throw e;
@@ -356,16 +363,23 @@ export async function chatText(systemPrompt, userPrompt, opts = {}) {
   const retries = maxRetries ?? (lane === "search" ? 0 : 2);
   const maxAttempts = retries + 1;
   const breaker = circuits[lane] || circuits.crawl;
+  const receiptKey = logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt: systemPrompt + (jsonMode ? "|json" : ""), identity: userPrompt + "|" + (opts.identity || "") });
+  if (useReceipt) {
+    const cached = peekReceipt(receiptKey);
+    if (cached?.kind === "received") return cached.content;
+  }
   if (breaker.openUntil > Date.now()) throw new LlmError("Model circuit open", "CIRCUIT_OPEN");
 
-  const receiptKey = logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemPrompt: systemPrompt + (jsonMode ? "|json" : ""), identity: userPrompt + "|" + (opts.identity || "") });
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw makeAbortError();
     try {
       if (!useReceipt) {
         const release = await acquireLane(lane, signal);
         try {
-          return await sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode, beforeDispatch: opts.beforeDispatch });
+          if (typeof opts.beforeDispatch === "function" && opts.beforeDispatch() === false) {
+            throw new LlmError("Per-user AI daily quota exhausted", "USER_QUOTA_EXCEEDED", { retryable: false });
+          }
+          return await sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
         } finally {
           release();
         }
@@ -409,21 +423,43 @@ export async function chatJson(systemPrompt, userPrompt, opts = {}) {
   let lastErr;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw makeAbortError();
+    if (useReceipt) {
+      const cached = peekReceipt(receiptKey);
+      if (cached?.kind === "received") {
+        try {
+          return parseJsonLoose(cached.content);
+        } catch {
+          rejectReceiptOutput(receiptKey, "UNUSABLE_JSON");
+        }
+      }
+    }
     const breaker = circuits[lane] || circuits.crawl;
     if (breaker.openUntil > Date.now()) throw new LlmError("Model circuit open", "CIRCUIT_OPEN");
 
     try {
-      const call = () => runWithReceipt({
+      const effectiveSys = attempt > 0
+        ? fullSystem + "\n上次输出无法解析，这次请只输出紧凑的合法 JSON。"
+        : fullSystem;
+      const call = useReceipt ? () => runWithReceipt({
         receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode,
-        sysForSend: attempt > 0
-          ? fullSystem + "\n上次输出无法解析，这次请只输出紧凑的合法 JSON。"
-          : fullSystem,
+        sysForSend: effectiveSys,
         userForSend: userPrompt,
         allowRetry: attempt > 0,
         beforeDispatch: opts.beforeDispatch,
+      }) : (async () => {
+        const release = await acquireLane(lane, signal);
+        try {
+          if (typeof opts.beforeDispatch === "function" && opts.beforeDispatch() === false) {
+            throw new LlmError("Per-user AI daily quota exhausted", "USER_QUOTA_EXCEEDED", { retryable: false });
+          }
+          const content = await sendHttpOnce(effectiveSys, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
+          return { content };
+        } finally {
+          release();
+        }
       });
       const sharedKey = opts.beforeDispatch ? `${receiptKey}|q:${opts.quotaIdentity || "anon"}|j${attempt}` : `${receiptKey}|j${attempt}`;
-      const { content } = await sharedExecution(sharedKey, call);
+      const { content } = useReceipt ? await sharedExecution(sharedKey, call) : await call();
       try {
         return parseJsonLoose(content);
       } catch (parseErr) {

@@ -47,7 +47,11 @@ function log(msg) {
   crawlState.logs.push(line);
   if (crawlState.logs.length > 300) crawlState.logs.shift();
   if (currentRunId) {
-    try { appendRunLog(currentRunId, crawlState.logs); } catch {}
+    const now = Date.now();
+    if (!log._lastFlush || now - log._lastFlush >= 2000) {
+      log._lastFlush = now;
+      try { appendRunLog(currentRunId, crawlState.logs); } catch {}
+    }
   }
   console.log(`[crawl] ${msg}`);
 }

@@ -87,14 +87,16 @@ export function markSkillsMissingPaths(repo, presentPaths) {
   invalidateSkillCaches();
 }
 
-const KNOWN_SOURCE_KEYS = ["x", "reddit", "github", "hackernews", "devto", "v2ex", "juejin"];
-
 // source_health was introduced in schema v2 while the last completed crawl batch ran
 // before that migration. Backfill missing platform rows from completed runs + posts
 // without inventing failure counters or error strings. Idempotent.
 export function backfillSourceHealthFromHistory() {
   const existing = new Set(db.prepare("SELECT source FROM source_health").all().map((r) => r.source));
-  const missing = KNOWN_SOURCE_KEYS.filter((s) => !existing.has(s));
+  const candidateKeys = new Set(["x", "reddit", "github", "hackernews", "devto", "v2ex", "juejin"]);
+  for (const r of db.prepare("SELECT DISTINCT platform AS k FROM posts WHERE COALESCE(platform, '') != '' UNION SELECT DISTINCT source_key AS k FROM posts WHERE COALESCE(source_key, '') != ''").all()) {
+    candidateKeys.add(r.k);
+  }
+  const missing = [...candidateKeys].filter((s) => !existing.has(s));
   if (!missing.length) return { backfilled: 0 };
   const okRuns = db.prepare("SELECT id, started_at, finished_at, stats FROM runs WHERE status = 'ok' ORDER BY id DESC LIMIT 50").all();
   const runs = okRuns.map((r) => ({ ...r, sources: JSON.parse(r.stats || "{}").sources || {} }));

@@ -7,7 +7,7 @@ import db, {
   refreshSkillVerificationState, recordAdminAudit, getTaskBacklogStats, getOpenReportCountsForSkill,
 } from "./db.mjs";
 import { STAGING_TABLES } from "./db/staging.mjs";
-import { cleanUntrustedText, rateLimit, consumeDailyQuota, isAuthorizedAdmin, hashIpStable, hashIpMonthly, verifyEventToken, issueEventToken, resolvePublicOrigin } from "./security.mjs";
+import { cleanUntrustedText, rateLimit, consumeDailyQuota, isAuthorizedAdmin, hashIpStable, hashIpMonthly, clientIpGroup, verifyEventToken, issueEventToken, resolvePublicOrigin } from "./security.mjs";
 import { sanitizeZipPath } from "./zip.mjs";
 import { buildZipAsync } from "./zip-async.mjs";
 import { config } from "./env.mjs";
@@ -332,7 +332,7 @@ const CLIENT_EVENT_TOKEN_SCOPES = {
 };
 const VERIFIED_PER_SKILL_DAILY_CAP = 4;
 
-export function handleClientEventsPayload(body, { ip, monthlyIpHash, monthlyPrevIpHash = "" }) {
+export function handleClientEventsPayload(body, { ip, monthlyIpHash, monthlyPrevIpHash = "", actorId = "" }) {
   const list = Array.isArray(body.events) ? body.events.slice(0, 30) : (body.event ? [body] : []);
   let accepted = 0;
   let rankable = 0;
@@ -369,7 +369,13 @@ export function handleClientEventsPayload(body, { ip, monthlyIpHash, monthlyPrev
         accepted++;
         if (verified && (event === "result_click" || event === "copy_install")) rankable++;
         if (verified && skillId && ev.query && ["result_click", "copy_install", "detail_open"].includes(event)) {
-          try { recordHistoryFeedback(String(ev.query).slice(0, 200), skillId, event, { ipHash: monthlyIpHash }); } catch {}
+          try {
+            recordHistoryFeedback(String(ev.query).slice(0, 200), skillId, event, {
+              ipHash: monthlyIpHash,
+              prevIpHash: monthlyPrevIpHash || monthlyIpHash,
+              actorId: actorId || hashIpStable(clientIpGroup(ip)),
+            });
+          } catch {}
         }
       }
     }
@@ -703,12 +709,15 @@ function requestOrigin(req) {
 
 export function renderSkillPageHtml(req, id) {
   const row = /^[A-Za-z0-9_-]{1,80}$/.test(id) ? resolveCanonicalRow(id) : null;
-  const rawIndex = renderVersionedIndexHtml();
-  const indexHtml = rawIndex.replace(/\s*<link rel="canonical" id="canonicalLink"[^>]*>/, "");
   const origin = requestOrigin(req);
+  const rawIndex = renderVersionedIndexHtml(origin);
+  const indexHtml = rawIndex
+    .replace(/\s*<link rel="canonical" id="canonicalLink"[^>]*>/, "")
+    .replace(/\s*<meta[^>]*data-base-seo="1"[^>]*>/g, "");
   if (!row || row.takedown_status === "removed" || row.availability === "deleted") {
     const html = indexHtml
-      .replace("<title>skills.catch</title>", "<title>未找到 Skill · skills.catch</title>")
+      .replace(/<title>[^<]*<\/title>/, "<title>未找到 Skill · skills.catch</title>")
+      .replace(/\s*<script[^>]*data-base-seo="1"[^>]*>[\s\S]*?<\/script>/g, "")
       .replace("</head>", `<meta name="robots" content="noindex"><link rel="canonical" id="canonicalLink" href="${escHtml(origin)}/"></head>`)
       .replace("<body>", `<body><div id="ssrDetail" data-ssr-missing="1" style="max-width:760px;margin:36px auto;padding:20px;border:1px solid #e3ddd2;background:#fffdf9;border-radius:8px;font-family:serif"><h1 style="font-size:20px;margin:0 0 10px">未找到该 Skill 或已下架</h1><p style="color:#6f6a61;font-size:14px">请返回技能库浏览其他已收录的 Skill。</p><a href="/">返回技能库</a></div>`);
     return { status: 404, html, cspHash: "" };
@@ -750,10 +759,14 @@ export function renderSkillPageHtml(req, id) {
     `<meta property="og:title" content="${escHtml(title)} · skills.catch" />`,
     `<meta property="og:description" content="${escHtml(desc)}" />`,
     `<meta property="og:url" content="${escHtml(canonicalUrl)}" />`,
+    `<meta name="twitter:card" content="summary" />`,
+    `<meta name="twitter:title" content="${escHtml(title)} · skills.catch" />`,
+    `<meta name="twitter:description" content="${escHtml(desc)}" />`,
     `<script type="application/ld+json">${ld}</script>`,
   ].join("\n  ");
   const html = indexHtml
-    .replace("<title>skills.catch</title>", `<title>${escHtml(title)} · skills.catch</title>`)
+    .replace(/<title>[^<]*<\/title>/, `<title>${escHtml(title)} · skills.catch</title>`)
+    .replace(/\s*<script[^>]*data-base-seo="1"[^>]*>[\s\S]*?<\/script>/g, "")
     .replace("</head>", `  ${headExtra}\n</head>`)
     .replace("<body>", `<body>${ssrHtml}`);
   return { status: 200, html, cspHash: `'sha256-${cspHash}'`, skillId: row.id };

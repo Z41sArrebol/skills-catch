@@ -164,7 +164,7 @@ async function withBrowserPage(fn) {
     executablePath,
     headless: true,
     proxy: config.proxyUrl ? { server: config.proxyUrl } : undefined,
-    args: ["--disable-blink-features=AutomationControlled"],
+    args: ["--disable-blink-features=AutomationControlled", ...(config.chromeNoSandbox ? ["--no-sandbox", "--disable-dev-shm-usage"] : [])],
   });
   try {
     const ctx = await browser.newContext({ userAgent: UA, locale: "en-US" });

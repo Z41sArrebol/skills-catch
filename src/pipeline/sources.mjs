@@ -13,9 +13,10 @@ import { crawlV2ex } from "../crawlers/v2ex.mjs";
 import { crawlJuejin } from "../crawlers/juejin.mjs";
 import { crawlGenericSource } from "../crawlers/generic.mjs";
 import { crawlLinuxDo, crawlDiscourseCommunity, crawlAnthropicOfficial } from "../crawlers/new-sources.mjs";
-import { listSourceRecords, computeAdaptiveInterval } from "../source-registry.mjs";
+import { listSourceRecords, computeAdaptiveInterval, BUILTIN_SOURCES } from "../source-registry.mjs";
 
-export const PLATFORM_PRIORITY = { x: 0, reddit: 1, hackernews: 2, v2ex: 2, juejin: 3, devto: 3, github: 4 };
+const PLATFORM_TIER = { x: 0, reddit: 0, linuxdo: 1, cursor_forum: 1, openai_forum: 1, anthropic: 1, hackernews: 2, v2ex: 2, github: 3, devto: 4, juejin: 4 };
+export const PLATFORM_PRIORITY = Object.fromEntries(BUILTIN_SOURCES.map((s) => [s.key, PLATFORM_TIER[s.key] ?? 3]));
 
 export const CORE_SKILL_REPOS = [
   { repo: "anthropics/skills", maxPaths: 24 },
