@@ -148,7 +148,7 @@ done
 [[ "$limited" == "1" ]] || { echo "ERROR: Nginx limit_req never rejected burst traffic"; exit 1; }
 echo "Nginx proxy, sitemap cache HIT and limit_req all verified"
 
-echo "== 8. Graceful SIGTERM drain in container with concurrent in-flight requests =="
+echo "== 8. Graceful SIGTERM drain with concurrent in-flight streaming responses =="
 docker run -d --name sc-drain-reopen -e ADMIN_TOKEN="template-verify-admin-token-0123456789abcdef" -e PUBLIC_ORIGIN="https://skills.example.com" -p 127.0.0.1:15299:5190 "$IMAGE" >/dev/null
 for _ in $(seq 1 40); do
   if curl -fsS -H "Host: skills.example.com" http://127.0.0.1:15299/api/health 2>/dev/null | grep -q '"status":"live"'; then break; fi
@@ -159,51 +159,60 @@ import net from "node:net";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
-
-// Establish real TCP connections first, queue HTTP requests and hold off reading
-// until after SIGTERM so responses are genuinely in-flight during shutdown.
+const sockets = [];
 const tasks = [];
-await new Promise((resolve, reject) => {
-  let connected = 0;
-  for (let i = 0; i < 20; i++) {
-    tasks.push(new Promise((done) => {
-      const sock = net.createConnection(15299, "127.0.0.1");
-      let buf = Buffer.alloc(0);
-      let err = null;
-      sock.pause();
-      sock.on("connect", () => {
-        sock.write("GET /api/skills?limit=60 HTTP/1.1\r\nHost: skills.example.com\r\nConnection: close\r\n\r\n");
-        connected++;
-        if (connected === 20) resolve();
-      });
-      sock.on("error", (e) => { err = e; });
-      sock.on("close", () => {
-        if (err) return done({ error: err.code || err.message });
-        const sep = buf.indexOf("\r\n\r\n");
-        const head = sep >= 0 ? buf.subarray(0, sep).toString() : "";
-        try {
-          const parsed = JSON.parse(buf.subarray(sep + 4).toString("utf8"));
-          done({ status: Number(head.split(" ")[1]), ok: Array.isArray(parsed.items), len: buf.length });
-        } catch (e) {
-          done({ error: "incomplete_body", head: head.slice(0, 40), len: buf.length });
-        }
-      });
-      sock.on("data", (chunk) => { buf = Buffer.concat([buf, chunk]); });
-      setTimeout(() => { sock.resume(); }, 500);
-      sock.on("end", () => sock.end());
-    }));
-  }
-});
-const killPromise = execFileAsync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
+let ready = 0;
+let markReady;
+const allReady = new Promise((r) => { markReady = r; });
+const timer = setTimeout(markReady, 4000);
+
+for (let i = 0; i < 20; i++) {
+  tasks.push(new Promise((done) => {
+    const sock = net.createConnection(15299, "127.0.0.1");
+    sockets.push(sock);
+    let buf = Buffer.alloc(0);
+    let err = null;
+    let paused = false;
+    sock.on("connect", () => {
+      sock.write("GET /api/skills?limit=60 HTTP/1.1\r\nHost: skills.example.com\r\nConnection: close\r\n\r\n");
+    });
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!paused && buf.includes("\r\n\r\n")) {
+        paused = true;
+        sock.pause();
+        ready++;
+        if (ready === 20) markReady();
+      }
+    });
+    sock.on("error", (e) => { err = e; });
+    sock.on("close", () => {
+      if (err) return done({ error: err.code || err.message });
+      const sep = buf.indexOf("\r\n\r\n");
+      const head = sep >= 0 ? buf.subarray(0, sep).toString() : "";
+      try {
+        const parsed = JSON.parse(buf.subarray(sep + 4).toString("utf8"));
+        done({ status: Number(head.split(" ")[1]), ok: Array.isArray(parsed.items), len: buf.length });
+      } catch {
+        done({ error: "incomplete_body", head: head.slice(0, 40), len: buf.length });
+      }
+    });
+  }));
+}
+await allReady;
+clearTimeout(timer);
+await execFileAsync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
+await new Promise((r) => setTimeout(r, 250));
+for (const sock of sockets) sock.resume();
 const results = await Promise.all(tasks);
-await killPromise;
 const bad = results.filter((r) => r.error || r.status !== 200 || !r.ok);
 if (bad.length) {
   console.error("Drain failed for", bad.length, "requests, sample:", bad[0]);
   process.exit(1);
 }
-console.log("All 20 in-flight connections drained with HTTP 200 and complete JSON:", results[0].len, "bytes sample");
+console.log("All 20 mid-response streaming connections drained with HTTP 200 and complete JSON");
 '
+
 docker wait sc-drain-reopen | grep -qx '0' || {
   echo "ERROR: container did not exit 0 on SIGTERM"
   docker logs sc-drain-reopen 2>&1 | tail -n 30
