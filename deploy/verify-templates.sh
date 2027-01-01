@@ -13,7 +13,7 @@ WORK="$(mktemp -d)"
 
 cleanup() {
   set +e
-  docker rm -f "$CONTAINER" >/dev/null 2>&1
+  docker rm -f "$CONTAINER" sc-drain-reopen >/dev/null 2>&1
   docker volume rm "$VOLUME" >/dev/null 2>&1
   if [[ -f "$WORK/pid" ]]; then
     sudo kill "$(cat "$WORK/pid")" >/dev/null 2>&1
@@ -148,14 +148,45 @@ done
 [[ "$limited" == "1" ]] || { echo "ERROR: Nginx limit_req never rejected burst traffic"; exit 1; }
 echo "Nginx proxy, sitemap cache HIT and limit_req all verified"
 
-echo "== 8. Graceful SIGTERM drain in container =="
-start_ms="$(date +%s%3N)"
-docker stop --time 10 "$CONTAINER" >/dev/null
-end_ms="$(date +%s%3N)"
-docker inspect -f '{{.State.ExitCode}}' "$CONTAINER" | grep -qx '0' || {
+echo "== 8. Graceful SIGTERM drain in container with concurrent in-flight requests =="
+docker run -d --name sc-drain-reopen -e ADMIN_TOKEN="template-verify-admin-token-0123456789abcdef" -e PUBLIC_ORIGIN="https://skills.example.com" -p 127.0.0.1:15299:5190 "$IMAGE" >/dev/null
+for _ in $(seq 1 40); do
+  if curl -fsS -H "Host: skills.example.com" http://127.0.0.1:15299/api/health 2>/dev/null | grep -q '"status":"live"'; then break; fi
+  sleep 1
+done
+node --input-type=module -e '
+import { execFileSync } from "node:child_process";
+import http from "node:http";
+const inFlight = [];
+for (let i = 0; i < 40; i++) {
+  inFlight.push(new Promise((resolve) => {
+    const req = http.get("http://127.0.0.1:15299/api/skills?limit=60", { headers: { connection: "close" } }, (res) => {
+      let bytes = 0;
+      res.on("data", (c) => { bytes += c.length; });
+      res.on("end", () => resolve({ status: res.statusCode, bytes }));
+    });
+    req.on("error", (e) => resolve({ error: e.code || e.message }));
+  }));
+}
+execFileSync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
+const results = await Promise.all(inFlight);
+const bad = results.filter((r) => r.error || r.status !== 200 || r.bytes < 100);
+if (bad.length) {
+  console.error("Drain failed for", bad.length, "requests, sample:", bad[0]);
+  process.exit(1);
+}
+console.log("All 40 concurrent in-flight responses drained with HTTP 200 and full bodies");
+'
+docker wait sc-drain-reopen | grep -qx '0' || {
   echo "ERROR: container did not exit 0 on SIGTERM"
-  docker logs "$CONTAINER" 2>&1 | tail -n 30
+  docker logs sc-drain-reopen 2>&1 | tail -n 30
   exit 1
 }
-echo "Container exited cleanly on SIGTERM in $((end_ms - start_ms)) ms"
+docker rm -f sc-drain-reopen >/dev/null
+docker stop --time 10 "$CONTAINER" >/dev/null
+docker inspect -f '{{.State.ExitCode}}' "$CONTAINER" | grep -qx '0' || {
+  echo "ERROR: main container did not exit 0 on SIGTERM"
+  exit 1
+}
+echo "Container exited cleanly with code 0 on SIGTERM"
 echo "ALL TEMPLATE VERIFICATIONS PASSED"
