@@ -6,6 +6,7 @@ import { skillCardHtml as renderCardHtml } from "./js/render.mjs";
 import { renderDetailView, renderDetailSkeleton, renderDetailError } from "./js/detail.mjs";
 import { createReportModal } from "./js/report-modal.mjs";
 import { renderHealthAndQueue } from "./js/sources-admin.mjs";
+import { createSourceManager } from "./js/source-manager.mjs";
 import { postCardHtml } from "./js/post-card.mjs";
 
 const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSearch, {
@@ -1336,8 +1337,19 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   function renderPostsFilterControls() {
     const bar = $("postPlatformBar");
     if (bar) {
-      bar.innerHTML = [{ key: "", label: "全部平台" }, ...Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.label }))]
-        .map((p) => `<button type="button" class="chip-filter ${state.postsPlatform === p.key ? "active" : ""}" data-p="${p.key}" aria-pressed="${state.postsPlatform === p.key}">${esc(p.label)}</button>`).join("");
+      const postCounts = state.stats?.postPlatforms || {};
+      const seenPlats = new Set(Object.entries(postCounts).filter(([, c]) => c > 0).map(([k]) => k));
+      const platEntries = Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.label, count: postCounts[k] || 0 }));
+      for (const src of state.sourceOverview?.sources || []) {
+        const pk = src.platform || src.key;
+        if (!PLATFORM_META[pk] && (postCounts[pk] > 0 || seenPlats.has(pk))) {
+          platEntries.push({ key: pk, label: src.label, count: postCounts[pk] || src.totalPosts || 0 });
+          seenPlats.add(pk);
+        }
+      }
+      const activeEntries = platEntries.filter((p) => p.count > 0 || state.postsPlatform === p.key || postCounts[p.key] === undefined && !Object.keys(postCounts).length);
+      bar.innerHTML = [{ key: "", label: "全部平台" }, ...activeEntries]
+        .map((p) => `<button type="button" class="chip-filter ${state.postsPlatform === p.key ? "active" : ""}" data-p="${p.key}" aria-pressed="${state.postsPlatform === p.key}">${esc(p.label)}${p.count ? ` ${p.count}` : ""}</button>`).join("");
     }
     const sortTabs = $("postsSortTabs");
     if (sortTabs) {
@@ -1431,6 +1443,47 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     });
     const iconEl = $("postsQIcon");
     if (iconEl && !iconEl.innerHTML) iconEl.innerHTML = icon("search", 15);
+
+    const spvClose = $("sourcePreviewCloseBtn");
+    if (spvClose && !spvClose.innerHTML) spvClose.innerHTML = icon("close", 14);
+    const rClose = $("repoSkillsCloseBtn");
+    if (rClose && !rClose.innerHTML) rClose.innerHTML = icon("close", 14);
+    const rBackdrop = $("repoSkillsBackdrop");
+    if (rBackdrop && !rBackdrop.dataset.bound) {
+      rBackdrop.dataset.bound = "1";
+      const closeRepoModal = () => rBackdrop.classList.add("hidden");
+      rClose?.addEventListener("click", closeRepoModal);
+      rBackdrop.addEventListener("click", (e) => { if (e.target === rBackdrop) closeRepoModal(); });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !rBackdrop.classList.contains("hidden")) closeRepoModal(); });
+      $("repoSkillsBody")?.addEventListener("click", (e) => {
+        const item = e.target.closest("[data-rs-open]");
+        if (!item) return;
+        closeRepoModal();
+        openSkillDetail(item.dataset.rsOpen, { pushUrl: true });
+      });
+    }
+  }
+
+  async function openRepoSkillsModal(repo) {
+    const backdrop = $("repoSkillsBackdrop");
+    const body = $("repoSkillsBody");
+    const title = $("repoSkillsTitle");
+    if (!backdrop || !body) return;
+    title.textContent = `${repo} · 仓库内已收录技能`;
+    body.innerHTML = `<div class="spv-loading">${icon("refresh", 16)} 正在加载该仓库技能…</div>`;
+    backdrop.classList.remove("hidden");
+    try {
+      const res = await api(`/api/skills?repo=${encodeURIComponent(repo)}&limit=60&sort=stars`);
+      const items = res.items || [];
+      body.innerHTML = `<div class="spv-meta"><span>共收录 ${res.total ?? items.length} 个具体技能</span><a class="inline-link" href="https://github.com/${esc(repo)}" target="_blank" rel="noopener noreferrer">打开 GitHub 仓库 ${icon("arrow-up-right", 11)}</a></div>` + (items.length
+        ? `<div class="rs-list">${items.map((s) => `<button type="button" class="rs-row" data-rs-open="${esc(s.id)}">
+            <div class="rs-main"><b>${esc(s.name)}</b><span class="rs-cat">${esc(s.categoryLabel || s.category || "")}</span></div>
+            <p class="rs-sum">${esc((s.summary || "").slice(0, 110))}</p>
+          </button>`).join("")}</div>`
+        : `<div class="spv-empty">该仓库的技能正在整理中，暂未收录可展示的具体技能。</div>`);
+    } catch (e) {
+      body.innerHTML = `<div class="spv-error">加载失败：${esc(e.message)}</div>`;
+    }
   }
 
   async function loadPosts(reset = false) {
@@ -1447,6 +1500,13 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     if (listEl && !listEl.dataset.delegated) {
       listEl.dataset.delegated = "1";
       listEl.addEventListener("click", (e) => {
+        const repoBtn = e.target.closest("[data-pi-repo]");
+        if (repoBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          openRepoSkillsModal(repoBtn.dataset.piRepo);
+          return;
+        }
         const btn = e.target.closest("[data-pi-toggle]");
         if (!btn) return;
         e.preventDefault();
@@ -1520,6 +1580,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const runbar = document.querySelector(".source-runbar");
     if (runbar) runbar.style.display = state.adminEnabled ? "" : "none";
     fillSourcesSummary(srcs, s, ov);
+    getSourceManager().render(ov);
     renderSourcesPanels();
   }
 
@@ -1538,7 +1599,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       ...(isAdm ? [
         `<span title="退避中：仓库 ${bk.pendingRepoRetryWait || 0}，技能 ${bk.pendingSkillRetryWait || 0}"><b>覆盖 / 队列</b> ${lStats.partialCoverage ? "部分覆盖" : "完整"} · 待办 ${bk.totalBacklog || 0}</span>`,
       ] : [
-        `<span><b>覆盖平台</b> ${(ov2.sources || []).filter((x) => x.totalPosts > 0).length}/${(ov2.sources || []).length || 7}</span>`,
+      `<span><b>覆盖信源</b> ${(ov2.sources || []).filter((x) => x.totalPosts > 0).length}/${(ov2.sources || []).length || 11}</span>`,
       ]),
     ];
     covEl.innerHTML = covBits.map((h) => `<div class="cov-item">${h}</div>`).join("");
@@ -1550,6 +1611,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     state.lastRunPublic = b.lastRun || null;
     state.adminBoot = b;
     paintCoverageStrip(b);
+    getSourceManager().render(state.sourceOverview);
     const lowerEl = document.querySelector("#view-sources .sources-lower");
     if (lowerEl) lowerEl.style.display = b.adminEnabled ? "" : "none";
     if (!b.adminEnabled) return;
@@ -1625,45 +1687,33 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   function srcPlaceholderSources() {
-    return [
-      { key: "x", label: "X (Twitter)" }, { key: "reddit", label: "Reddit" }, { key: "github", label: "GitHub" },
-      { key: "hackernews", label: "Hacker News" }, { key: "devto", label: "dev.to" }, { key: "v2ex", label: "V2EX" }, { key: "juejin", label: "掘金" },
-    ];
+    return Object.entries(PLATFORM_META).map(([key, m]) => ({ key, label: m.label, participation: key === "devto" || key === "juejin" ? "hot_signal" : "editorial" }));
   }
 
   function fillSourcesSummary(srcs, s, ov) {
-    const marks = { x: "X", reddit: "R/", github: "GH", hackernews: "Y", devto: "D", v2ex: "V2", juejin: "掘" };
     const bSkill = s.byPlatform || {};
     const shortName = (src) => src.key === "github" ? "GitHub" : (src.key === "x" ? "X (Twitter)" : src.label);
     const cells = srcs.map((src) => {
       const failing = (src.consecutiveFailures || 0) > 0;
-      const stateLabel = failing ? `连续失败 ${src.consecutiveFailures} 次` : (src.totalPosts ? "正常" : "待采集");
-      const retryText = src.nextRetryAt ? fmtDateTime(src.nextRetryAt) : "随调度";
-      const fullErr = src.lastError && failing ? `<div class="src-err-line" title="${esc(src.lastError)}">${esc(src.lastError.slice(0, 64))}</div>` : "";
-      if (src.consecutiveFailures > 0) {
-        return `<div class="src-cell has-err">
-          <div class="src-cell-top">
-            <div class="src-name" title="${esc(src.label)}"><span class="platform-mark ${src.key}">${marks[src.key] || "S"}</span><span class="src-name-text">${esc(shortName(src))}</span></div>
-            <span class="src-state error">${stateLabel}</span>
-          </div>
-          <div class="src-nums"><span>帖 <b>${src.totalPosts ?? 0}</b></span><span>Skill <b>${bSkill[src.key]?.skills || 0}</b></span><span>重试 ${retryText}</span></div>
-          ${fullErr}
-        </div>`;
-      }
-      return `<div class="src-cell">
+      const isHot = src.participation === "hot_signal";
+      const stateLabel = !src.enabled ? "已停用" : (failing ? `失败 ${src.consecutiveFailures}` : (src.totalPosts ? "正常" : "待采集"));
+      const stateCls = !src.enabled ? "" : (failing ? "error" : (src.totalPosts ? "ok" : ""));
+      const mark = PLATFORM_META[src.platform || src.key]?.mark || (src.label || "S").slice(0, 2).toUpperCase();
+      const nextText = !src.enabled ? "手动停用" : (src.nextRetryAt ? `退避至 ${fmtDateTime(src.nextRetryAt)}` : `下次 ${fmtDateTime(src.nextRunAt)}`);
+      return `<div class="src-cell ${failing ? "has-err" : ""}" title="${esc(failing && src.lastError ? src.lastError : `${src.label} · ${isHot ? "热度信号源" : "主推荐源"}`)}">
         <div class="src-cell-top">
-          <div class="src-name" title="${esc(src.label)}"><span class="platform-mark ${src.key}">${marks[src.key] || "S"}</span><span class="src-name-text">${esc(shortName(src))}</span></div>
-          <span class="src-state ${failing ? "error" : (src.totalPosts ? "ok" : "")}">${stateLabel}</span>
+          <div class="src-name"><span class="platform-mark ${esc(src.platform || src.key)}">${esc(mark)}</span><span class="src-name-text" title="${esc(src.label)}">${esc(shortName(src))}</span></div>
+          <span class="src-state ${stateCls}">${stateLabel}</span>
         </div>
-        <div class="src-nums"><span>帖 <b>${src.totalPosts ?? 0}</b></span><span>Skill <b>${bSkill[src.key]?.skills || 0}</b></span></div>
-        <div class="src-detail-line">成功 ${fmtDateTime(src.lastSuccessAt || src.lastPostAt)} · ${retryText}</div>
+        <div class="src-nums"><span>帖 <b>${src.totalPosts ?? 0}</b></span><span>点名 <b>${src.skillsLinked ?? bSkill[src.key]?.skills ?? 0}</b></span>${src.reposLinked ? `<span>整仓 <b>${src.reposLinked}</b></span>` : ""}<span class="src-role-tag ${isHot ? "hot" : ""}">${isHot ? "热度信号" : "主推荐"}</span></div>
+        <div class="src-detail-line">${esc(nextText)}${src.intervalMinutes ? `&nbsp;·&nbsp;${src.intervalMinutes}&nbsp;分` : ""}</div>
       </div>`;
     });
     while (cells.length % 4 !== 0) {
       cells.push(`<div class="src-cell src-cell-note">
-        <div class="src-cell-top"><div class="src-name">收录技能</div><span class="src-state ok">去重后</span></div>
-        <div class="src-nums"><span>共 <b>${s.skills || 0}</b></span><span>推荐关系 <b>${s.mentions || 0}</b></span></div>
-        <div class="src-detail-line">每次跑批完成后原子发布</div>
+        <div class="src-cell-top"><div class="src-name">收录汇总</div><span class="src-state ok">去重后</span></div>
+        <div class="src-nums"><span>技能 <b>${s.skills || 0}</b></span><span>关系 <b>${s.mentions || 0}</b></span></div>
+        <div class="src-detail-line">${srcs.filter((x) => x.enabled !== false).length} 个信源启用中</div>
       </div>`);
     }
     $("sourceSummaryGrid").innerHTML = cells.join("");
@@ -1821,11 +1871,34 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   let reportModal = null;
+  let sourceManager = null;
+  const getSourceManager = () => {
+    if (!sourceManager) {
+      sourceManager = createSourceManager({
+        adminPost,
+        api,
+        showToast,
+        isAdmin: () => !!state.adminEnabled,
+        onOverview: (ov) => {
+          if (ov) {
+            state.sourceOverview = ov;
+            fillSourcesSummary(ov.sources || [], state.stats, ov);
+            sourceManager?.render(ov);
+            renderPostsFilterControls();
+          } else {
+            refreshBootstrap().then(() => { if (state.view === "sources") renderSourcesView(); }).catch(() => {});
+          }
+        },
+      });
+    }
+    return sourceManager;
+  };
 
   async function init() {
     readUrlState();
     bindCardEvents();
     $("reportModalCloseBtn").innerHTML = icon("close", 16);
+    if ($("sourcePreviewCloseBtn")) $("sourcePreviewCloseBtn").innerHTML = icon("close", 16);
     reportModal = createReportModal({
       api,
       showToast,

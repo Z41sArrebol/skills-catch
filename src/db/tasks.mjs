@@ -56,19 +56,33 @@ export function enqueuePipelineTask(task, { runId = null, replaceDone = true } =
   const mentions = { ...(prev?.mentions || {}), ...(task.mentions || {}) };
   const priority = Math.max(prev?.priority || 0, Number(task.priority || 0));
   const maxPaths = Math.max(prev?.maxPaths || 0, Number(task.maxPaths || 8));
-  const meta = { ...(prev?.meta || {}), ...(task.meta || {}) };
+  const prevSub = prev?.meta?.subMentions || {};
+  const inSub = task.subMentions || task.meta?.subMentions || {};
+  const mergedSub = { ...prevSub };
+  for (const [hp, mmap] of Object.entries(inSub)) {
+    if (!hp || !mmap || typeof mmap !== "object") continue;
+    mergedSub[hp] = { ...(prevSub[hp] || {}), ...mmap };
+  }
+  const meta = { ...(prev?.meta || {}), ...(task.meta || {}), ...(Object.keys(mergedSub).length ? { subMentions: mergedSub } : {}) };
   const discovery = task.discovery || prev?.discovery || "social";
   const stage = task.stage || prev?.stage || (kind === "repo" ? "scan_repo" : "analyze_skill");
 
   // A task that previously completed may still have brand-new post mentions or explicit requeue.
-  const candidatePostIds = new Set([...(task.postIds || []), ...Object.keys(task.mentions || {})]);
-  const hasNewPosts = [...candidatePostIds].some((pid) => !(pid in (prev?.mentions || {})));
+  const subPostIds = Object.values(mergedSub).flatMap((m) => Object.keys(m || {}));
+  const candidatePostIds = new Set([...(task.postIds || []), ...Object.keys(task.mentions || {}), ...subPostIds]);
+  const prevKnownPids = new Set([
+    ...Object.keys(prev?.mentions || {}),
+    ...Object.values(prevSub).flatMap((m) => Object.keys(m || {})),
+  ]);
+  const hasNewPosts = [...candidatePostIds].some((pid) => !prevKnownPids.has(pid));
+  const prevHintKeys = new Set([...(prev?.hints || []), ...Object.keys(prevSub)].map((h) => String(h).toLowerCase()));
+  const hasNewHints = [...hints, ...Object.keys(mergedSub)].some((h) => !prevHintKeys.has(String(h).toLowerCase()));
   let status = prev?.status || "pending";
   if (status === "parked") {
     if (task.force || hasNewPosts) status = "pending";
   } else if (status === "done" || status === "failed") {
     if (status === "failed" && replaceDone && task.requeueFailed) status = "pending";
-    else if (task.force || hasNewPosts) {
+    else if (task.force || hasNewPosts || (kind === "repo" && hasNewHints)) {
       status = "pending";
     }
   }
@@ -91,7 +105,7 @@ export function enqueuePipelineTask(task, { runId = null, replaceDone = true } =
     JSON.stringify(hints), discovery, JSON.stringify(meta), JSON.stringify(mentions),
     attempts, nextRetryAt, prev?.lastError || "", prev?.createdAt || nowIso, nowIso, runId ?? prev?.lastRunId ?? null,
   );
-  insertTaskPostLinks(kind, targetKey, task.postIds || Object.keys(task.mentions || {}));
+  insertTaskPostLinks(kind, targetKey, [...new Set([...(task.postIds || []), ...Object.keys(task.mentions || {}), ...subPostIds])]);
   return targetKey;
 }
 

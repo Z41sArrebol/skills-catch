@@ -31,8 +31,8 @@ function renderPublicSourceSummary(healthEl, publicData) {
         <div class="hp-side pub-run-side">
           <div class="hp-card">
             <div class="hp-card-t">采集概况</div>
-            <div class="hp-kv"><span>正常来源</span><b>${healthyPlatforms} / ${sources.length || 7}</b></div>
-            <div class="hp-kv"><span>有内容平台</span><b>${activePlatforms} / ${sources.length || 7}</b></div>
+            <div class="hp-kv"><span>正常来源</span><b>${healthyPlatforms} / ${sources.length || 11}</b></div>
+            <div class="hp-kv"><span>有内容平台</span><b>${activePlatforms} / ${sources.length || 11}</b></div>
             <div class="hp-kv"><span>最近内容入库</span><b>${esc(latestPostAt ? fmtDateTime(latestPostAt) : "—")}</b></div>
             <div class="hp-kv"><span>最近跑批</span><b>${esc(lastRunText)}</b></div>
             <div class="hp-kv"><span>定时调度</span><b class="mono">${esc(schedule.cron || "每日自动")}</b></div>

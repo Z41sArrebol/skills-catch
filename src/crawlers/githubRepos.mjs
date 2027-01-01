@@ -28,10 +28,11 @@ export async function crawlGithubRepos(signal, onLog = () => {}) {
         posts.set(id, {
           id,
           platform: "github",
+          postType: "repo",
           title: `${r.full_name} (${r.stargazers_count} stars)`,
           url: r.html_url,
           author: r.owner?.login || "",
-          content: `GitHub repo: ${r.html_url}\nTopics: ${(r.topics || []).join(", ")}\n${r.description || ""}`,
+          content: `GitHub repo: ${r.html_url}\nTopics: ${(r.topics || []).join(", ")}\n${r.description || ""}\nSKILL.md repository topics: ${(r.topics || []).join(" ")}`,
           score: r.stargazers_count || 0,
           stars: r.stargazers_count || 0,
           created_at: r.created_at || null,

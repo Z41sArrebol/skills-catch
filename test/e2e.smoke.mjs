@@ -383,18 +383,21 @@ try {
         Math.abs(el.querySelector(s).getBoundingClientRect().top - firstRow[0].querySelector(s).getBoundingClientRect().top) < 1.5
       ));
       const footTexts = firstRow.map((el) => el.querySelector(".pi-metrics")?.textContent || "");
+      const contradictory = items.filter((el) => (el.querySelector(".pi-links-none")?.textContent || "").includes("未附") && el.querySelector(".pi-repo-chip")).length;
       return {
         mdBody: mdItem?.querySelector(".pi-body")?.textContent.trim() || "",
         hasOnlyBody: !!onlyItem?.querySelector(".pi-body"),
         aligned,
         noFooterHudong: !footTexts.some((t) => t.includes("互动")),
         footTexts,
+        contradictory,
       };
     });
     check(dupInfo.mdBody && !/实测这个/.test(dupInfo.mdBody.slice(0, 8)) && !/[*#]/.test(dupInfo.mdBody.slice(0, 2)), `Markdown/链接/标点差异标题去重生效（正文开头：${dupInfo.mdBody.slice(0, 14)}）`);
     check(!dupInfo.hasOnlyBody, "正文仅为标题时不输出空的重复正文段落");
     check(dupInfo.aligned, "帖子流同行卡片所有槽位水平平齐");
     check(dupInfo.noFooterHudong, `帖子底栏使用原生指标（${dupInfo.footTexts.slice(0, 3).join(" / ")}）`);
+    check(dupInfo.contradictory === 0, "帖子卡片不同时显示「未附 GitHub 链接」与已关联仓库胶囊");
   }
 
   let sourcesBootRequests = 0;
@@ -405,7 +408,9 @@ try {
   await page.waitForSelector("#healthPanel .pub-cat-table");
   await page.waitForTimeout(1200);
   page.off("request", countBoot);
-  check(await page.locator("#sourceSummaryGrid .src-cell").count() === 8, "URL 直开数据源页正确激活视图且格子完整补齐");
+  const srcCellCount = await page.locator("#sourceSummaryGrid .src-cell").count();
+  check(srcCellCount >= 11 && srcCellCount % 4 === 0, `URL 直开数据源页正确激活视图且格子完整补齐（${srcCellCount} 格）`);
+  check(await page.locator("#sourceManagerPanel .sm-row").count() >= 11, "信源管理表展示全部内置信源");
   check(sourcesBootRequests <= 3, `匿名数据源页无循环请求（bootstrap 请求 ${sourcesBootRequests} 次）`);
   await page.waitForFunction(() => document.querySelectorAll("#view-sources .sources-lower").length === 0 || getComputedStyle(document.querySelector("#view-sources .sources-lower")).display === "none");
   check(true, "匿名数据源页隐藏内部日志与空批次表格容器");
@@ -462,6 +467,8 @@ try {
   await mobile.locator('#navMenuPop [data-mview="sources"]').click();
   await mobile.waitForSelector("#view-sources.active .src-cell");
   await expectNoEmojiAndOverflow(mobile, "手机数据源页");
+  const cellInnerOk = await mobile.evaluate(() => [...document.querySelectorAll("#sourceSummaryGrid .src-cell")].every((c) => c.scrollWidth <= c.clientWidth + 1));
+  check(cellInnerOk, "手机数据源页流水线格子内部无横向裁切溢出");
 
   // --- Regression checks for narrow topbar, races, failures, filter sync, weak tiers, detail install ---
   for (const w of [320, 360]) {

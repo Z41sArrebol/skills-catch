@@ -4,10 +4,19 @@ export function makeAbortError(message = "Operation aborted") {
   return Object.assign(new Error(message), { code: "ABORTED", name: "AbortError" });
 }
 
+export function isBotAuthor(author) {
+  const a = String(author || "").toLowerCase().trim();
+  if (!a) return false;
+  return a.endsWith("[bot]") || /^(github-actions|renovate|dependabot|codecov|vercel|netlify|mergify|sonarqubecloud|claude|copilot)(\[bot\])?$/.test(a);
+}
+
 export function isAbortError(e, signal) {
   if (signal?.aborted) return true;
   if (!e) return false;
-  return e.code === "ABORTED" || e.name === "AbortError" || /\baborted\b/i.test(String(e.message || ""));
+  if (e.name === "TimeoutError" || e.code === "ETIMEDOUT" || e.code === "SOURCE_TIMEOUT" || e.code === "UND_ERR_CONNECT_TIMEOUT" || /timed?\s*out/i.test(String(e.message || ""))) return false;
+  if (e.code === "ABORTED") return true;
+  if (e.name === "AbortError") return true;
+  return /\boperation was aborted\b/i.test(String(e.message || ""));
 }
 
 export function tweetCreatedAt(id, raw) {

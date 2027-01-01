@@ -5,18 +5,11 @@ import { isAbortError, makeAbortError, sleepOrAbort, throwIfAborted } from "./co
 const SUBREDDIT_FEEDS = [
   { path: "/r/claudeskills/top?t=all", label: "r/claudeskills top all" },
   { path: "/r/claudeskills/top?t=month", label: "r/claudeskills top month" },
-  { path: "/r/ClaudeAI/search?q=skill+github&restrict_sr=on&sort=new&t=month", label: "r/ClaudeAI skill github" },
-  { path: "/r/ClaudeAI/search?q=claude+skill&restrict_sr=on&sort=top&t=month", label: "r/ClaudeAI skill top" },
+  { path: "/r/claudeskills/new", label: "r/claudeskills new" },
   { path: "/r/ClaudeCode/search?q=skill+github&restrict_sr=on&sort=new&t=month", label: "r/ClaudeCode skill github" },
-  { path: "/r/ClaudeAI/search?q=SKILL.md&restrict_sr=on&sort=new&t=year", label: "r/ClaudeAI SKILL.md" },
+  { path: "/r/ClaudeAI/search?q=SKILL.md&restrict_sr=on&sort=new&t=month", label: "r/ClaudeAI SKILL.md" },
   { path: "/r/ClaudeCode/search?q=SKILL.md&restrict_sr=on&sort=top&t=year", label: "r/ClaudeCode SKILL.md top" },
-  { path: "/r/ClaudeCode/search?q=best+skills&restrict_sr=on&sort=top&t=year", label: "r/ClaudeCode best skills" },
-  { path: "/search?q=SKILL.md+github&type=posts&sort=new", label: "Reddit global SKILL.md github new" },
-  { path: "/search?q=claude+skills+github&type=posts&sort=relevance&t=year", label: "Reddit global claude skills github" },
-  { path: "/search?q=SKILL.md&type=posts&sort=top&t=year", label: "Reddit global SKILL.md top year" },
-  { path: "/search?q=best+claude+skills&type=posts&sort=relevance&t=year", label: "Reddit global best claude skills" },
-  { path: "/search?q=agent+skills+SKILL.md&type=posts&sort=new", label: "Reddit global agent skills SKILL.md" },
-  { path: "/search?q=codex+skills+github&type=posts&sort=relevance&t=year", label: "Reddit global codex skills github" },
+  { path: "/search?q=%22SKILL.md%22+OR+%22agent+skills%22&type=posts&sort=new&t=month", label: "Reddit recent SKILL.md new" },
 ];
 
 async function passGandalfIfNeeded(page, maxMs = 20000, signal) {
@@ -61,7 +54,7 @@ function parseScore(s) {
   return Math.round(parseFloat(m[1]) * mult);
 }
 
-export async function crawlReddit(signal, onLog = () => {}) {
+export async function crawlReddit(signal, onLog = () => {}, srcCtx = {}) {
   const executablePath = findChromeExecutable();
   if (!executablePath) throw new Error("Chrome/Chromium not found; set CHROME_PATH");
 
@@ -79,8 +72,11 @@ export async function crawlReddit(signal, onLog = () => {}) {
   signal?.addEventListener("abort", onAbort, { once: true });
   const postsMap = new Map();
   const detailQueue = [];
-  const feedDeadline = Date.now() + 165000;
-  const detailDeadline = Date.now() + 265000;
+  const preview = Boolean(srcCtx.preview || srcCtx.previewMode);
+  const ctxDeadline = Number(srcCtx.deadlineMs || 0);
+  const budgetEnd = ctxDeadline > 0 ? ctxDeadline : Date.now() + 280000;
+  const feedDeadline = Math.min(Date.now() + (preview ? 40000 : 165000), budgetEnd - 2500);
+  const detailDeadline = Math.min(Date.now() + (preview ? 60000 : 265000), budgetEnd - 2000);
   let feedAttempts = 0;
   let feedFailures = 0;
   const failureKinds = new Map();
@@ -100,17 +96,17 @@ export async function crawlReddit(signal, onLog = () => {}) {
     });
     const page = await context.newPage();
 
-    for (const feed of SUBREDDIT_FEEDS) {
+    for (const feed of SUBREDDIT_FEEDS.slice(0, preview ? 3 : SUBREDDIT_FEEDS.length)) {
       if (signal?.aborted || Date.now() > feedDeadline) break;
       feedAttempts++;
       try {
         try {
-          await page.goto(base + feed.path, { waitUntil: "domcontentloaded", timeout: 30000 });
+          await page.goto(base + feed.path, { waitUntil: "domcontentloaded", timeout: preview ? 12000 : 30000 });
         } catch (e) {
           if (isAbortError(e, signal) || signal?.aborted) throw makeAbortError();
           onLog(`Reddit navigation warning (${feed.label}): ${String(e.message || e).slice(0, 100)}`);
         }
-        const ok = await passGandalfIfNeeded(page, 20000, signal);
+        const ok = await passGandalfIfNeeded(page, preview ? 9000 : 20000, signal);
         if (!ok) {
           feedFailures++;
           failureKinds.set("challenge_timeout", (failureKinds.get("challenge_timeout") || 0) + 1);
@@ -173,10 +169,12 @@ export async function crawlReddit(signal, onLog = () => {}) {
         feedFailures++;
         noteFailure("Reddit feed", feed.label, e);
       }
-      await sleep(500, signal);
+      if (Date.now() < feedDeadline) await sleep(500, signal);
     }
 
-    const queue = detailQueue.slice(0, 60);
+    const queue = detailQueue
+      .sort((a, b) => (postsMap.get(b.id)?.score || 0) - (postsMap.get(a.id)?.score || 0))
+      .slice(0, preview ? 8 : 36);
     let cursor = 0;
     const workers = Array.from({ length: 3 }, async () => {
       if (signal?.aborted) return;
@@ -187,11 +185,11 @@ export async function crawlReddit(signal, onLog = () => {}) {
           const c = queue[cursor++];
           try {
             try {
-              await tab.goto(base + c.href, { waitUntil: "domcontentloaded", timeout: 25000 });
+              await tab.goto(base + c.href, { waitUntil: "domcontentloaded", timeout: preview ? 9000 : 25000 });
             } catch (e) {
               if (isAbortError(e, signal) || signal?.aborted) throw makeAbortError();
             }
-            const ok = await passGandalfIfNeeded(tab, 10000, signal);
+            const ok = await passGandalfIfNeeded(tab, preview ? 6000 : 10000, signal);
             if (!ok) continue;
             const detail = await tab.evaluate(() => {
               const postBody = document.querySelector(".post_body")?.innerText?.trim() || "";

@@ -181,10 +181,16 @@ function renderTrustAndRisk(s, data) {
   const nonCanonRels = rels.filter((r) => r.type !== "canonical" && r.type !== "original_post" && r.type !== "discovery" && r.type !== "repost");
   const mergedCount = nonCanonRels.filter((r) => r.type === "mirror" || r.type === "variant").length;
   const mentions = data.mentions || [];
+  const specificCount = mentions.filter((m) => m.scope !== "repo").length;
+  const repoCount = mentions.length - specificCount;
   const renderMention = (m) => {
     const pm = PLATFORM_META[m.platform] || { short: m.platform, mark: "S" };
+    const stats = [];
+    if (m.likes != null && Number(m.likes) >= 0) stats.push(`${fmtNum(m.likes)} 赞`);
+    if (m.comments != null && Number(m.comments) >= 0) stats.push(`${fmtNum(m.comments)} ${m.platform === "v2ex" ? "回复" : "评论"}`);
+    if (!stats.length && m.platform !== "anthropic") stats.push(`${fmtNum(m.score || 0)} 分`);
     return `<div class="mention-compact">
-      <div class="mc-head"><span class="platform-mark ${esc(m.platform)}">${esc(pm.mark)}</span><span>${esc(pm.short)}</span>${m.author ? `<span class="db-muted">@${esc(m.author)}</span>` : ""}<span class="mc-meta">${fmtNum(m.score)} 互动 · ${esc(fmtDate(m.created_at))}</span></div>
+      <div class="mc-head"><span class="platform-mark ${esc(m.platform)}">${esc(pm.mark)}</span><span>${esc(pm.short)}</span>${m.author ? `<span class="db-muted">@${esc(m.author)}</span>` : ""}<span class="mc-scope ${m.scope === "repo" ? "scope-repo" : "scope-specific"}">${m.scope === "repo" ? "推荐整个仓库" : "点名推荐"}</span><span class="mc-meta">${esc(stats.join(" · "))}${stats.length ? " · " : ""}${esc(fmtDate(m.created_at))}</span></div>
       <a class="mc-title" href="${esc(safeUrl(m.url))}" target="_blank" rel="noopener noreferrer">${esc(m.title || m.url)} ${icon("arrow-up-right", 11)}</a>
       ${m.note ? `<div class="mc-note">推荐理由：${esc(m.note)}</div>` : ""}
     </div>`;
@@ -230,7 +236,7 @@ function renderTrustAndRisk(s, data) {
         <div class="pv-item"><span>仓库</span><b><a class="inline-link" href="${esc(safeUrl(meta.githubFileUrl || s.githubUrl))}" target="_blank" rel="noopener noreferrer">${esc(s.repo)}</a></b></div>
         <div class="pv-item"><span>许可证</span><b>${meta.licenseUrl ? `<a href="${esc(safeUrl(meta.licenseUrl))}" target="_blank" rel="noopener noreferrer" class="inline-link">${esc(meta.license)}</a>` : esc(meta.license || "未声明")}</b></div>
         <div class="pv-item"><span>最近提交</span><b>${esc(fmtDate(s.pushedAt) || "未知")}${meta.repoArchived ? ` · <i class="warn-text">已归档</i>` : ""}</b></div>
-        <div class="pv-item"><span>社交推荐</span><b>${mentions.length} 条推荐证据</b></div>
+        <div class="pv-item"><span>社区推荐</span><b>点名 ${specificCount} 条 · 仓库推荐 ${repoCount} 条</b></div>
       </div>
 
       ${mentions.length ? `<div class="mc-list" style="margin-top:10px">${mentions.slice(0, 2).map(renderMention).join("")}</div>` : ""}

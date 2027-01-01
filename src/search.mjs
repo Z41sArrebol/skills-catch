@@ -12,7 +12,7 @@ import {
 } from "./scoring.mjs";
 export { classifyMatchTier } from "./scoring.mjs";
 import {
-  LOCAL_INDEX_VERSION, buildSkillProfile, LocalHybridIndex, runLocalSearchCore, stripInjectionPhrases,
+  LOCAL_INDEX_VERSION, buildSkillProfile, LocalHybridIndex, runLocalSearchCore, stripInjectionPhrases, withUnifiedMatchScore,
   rankByRelevanceBands, matchesRecallFilters, rowViolatesHardQueryConstraints, parseQueryStructure,
 } from "./local-search.mjs";
 import { extractCapabilities, CAPABILITIES_VERSION } from "./capabilities.mjs";
@@ -455,7 +455,7 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
       _rel100: rel100,
     };
     item.matchTier = classifyMatchTier(item).key;
-    return item;
+    return withUnifiedMatchScore(item, rel100);
   };
 
   const prepared = params._signals || getPreparedSearchSignals(q);
@@ -558,7 +558,9 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
         const blockedByUnmet = !!(target.directionPartial || target.directionMismatch || (target.unmetConstraints || []).length);
         if (!blockedByUnmet) {
           const mergedRel = Math.max(target.scores.relevance || 0, it.scores.relevance || 0);
-          target.scores = { ...target.scores, relevance: mergedRel, total: buildScores(rowById.get(it.id), socialCache.map.get(it.id) || {}, votesMap[it.id]?.up || 0, mergedRel, behaviorBoosts.get(it.id) || 0).total };
+          const fresh = withUnifiedMatchScore({ scores: buildScores(rowById.get(it.id), socialCache.map.get(it.id) || {}, votesMap[it.id]?.up || 0, mergedRel, behaviorBoosts.get(it.id) || 0) }, mergedRel);
+          target.scores = { ...target.scores, ...fresh.scores, relevance: mergedRel };
+          target.matchScore = fresh.matchScore;
         }
         target.matchStrength = target.scores.relevance >= 78 ? "high" : (target.scores.relevance >= 58 ? "medium" : "weak");
         target.matchTier = classifyMatchTier(target).key;

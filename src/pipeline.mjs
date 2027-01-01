@@ -2,30 +2,23 @@ import { chatJson, mapLimit } from "./kimi.mjs";
 import { fetchRepoBundle, fetchSkillMd, extractGithubUrls } from "./github.mjs";
 import db, {
   getSkillByRepoPath, createRun, finishRun, appendRunLog, reconcileRuns, getStats,
-  stageSkill, stageLinkMention, publishRunStaging, clearRunStaging, getActiveExternalRun,
-  stageAvailability, stagePipelineTask, getStagedTasks, getUnprocessedPostsWithStaged,
+  stageSkill, stageLinkMention, stageLinkRepoMention, publishRunStaging, clearRunStaging, getActiveExternalRun,
+  stageAvailability, stagePipelineTask, getStagedTasks, getUnprocessedPostsWithStaged, getPostWithStaged,
   pruneOldData, getTaskBacklogStats, getPipelineTasks, getPipelineTaskPostIds,
   stageTaskOutcome, taskKeyOf, taskRetryDelayMs,
 } from "./db.mjs";
 import { getStagedOrCanonicalRepoCache, stageRepoCache } from "./db/staging.mjs";
 import { reconcileSkillMerges } from "./dedup.mjs";
+import { analyzePostMentionProfile, shouldKeepPostMention, shouldKeepRepoMention, skillMatchesHintDir, postTextMentionsHint } from "./mention-quality.mjs";
 import { extractCapabilities } from "./capabilities.mjs";
 import { logEvent } from "./logger.mjs";
 import { isAbortError } from "./crawlers/common.mjs";
-import { crawlX } from "./crawlers/x.mjs";
-import { crawlReddit } from "./crawlers/reddit.mjs";
-import { crawlGithubIssues } from "./crawlers/githubIssues.mjs";
-import { crawlGithubRepos } from "./crawlers/githubRepos.mjs";
-import { crawlHN } from "./crawlers/hn.mjs";
-import { crawlDevto } from "./crawlers/devto.mjs";
-import { crawlV2ex } from "./crawlers/v2ex.mjs";
-import { crawlJuejin } from "./crawlers/juejin.mjs";
 import {
   skillIdOf, parseFrontmatter, pickRepresentativePaths, analyzeSkillWithKimi,
-  normalizeSubHint, leafNameOfPath,
+  normalizeSubHint,
 } from "./pipeline/analyze.mjs";
 import { sortPostsForExtraction, extractRecommendationsFromPosts } from "./pipeline/extract-posts.mjs";
-import { CORE_SKILL_REPOS, PLATFORM_PRIORITY, collectCodeSearchSeeds, runSourceWithTimeout } from "./pipeline/sources.mjs";
+import { CORE_SKILL_REPOS, PLATFORM_PRIORITY, collectCodeSearchSeeds, runSourceWithTimeout, listSourceDefs } from "./pipeline/sources.mjs";
 import { semanticDedup } from "./pipeline/dedup-stage.mjs";
 
 export {
@@ -81,16 +74,9 @@ export function computeBacklogStats({ unprocessedCount, candidatesCount, selecte
   return { partialCoverage: totalDeferred > 0 || unprocessedAfter > 0, deferred: items, deferredTotal: totalDeferred };
 }
 
-function defaultSources() {
-  return [
-    { key: "x", label: "X (Twitter)", fn: (sig, l) => crawlX(sig, l), timeoutMs: 360000 },
-    { key: "reddit", label: "Reddit", fn: (sig, l) => crawlReddit(sig, l), timeoutMs: 360000 },
-    { key: "github", label: "GitHub Issues & Topics", fn: async (sig, l) => [...await crawlGithubIssues(sig, l), ...await crawlGithubRepos(sig, l)], timeoutMs: 60000 },
-    { key: "hackernews", label: "Hacker News", fn: (sig, l) => crawlHN(sig, l), timeoutMs: 45000 },
-    { key: "devto", label: "dev.to", fn: (sig, l) => crawlDevto(sig, l), timeoutMs: 60000 },
-    { key: "v2ex", label: "V2EX", fn: (sig, l) => crawlV2ex(sig, l), timeoutMs: 90000 },
-    { key: "juejin", label: "掘金", fn: (sig, l) => crawlJuejin(sig, l), timeoutMs: 120000 },
-  ];
+function defaultSources(options = {}) {
+  const only = Array.isArray(options.onlySourceKeys) && options.onlySourceKeys.length ? new Set(options.onlySourceKeys) : null;
+  return listSourceDefs({ enabledOnly: true }).filter((s) => !only || only.has(s.key));
 }
 
 const rowToRepoTask = (t) => ({
@@ -107,8 +93,7 @@ const rowToRepoTask = (t) => ({
   discovery: t.discovery || "social",
   meta: t.meta || {},
   attempts: t.attempts || 0,
-  subMentions: t.subMentions || {},
-  rootMentions: t.rootMentions || {},
+  subMentions: t.subMentions || t.meta?.subMentions || {},
 });
 
 function mergeRepoTaskInto(map, t, extra = {}) {
@@ -122,15 +107,17 @@ function mergeRepoTaskInto(map, t, extra = {}) {
   next.postIds = [...new Set([...(next.postIds || []), ...(t.postIds || []), ...Object.keys(next.mentions)])];
   next.priority = Math.max(next.priority || 0, Number(t.priority || 0), Number(extra.priority || 0));
   next.maxPaths = Math.max(next.maxPaths || 8, Number(t.maxPaths || 0), Number(extra.maxPaths || 0));
-  next.meta = { ...(next.meta || {}), ...(t.meta || {}) };
+  next.meta = { ...(next.meta || {}), ...(t.meta || {}), ...(next.subMentions && Object.keys(next.subMentions).length ? { subMentions: next.subMentions } : {}) };
   if (t.discovery === "core" || extra.discovery === "core") next.discovery = "core";
+  else if (next.discovery !== "social" && next.discovery !== "github") next.discovery = t.discovery || extra.discovery || next.discovery || "social";
+  if (t.discovery === "social" || extra.discovery === "social") next.discovery = "social";
   if (t.subMentions || extra.subMentions) {
     next.subMentions = next.subMentions || {};
     for (const src of [t.subMentions || {}, extra.subMentions || {}]) {
       for (const [hp, m] of Object.entries(src)) next.subMentions[hp] = { ...(next.subMentions[hp] || {}), ...m };
     }
   }
-  if (t.rootMentions || extra.rootMentions) next.rootMentions = { ...(next.rootMentions || {}), ...(t.rootMentions || {}), ...(extra.rootMentions || {}) };
+  if (Object.keys(next.subMentions || {}).length) next.meta = { ...next.meta, subMentions: next.subMentions };
   map.set(targetKey, next);
   return next;
 }
@@ -143,19 +130,52 @@ function isCachedValidSkill(task, options) {
 
 function pickRepoPaths(t, bundle, coreMaxPaths) {
   const repoLow = (bundle.meta.fullName || t.repo).toLowerCase();
-  const maxAllowed = t.maxPaths || 8;
   if (coreMaxPaths.has(repoLow)) {
     const all = [...bundle.skillPaths].sort((a, b) => (a.split("/").length - b.split("/").length) || a.localeCompare(b));
-    return all.slice(0, Math.max(coreMaxPaths.get(repoLow), maxAllowed));
+    return all.slice(0, Math.max(coreMaxPaths.get(repoLow), t.maxPaths || 8));
   }
-  const hints = (t.hints || []).filter(Boolean);
-  const hintPaths = bundle.skillPaths.filter((p) => hints.some((h) => p.toLowerCase().includes(h.toLowerCase().replace(/\/skill\.md$/, ""))));
+  const hints = [...new Set([...(t.hints || []), ...Object.keys(t.subMentions || {})].filter(Boolean))];
+  const hintPaths = bundle.skillPaths.filter((p) => hints.some((h) => skillMatchesHintDir(p, h)));
+  const maxAllowed = Math.max(t.maxPaths || 8, Math.min(40, hintPaths.length));
+  if (hints.length && t.discovery === "social" && hintPaths.length) return hintPaths.slice(0, maxAllowed);
+  const rootMd = bundle.skillPaths.filter((p) => p.toLowerCase() === "skill.md");
   const otherPaths = bundle.skillPaths.filter((p) => !hintPaths.includes(p));
-  const hintQuota = Math.min(hintPaths.length, Math.max(1, Math.floor(maxAllowed / 2)));
-  return [...new Set([
-    ...hintPaths.slice(0, hintQuota),
-    ...pickRepresentativePaths(otherPaths, Math.max(0, maxAllowed - hintQuota)),
-  ])].slice(0, maxAllowed);
+  const hintQuota = Math.min(hintPaths.length, Math.max(1, maxAllowed - Math.min(otherPaths.length, 2)));
+  const rest = [...hintPaths.slice(0, hintQuota), ...pickRepresentativePaths(otherPaths, Math.max(0, maxAllowed - hintQuota))];
+  const picked = [...new Set([...rootMd, ...rest])];
+  return rootMd.length ? [rootMd[0], ...picked.filter((p) => p !== rootMd[0]).slice(0, Math.max(0, maxAllowed - 1))] : picked.slice(0, maxAllowed);
+}
+
+function mentionsForSkillPath({ t, skillPath, postCache }) {
+  const out = new Map();
+  const pl = String(skillPath || "").toLowerCase();
+  const repoLow = String(t.repo || "").toLowerCase();
+  const profiles = new Map();
+  const profileOf = (p) => {
+    if (!profiles.has(p.id)) profiles.set(p.id, analyzePostMentionProfile(p, 0));
+    return profiles.get(p.id);
+  };
+  function consider(m) {
+    for (const [pid, note] of Object.entries(m || {})) {
+      const p = postCache.get(pid);
+      if (!p) continue;
+      const textLower = `${p.title || ""}\n${p.content || ""}`.toLowerCase();
+      if (shouldKeepPostMention({ postTextLower: textLower, postProfile: profileOf(p), repoLow, skillPath }) && !out.has(pid)) {
+        out.set(pid, note);
+      }
+    }
+  }
+  consider(t.mentions);
+  for (const [hintPath, mMap] of Object.entries(t.subMentions || {})) {
+    if (!hintPath || !skillMatchesHintDir(skillPath, hintPath)) continue;
+    const filtered = {};
+    for (const [pid, note] of Object.entries(mMap || {})) {
+      const p = postCache.get(pid);
+      if (p && postTextMentionsHint(`${p.title || ""}\n${p.content || ""}`, hintPath)) filtered[pid] = note;
+    }
+    consider(filtered);
+  }
+  return out;
 }
 
 export async function runPipeline(options = {}) {
@@ -215,9 +235,13 @@ export async function runPipeline(options = {}) {
 
   try {
     if (!options.skipCrawl) {
-      await Promise.all((options.sources || defaultSources()).map(async (src) => {
+      await Promise.all((options.sources || defaultSources(options)).map(async (src) => {
         const record = { key: src.key, label: src.label, status: "running", count: 0, ms: 0, error: null };
         crawlState.sources.push(record);
+        if (src.enabled === false) {
+          Object.assign(record, { status: "disabled", ms: 0 });
+          return;
+        }
         const res = await runSourceWithTimeout(src, {
           parentSignal: signal,
           logger: localLog,
@@ -230,14 +254,22 @@ export async function runPipeline(options = {}) {
         if (res.status === "ok") stats.postsFetched += res.count;
         if (res.status === "backoff") log(`${src.label} 处于退避冷却期，本轮跳过`);
         else if (res.status === "cancelled") log(`${src.label} 已取消`);
-        else if (res.status === "ok") log(`${src.label} fetched ${res.count} posts in ${(res.ms / 1000).toFixed(1)}s`);
+        else if (res.status === "ok") log(`${src.label} fetched ${res.count} posts (${res.newCount ?? "?"} new) in ${(res.ms / 1000).toFixed(1)}s`);
         else log(`${src.label} failed: ${res.error}`);
       }));
     }
     throwIfCancelled();
 
     const maxUnprocessed = options.maxUnprocessed || 900;
-    const unprocessed = getUnprocessedPostsWithStaged(runId, maxUnprocessed);
+    let unprocessed = getUnprocessedPostsWithStaged(runId, (options.onlyPostSourceKeys || options.onlyPostIds) ? 1500 : maxUnprocessed);
+    if (Array.isArray(options.onlyPostIds) && options.onlyPostIds.length) {
+      const allowedIds = new Set(options.onlyPostIds.map(String));
+      unprocessed = unprocessed.filter((p) => allowedIds.has(p.id));
+    }
+    if (Array.isArray(options.onlyPostSourceKeys) && options.onlyPostSourceKeys.length) {
+      const allowedSrc = new Set(options.onlyPostSourceKeys);
+      unprocessed = unprocessed.filter((p) => allowedSrc.has(p.source_key || p.platform)).slice(0, maxUnprocessed);
+    }
     const maxKimiPosts = options.maxKimiPosts || 650;
     setStage("extracting", `模型提炼帖子链接 (${unprocessed.length} 篇)`);
     const extracted = await extractRecommendationsFromPosts(unprocessed, maxKimiPosts, {
@@ -246,25 +278,31 @@ export async function runPipeline(options = {}) {
     });
     throwIfCancelled();
 
-    const coreRepos = options.coreRepos || CORE_SKILL_REPOS;
+    const focused = options.focused === true;
+    const coreRepos = focused ? [] : (options.coreRepos || CORE_SKILL_REPOS);
     const coreMaxPaths = new Map(coreRepos.map((c) => [c.repo.toLowerCase(), c.maxPaths]));
     const discoveredRepos = new Map();
     const subMentionsByRepo = new Map();
-    const rootMentionsByRepo = new Map();
     for (const item of extracted) {
+      const itemIsRepoSeed = item.repoSeed === true;
       for (const rec of item.items || []) {
         const repoLow = rec.repo.toLowerCase();
         const hint = normalizeSubHint(rec.subPathHint);
-        mergeRepoTaskInto(discoveredRepos, { repo: rec.repo, hints: hint ? [hint] : [], maxPaths: coreMaxPaths.get(repoLow) || 8, priority: 40 }, {
-          mentions: { [item.postId]: rec.note || "" },
-          discovery: "social",
+        const discovery = itemIsRepoSeed || rec.discovery === "github" ? "github" : "social";
+        mergeRepoTaskInto(discoveredRepos, { repo: rec.repo, hints: hint ? [hint] : [], maxPaths: coreMaxPaths.get(repoLow) || (hint ? 20 : 8), priority: discovery === "github" ? 25 : 40 }, {
+          mentions: discovery === "social" ? { [item.postId]: rec.note || "" } : {},
+          discovery,
         });
+        if (discovery !== "social") continue;
+        const repoObj = discoveredRepos.get(repoLow);
         if (hint) {
           if (!subMentionsByRepo.has(repoLow)) subMentionsByRepo.set(repoLow, {});
           const sub = subMentionsByRepo.get(repoLow);
           sub[hint] = { ...(sub[hint] || {}), [item.postId]: rec.note || "" };
+          if (repoObj) repoObj.subMentions = { ...(repoObj.subMentions || {}), [hint]: { ...(repoObj.subMentions?.[hint] || {}), [item.postId]: rec.note || "" } };
         } else {
-          rootMentionsByRepo.set(repoLow, { ...(rootMentionsByRepo.get(repoLow) || {}), [item.postId]: rec.note || "" });
+          // Root-only repo mentions stay in repoObj.mentions and are partitioned
+          // per skill path at repo scan time via shouldKeepPostMention.
         }
       }
     }
@@ -272,7 +310,7 @@ export async function runPipeline(options = {}) {
       mergeRepoTaskInto(discoveredRepos, { repo: c.repo, priority: 100, maxPaths: c.maxPaths, discovery: "core" }, { discovery: "core" });
     }
     setStage("code_search", "GitHub 代码检索补充 SKILL.md 本体");
-    const seeds = options.skipCodeSearch ? [] : await collectCodeSearchSeeds(signal, localLog);
+    const seeds = (options.skipCodeSearch || focused) ? [] : await collectCodeSearchSeeds(signal, localLog);
     throwIfCancelled();
     for (const s of seeds) {
       mergeRepoTaskInto(discoveredRepos, {
@@ -282,23 +320,25 @@ export async function runPipeline(options = {}) {
     }
 
     for (const t of discoveredRepos.values()) {
-      if (!signal.aborted) stagePipelineTask(runId, { ...t, subMentions: subMentionsByRepo.get(t.repo) || t.subMentions || {}, rootMentions: rootMentionsByRepo.get(t.repo) || t.rootMentions || {} });
+      const subM = subMentionsByRepo.get(t.repo) || t.subMentions || {};
+      const metaWithSubs = Object.keys(subM).length ? { ...t.meta, subMentions: subM } : t.meta;
+      if (!signal.aborted) stagePipelineTask(runId, { ...t, meta: metaWithSubs, subMentions: subM });
     }
 
     const maxRepos = options.maxRepos || 320;
     const mergedRepos = new Map(discoveredRepos);
-    const persistedRepoTasks = getPipelineTasks({ kind: "repo", status: ["pending", "failed"], dueOnly: true, limit: Math.max(maxRepos * 3, 300) });
+    const persistedRepoTasks = focused ? [] : getPipelineTasks({ kind: "repo", status: ["pending", "failed"], dueOnly: true, limit: Math.max(maxRepos * 3, 300) });
     for (const t of persistedRepoTasks) {
       const full = rowToRepoTask(t);
-      full.subMentions = (discoveredRepos.get(t.targetKey)?.subMentions) || {};
-      full.rootMentions = (discoveredRepos.get(t.targetKey)?.rootMentions) || {};
+      full.subMentions = { ...(t.meta?.subMentions || {}), ...(discoveredRepos.get(t.targetKey)?.subMentions || {}) };
+      full.meta = { ...full.meta, ...(Object.keys(full.subMentions).length ? { subMentions: full.subMentions } : {}) };
       mergeRepoTaskInto(mergedRepos, { ...full, hints: t.hints, mentions: t.mentions, maxPaths: t.maxPaths }, { priority: t.priority });
     }
     for (const t of getStagedTasks(runId, "repo")) {
       mergeRepoTaskInto(mergedRepos, t);
     }
     const staleCutoff = Date.now() - 24 * 3600 * 1000;
-    for (const t of getPipelineTasks({ kind: "repo", status: "done", limit: 40 })) {
+    for (const t of (focused ? [] : getPipelineTasks({ kind: "repo", status: "done", limit: 40 }))) {
       if (new Date(t.updatedAt).getTime() < staleCutoff && !mergedRepos.has(t.targetKey)) {
         mergeRepoTaskInto(mergedRepos, rowToRepoTask(t));
       }
@@ -356,19 +396,34 @@ export async function runPipeline(options = {}) {
           return;
         }
         const paths = pickRepoPaths(t, bundle, coreMaxPaths);
-        const rootMentions = t.rootMentions && Object.keys(t.rootMentions).length ? t.rootMentions : t.mentions;
-        const subMentions = { ...(t.subMentions || {}), ...(subMentionsByRepo.get(t.repo) || {}) };
-        for (const p of paths) {
-          const mentionsMap = new Map(Object.entries(rootMentions || {}));
-          for (const [hintPath, mMap] of Object.entries(subMentions || {})) {
-            const leaf = leafNameOfPath(hintPath).toLowerCase();
-            const pl = p.toLowerCase();
-            if (pl.includes(hintPath.toLowerCase().replace(/\/skill\.md$/, "/")) || pl.endsWith("/" + leaf + "/skill.md") || pl.includes("/" + leaf + "/")) {
-              for (const [pid, note] of Object.entries(mMap || {})) mentionsMap.set(pid, note);
+        const postRows = [];
+        for (const pid of new Set([...Object.keys(t.mentions || {}), ...Object.values(t.subMentions || {}).flatMap((m) => Object.keys(m || {}))])) {
+          const pr = getPostWithStaged(runId, pid);
+          if (pr) postRows.push(pr);
+        }
+        const postCache = new Map(postRows.map((r) => [r.id, r]));
+        const repoLowKey = (bundle.meta.fullName || t.repo).toLowerCase();
+        const repoRootMap = t.mentions || {};
+        const hasRootSkillMd = (bundle.skillPaths || []).some((sp) => String(sp).toLowerCase() === "skill.md");
+        const matchedSpecificPids = new Set();
+        if (!hasRootSkillMd) {
+          for (const [pid, note] of Object.entries(repoRootMap)) {
+            const p = postCache.get(pid);
+            if (!p) continue;
+            const textLower = `${p.title || ""}\n${p.content || ""}`.toLowerCase();
+            const prof = analyzePostMentionProfile(p, 0);
+            const anySpecific = bundle.skillPaths.some((sp) => shouldKeepPostMention({ postTextLower: textLower, postProfile: prof, repoLow: repoLowKey, skillPath: sp }))
+              || Object.keys(t.subMentions || {}).some((hp) => hp && textLower.includes(hp.toLowerCase()));
+            if (!anySpecific && !matchedSpecificPids.has(pid) && shouldKeepRepoMention({ postTextLower: textLower, postProfile: prof, repoLow: repoLowKey, hasRootSkill: false })) {
+              stageLinkRepoMention(runId, repoLowKey, pid, note);
             }
           }
-          const repoFull = (bundle.meta.fullName || t.repo).toLowerCase();
-          const discovery = t.discovery === "social" || mentionsMap.size > 0 ? "social" : "github";
+        }
+        for (const p of paths) {
+          const mentionsMap = mentionsForSkillPath({ t, skillPath: p, postCache });
+          for (const pid of mentionsMap.keys()) matchedSpecificPids.add(pid);
+          const repoFull = repoLowKey;
+          const discovery = t.discovery === "social" || mentionsMap.size > 0 || Object.keys(repoRootMap).length > 0 ? "social" : "github";
           const skillTask = {
             kind: "skill",
             targetKey: taskKeyOf("skill", repoFull, p),
@@ -407,7 +462,7 @@ export async function runPipeline(options = {}) {
         for (const [pid, note] of mentionsMap) ex.mentionsMap.set(pid, note);
       }
     };
-    for (const t of getPipelineTasks({ kind: "skill", status: ["pending", "failed"], dueOnly: true, limit: Math.max((options.maxSkills || 480) * 3, 500) })) {
+    for (const t of (focused ? [] : getPipelineTasks({ kind: "skill", status: ["pending", "failed"], dueOnly: true, limit: Math.max((options.maxSkills || 480) * 3, 500) }))) {
       addSkillTask({ ...t, key: t.targetKey, meta: t.meta || {} });
     }
     for (const t of resolvedTasks) addSkillTask(t);
@@ -502,15 +557,23 @@ export async function runPipeline(options = {}) {
     throwIfCancelled();
 
     setStage("dedup", "候选对语义去重与原子发布");
-    const allRepoSkillsStmt = db.prepare("SELECT id FROM skills WHERE repo = ? AND duplicate_of IS NULL");
+    // Keep root-level SKILL.md rows linked to root-only mentions; sub-skills only keep
+    // mentions that specifically reference their path or an explicit skill name.
+    const allRootSkillStmt = db.prepare("SELECT id FROM skills WHERE repo = ? AND path = 'SKILL.md' AND duplicate_of IS NULL");
     for (const t of selectedRepoTasks) {
-      const rootMentions = Object.keys(t.rootMentions || {}).length ? t.rootMentions : null;
+      const rootMentions = Object.keys(t.mentions || {}).length ? t.mentions : null;
       if (!rootMentions || signal.aborted) continue;
-      for (const sk of allRepoSkillsStmt.all(t.repo.toLowerCase())) {
-        for (const [pid, note] of Object.entries(rootMentions)) stageLinkMention(runId, sk.id, pid, note);
+      const repoLow = t.repo.toLowerCase();
+      for (const sk of allRootSkillStmt.all(t.repo.toLowerCase())) {
+        for (const [pid, note] of Object.entries(rootMentions)) {
+          const pr = getPostWithStaged(runId, pid);
+          if (pr && shouldKeepPostMention({ postTextLower: `${pr.title || ""}\n${pr.content || ""}`.toLowerCase(), postProfile: analyzePostMentionProfile(pr, 0), repoLow, skillPath: sk.path })) {
+            stageLinkMention(runId, sk.id, pid, note);
+          }
+        }
       }
     }
-    const dd = options.skipLlmDedup ? { proposedMerges: 0, llmPairsChecked: 0 } : await semanticDedup({ runId, signal, chat: chatForPosts, logger: localLog });
+    const dd = (options.skipLlmDedup || focused) ? { proposedMerges: 0, llmPairsChecked: 0 } : await semanticDedup({ runId, signal, chat: chatForPosts, logger: localLog });
     stats.dedupProposed = dd.proposedMerges;
     stats.llmDedupPairsChecked = dd.llmPairsChecked;
     throwIfCancelled();
@@ -576,4 +639,104 @@ export async function runPipeline(options = {}) {
 
 export function cancelPipeline() {
   if (abortController) abortController.abort();
+}
+
+export async function runSourceBatch(options = {}) {
+  const keys = Array.isArray(options.keys) ? [...new Set(options.keys.map(String))] : [];
+  if (!keys.length) throw new Error("keys 不能为空");
+  reconcileRuns();
+  const ext = getActiveExternalRun();
+  if (crawlState.running || ext) throw new Error("已有抓取或提炼批次正在运行，请稍后再试");
+  const allDefs = listSourceDefs({ enabledOnly: false });
+  const byKey = new Map(allDefs.map((s) => [s.key, s]));
+  const defs = keys.map((k) => byKey.get(k)).filter(Boolean);
+  if (!defs.length) throw new Error(`未找到信源：${keys.join(", ")}`);
+
+  crawlState.running = true;
+  crawlState.stage = "crawling";
+  crawlState.stageLabel = `正在抓取信源：${defs.map((d) => d.label).join("、")}`;
+  crawlState.startedAt = new Date().toISOString();
+  crawlState.finishedAt = null;
+  crawlState.logs = [];
+  crawlState.sources = [];
+  crawlState.stats = null;
+  crawlState.error = null;
+  abortController = new AbortController();
+  const signal = abortController.signal;
+  const runId = createRun();
+  currentRunId = runId;
+  const localLog = (msg) => log(msg);
+  const started = Date.now();
+
+  try {
+    await Promise.all(defs.map(async (src) => {
+      const record = { key: src.key, label: src.label, status: "running", count: 0, ms: 0, error: null };
+      crawlState.sources.push(record);
+      const res = await runSourceWithTimeout(src, {
+        parentSignal: signal,
+        logger: localLog,
+        maxRetries: options.maxRetries ?? 0,
+        respectBackoff: options.respectBackoff !== false,
+        runId,
+      });
+      Object.assign(record, res);
+      if (res.status === "ok") log(`${src.label} fetched ${res.count} posts (${res.newCount ?? "?"} new) in ${(res.ms / 1000).toFixed(1)}s`);
+      else if (res.status === "backoff") log(`${src.label} 处于失败退避期，本轮跳过`);
+      else if (res.status === "error") log(`${src.label} failed: ${res.error}`);
+    }));
+    if (signal.aborted) throw cancelledError();
+    crawlState.stageLabel = "发布采集结果与信源健康度";
+    publishRunStaging(runId, { mentionProvenanceFilter: false, reconcileMerges: null });
+    const unprocessed = db.prepare("SELECT COUNT(*) AS c FROM posts WHERE processed = 0").get().c;
+    const stats = {
+      mode: "source_batch",
+      sources: Object.fromEntries(defs.map((d) => [d.key, crawlState.sources.find((s) => s.key === d.key)?.count || 0])),
+      postsFetched: crawlState.sources.reduce((acc, s) => acc + (s.count || 0), 0),
+      newPosts: crawlState.sources.reduce((acc, s) => acc + (s.newCount || 0), 0),
+      unprocessedPosts: unprocessed,
+      skillsAnalyzed: 0,
+      partialCoverage: unprocessed > 0,
+    };
+    crawlState.stats = stats;
+    crawlState.stage = "done";
+    crawlState.stageLabel = `信源采集完成（新增 ${stats.newPosts} 篇，待模型提炼 ${unprocessed} 篇）`;
+    finishRun(runId, "ok", stats, crawlState.logs.map((l) => l.text));
+    db.prepare("UPDATE runs SET staging_published = 1 WHERE id = ?").run(runId);
+    logEvent("crawl.source_batch.finished", { runId, durationMs: Date.now() - started, newPosts: stats.newPosts });
+    if (options.runAnalysisAfter !== false && !signal.aborted && options.runAnalysisAfter === true) {
+      // Only explicit admin runs chain straight into incremental extraction; background
+      // adaptive sweeps stay lightweight and defer extraction to cron / manual trigger.
+      const pendingCount = db.prepare("SELECT COUNT(*) AS c FROM posts WHERE processed = 0").get().c;
+      if (pendingCount > 0) {
+      const batchKeys = new Set(defs.map((d) => d.key));
+        logEvent("source_batch_followup_analysis", { keys: defs.map((d) => d.key), pendingCount });
+        return await runPipeline({
+          skipCrawl: true,
+          skipExternalCheck: true,
+          focused: true,
+          respectBackoff: false,
+          maxUnprocessed: 200,
+          maxKimiPosts: 160,
+          maxRepos: 80,
+          maxSkills: 140,
+          onlyPostSourceKeys: [...batchKeys],
+        });
+      }
+      return stats;
+    }
+    return stats;
+  } catch (e) {
+    try { clearRunStaging(runId); } catch {}
+    const cancelled = e.code === "ABORTED" || signal.aborted;
+    crawlState.stage = cancelled ? "idle" : "error";
+    crawlState.stageLabel = cancelled ? "已中止" : "信源采集出错";
+    crawlState.error = cancelled ? null : e.message;
+    finishRun(runId, cancelled ? "cancelled" : "error", { mode: "source_batch", error: e.message }, crawlState.logs.map((l) => l.text));
+    throw e;
+  } finally {
+    crawlState.running = false;
+    crawlState.finishedAt = new Date().toISOString();
+    abortController = null;
+    currentRunId = null;
+  }
 }

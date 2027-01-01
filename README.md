@@ -4,7 +4,7 @@
 
 ## 工作流程
 
-1. **采集帖子**：定时抓取 X、Reddit、GitHub Issues / Topics、Hacker News、dev.to、V2EX、掘金上与 Agent Skills 相关的讨论与推荐。所有爬虫、GitHub 请求与 fallback 检索共享同一 `AbortSignal`。
+1. **采集帖子**：每日 cron 全量采集与按源独立间隔的轻量增量采集并行，覆盖 11 个内置信源（X、Reddit、GitHub Issues/Discussions、Hacker News、Linux.do、Cursor 社区、OpenAI 社区、Anthropic 官方、V2EX、dev.to、掘金）。所有爬虫、GitHub 请求与 fallback 检索共享同一 `AbortSignal`。
 2. **提炼链接**：由模型判断帖子是否推荐技能并摘录链接与理由。调用凭证（receipt）持久化状态机：已成功结果直接复用、超时标记 `unknown` 不盲目重发、失败重试精确对账。
 3. **阅读实现并分类**：读取仓库 `SKILL.md` 原文，模型生成中文摘要、需求短语、依赖与分类，再经确定性合并与候选对语义去重。
 4. **按需求检索**：默认执行零 Token 本地混合检索；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
@@ -32,8 +32,8 @@
 - **分步组合衔接**：当格式对缺少一步到位的转换器时，在结果提示条下方（主列表上方）给出具体分步方案（如「用上方 PPT 技能提取内容后，交给以下工具生成 Word」），按上游解析 / 下游生成能力筛选并去重同名技能，不混入主结果 `total` 与评测口径。检索进行中清空旧计数与旧衔接卡片，标题显示「需求检索中」。
 - **首查响应与向量预热**：HTTP 检索等待本地向量索引最多 1.2 秒，未就绪时先返回本地混合检索结果并在后台继续构建向量，非测试环境向量矩阵落盘到数据目录（`semantic-vectors.json` / `.bin`），避免首次冷启动干等全库编码。
 - **前端契约**：`POST /api/search` 返回首屏 30 条、真实 `total` 与跳过自身维度的 `facets`；后续筛选、排序、关键字过滤与「加载更多」通过 `GET /api/search/results` 跨全量池分页（带请求取消与序号防竞态）。
-- **排序与角标一致**：综合推荐严格按卡片展示的综合匹配分降序（弱相关的「相关参考」项沉底），语义匹配按相关度降序（此时卡片角标同步显示「语义相关度」），AI 精排模式按模型盲评综合分优先排序。信号快照随查询缓存一并持久化，首页、筛选、排序与翻页共享同一候选集。
-- 普通列表分 = `0.25 × 可信度 + 0.35 × 社区推荐 + 0.20 × 维护活跃 + 0.20 × 内容质量`；搜索综合分 = `0.65 × 相关性 + 0.14 × 可信度 + 0.10 × 社区推荐 + 0.06 × 维护活跃 + 0.05 × 内容质量`。
+- **排序与角标一致**：综合推荐严格按卡片展示的「综合匹配分」降序（弱相关的「相关参考」项沉底），卡片展示分、线上首屏排序与离线 SkillBench 评测共用同一分数，不会出现低分排在高分前。语义匹配按相关度降序（此时卡片角标同步显示「语义相关度」），AI 精排模式按模型盲评综合分优先排序。信号快照随查询缓存一并持久化，首页、筛选、排序与翻页共享同一候选集。
+- 普通列表分 = `0.25 × 可信度 + 0.35 × 社区推荐 + 0.20 × 维护活跃 + 0.20 × 内容质量`；五维质量信誉分 = `0.65 × 需求相关性 + 0.14 × 可信度 + 0.10 × 社区推荐 + 0.06 × 维护活跃 + 0.05 × 内容质量`；卡片展示的综合匹配分 = `0.65 × 需求相关性 + 0.35 × 五维质量信誉分`。
 
 ## 本地语义向量与搜索经验库（零 Token）
 
@@ -74,17 +74,28 @@
 - `source_health` 记录来源最后成功/尝试时间、连续失败次数与退避重试时间；批次历史记录耗时、覆盖率与 backlog 余量。
 - 帖子正文入库截断为 4000 字（作者字段截断为 64 字）；90 天后截断为 1200 字，超期且无推荐关联、无未完成任务引用的帖子删除（可用 `POST_RETENTION_DAYS` 调整，最低 30 天）。定期清理过期搜索缓存、回执、限流桶、事件去重记录与残留 staging 行。
 
-## 数据源说明
+## 数据源说明与信源治理
 
-| 平台 | 抓取方式 |
-| --- | --- |
-| X (Twitter) | Jina Reader + DuckDuckGo / Yahoo Japan 检索、GitHub README 推文链接、`x.com` 公开时间线（Playwright 拦截 GraphQL），统一经 FxTwitter 公开接口取全文 |
-| Reddit | Redlib 开源前端（`playwright-core` 驱动本机 Chrome/Chromium），覆盖关键词搜索、相关板块与评论链接 |
-| GitHub | 官方 REST / Search API（Issues、Topics 与 `filename:SKILL.md` 代码检索） |
-| Hacker News | Algolia HN 公开 API |
-| dev.to | 官方 Articles API |
-| V2EX | SOV2EX 公开检索接口 + V2EX 官方 Topics / Replies API |
-| 掘金 | 掘金公开搜索接口 + 文章详情页解析 |
+| 内置键 | 平台 | 抓取方式 | 默认角色 | 默认间隔 |
+| --- | --- | --- | --- | --- |
+| `x` | X (Twitter) | DuckDuckGo / Yahoo Japan / Jina 检索、GitHub README 推文链接、公开时间线（Playwright），经 FxTwitter 取全文与赞/回复 | `editorial` | 360 分钟 |
+| `reddit` | Reddit | Redlib 开源前端（`playwright-core` 驱动本机 Chrome/Chromium），关键词搜索、相关板块与评论 | `editorial` | 360 分钟 |
+| `github` | GitHub | 官方 REST / GraphQL API（Issues、Discussions、Topics；过滤 bot 与纯内部开发工单） | `editorial` | 240 分钟 |
+| `hackernews` | Hacker News | Algolia HN 公开 API（区分故事积分与评论帖） | `editorial` | 240 分钟 |
+| `linuxdo` | Linux.do | 官方 `tag/skill.rss` / `tag/skills.rss` / `tag/claude-code.rss` + Discourse JSON 首楼全文、赞数与回复数补全，历史缺赞帖自动入回填队列（单轮上限 28 条），剥离推广声明模板并排除纯逆向/卖课噪音 | `editorial` | 180 分钟 |
+| `cursor_forum` | Cursor 社区 | Discourse 公开搜索 API（标题限定 `in:title`）+ JSON 首楼详情，仅保留含非元数据仓库链接或安装命令的技能分享 | `editorial` | 180 分钟 |
+| `openai_forum` | OpenAI 社区 | Discourse 公开搜索 API（`codex skills` / `agent skills` / `SKILL.md`）+ JSON 首楼详情 | `editorial` | 360 分钟 |
+| `anthropic` | Anthropic / Claude 官方 | 官方文档 `.md` 直取（`platform.claude.com` / `code.claude.com`）+ `claude.com` sitemap 技能主题文章与 changelog，精准提取 `<article>`/`<main>` 正文与 GitHub 链接，剔除导航样板 | `editorial` | 360 分钟 |
+| `v2ex` | V2EX | SOV2EX 公开检索接口 + V2EX 官方 Topics / Replies API | `editorial` | 360 分钟 |
+| `devto` | dev.to | 官方 Articles API + 文章详情正文解析 | `hot_signal` | 720 分钟 |
+| `juejin` | 掘金 | 掘金公开搜索接口 + 文章详情页解析 | `hot_signal` | 720 分钟 |
+
+- **信源角色分层**：借鉴 AIHOT 的一手与信号源分层，`participation = editorial` 的信源作为推荐证据主体；`participation = hot_signal`（如 dev.to、掘金或自行添加的转载/聚合源）正常走提炼入库，但仅作热度与交叉佐证信号，其关联在社区推荐与近期热度权重中按折扣计入（权重 0.25）。确定性零 Token 提炼仅用于 `deterministicSourceKeys` 指定的源（默认仅 `anthropic` 官方文档，按正文精准匹配 GitHub 仓库与子技能路径直接建立关联）。管理员可在信源管理页修改角色。
+- **自适应独立调度**：内置调度器每分钟巡检 `source_health.next_run_at` 到期的启用信源（每轮最多 4 个），通过 `runSourceBatch` 做轻量采集（只抓源与更新健康度、游标 `cursor_json` 水位线和 `next_run_at`，不立即消耗 Kimi 额度；`SOURCE_AUTO_SCHEDULE=0` 可关闭）。空跑 ≥2 次或极低产（`perDay <= 0.1`）自动拉长间隔，连续失败 ≥2 次按 1.5 倍退避（封顶各源 `maxMinutes`）。手动点「抓一次」会执行 `runSourceBatch` 并立即联动一次增量提炼（`runPipeline({ skipCrawl: true })`）。
+- **子技能精准追踪与证据收敛**：子技能推荐线索按子路径持久化在仓库任务的 `meta.subMentions` 中，后续新发现子技能 hint 可重开已完成任务做精准补抓，安装命令 `--skill <name>` 解析为对应 `subPath`。推荐关系拆为两张表——`mentions` 只存**点名推荐具体技能**（帖子给出具体子路径 URL、`--skill` 参数、`repo@skill` 或推荐根目录 `SKILL.md`），`repo_mentions` 存**推荐整个仓库**（帖子只贴 `owner/repo` 根链接且未点名具体子技能）。`reconcileAllMentionEvidence`（支持按 `scopePostIds` / `scopeRepos` 局部收敛）在发布与定时维护中统一清理越界关联、防串号与超量扩散。`issues` / `pull` / `releases` 等非仓库推荐链接不计入仓库出处，bot 账号一律过滤。
+- **平台口径统一**：侧栏平台计数、卡片平台徽章和 `platform` 筛选三处口径一致，均统计非 `ghrepo:` 仓库种子的具体点名 `mentions`；`hot_signal` 来源的点名称可以显示徽章并参与筛选，但在推荐打分权重中折价。仓库级 `repo_mentions` 单独展示为「推荐整个仓库」胶囊。
+- **帖子流原生指标与排序**：帖子卡片展示各平台原生指标（GitHub Star / 评论、X 与 Reddit 赞 / 评论、HN 积分 / 评论、Linux.do 与论坛赞 / 回复），技能芯片代表点名推荐，仓库胶囊点击弹出该仓库已收录技能列表，仓库链接胶囊直达 GitHub。默认排序对 `hot_signal` 来源降权、对单帖关联数过多的合集帖防霸榜；支持平台、时间、关键词与「只看已关联推荐」筛选。
+- **自定义信源与管理页**：信源管理页支持按角色筛选、启停、调整角色与间隔、「抓一次」聚焦采集并只提炼本批信源的待处理帖（上限 200 篇未处理帖、80 个仓库任务），以及添加自定义信源（支持 `discourse_rss`、`discourse_json`、`rss`、`sitemap` 四类，配置 `urls`、可选 `urlPrefix`、`urlPattern`、`includeKeywords`、`excludeKeywords`、`detailBudget` 等）。新增/编辑表单提供「先预览」草稿试抓（只抓取不落库），内置源试抓预览有独立的 22–28 秒预算，慢浏览器源（X、Reddit）按预算提前截断详情补抓；保存和预览前均执行 `validateSourceSpec`（拒绝内网/回环 IP、URL 内嵌凭据、未知配置键和非法正则）与 `assertSourceNetworkTargets`（DNS 解析后拦截私网目标）。
 
 请遵守各平台服务条款与 robots 规则，合理控制抓取频率。采集结果仅作索引，版权归原作者与仓库所有。
 
@@ -119,7 +130,7 @@ npm start
 | `npm run eval:body` | 仅运行 23 条纯正文 `bodyOnly` 案例（剥离 `summary/tags/needs/repo_desc`，不注入 `frontmatter_desc`） |
 | `npm run icons:sync` | 从 `@neaticons/react` 同步图标到 `public/icons-data.js` |
 
-SkillBench 共 103 条用例：80 条主评测案例（35 dev + 45 holdout）+ 23 条独立纯正文案例。`bodyOnly` 用例在正文评测中严格只使用 `name` 与 `body_sections`，用于验证检索不依赖模型生成的摘要和标签。当前快照门禁实测：主集 `Hit@3` 97.5%（`Hit@10` 100%）、holdout `Hit@3` 95.6%、`hardNeg` 1.3%；纯正文案例 `Hit@3` 73.9%、`Hit@10` 91.3%、`RecallHit@20` 91.3%。
+SkillBench 共 103 条用例：80 条主评测案例（35 dev + 45 holdout）+ 23 条独立纯正文案例。`bodyOnly` 用例在正文评测中严格只使用 `name` 与 `body_sections`，用于验证检索不依赖模型生成的摘要和标签。当前快照门禁实测：主集 `Hit@3` 96.3%（`Hit@10` 98.8%、`RecallHit@20` 100%）、holdout `Hit@3` 95.6%、`hardNeg` 0%；纯正文案例 `Hit@3` 73.9%、`Hit@10` 82.6%、`RecallHit@20` 91.3%。
 
 CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，依次执行 lockfile 一致性检查（`npm ci --dry-run` + `npm ci`）、`npm audit --omit=dev`、CycloneDX SBOM 生成与校验、`npm run check`（含真实子进程启动检查）、`npm run model:fetch`（下载本地向量模型并校验 SHA-256）、`npm test`、`npm run eval:gate`、独立环境启动服务检查、Playwright 安装与 `npm run test:smoke`。CI 环境无本地 `data/skills.db` 时，`--check` 校验已提交快照的结构、索引版本与自洽性。
 
@@ -144,6 +155,7 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `SERVER_REQUEST_TIMEOUT_MS` / `SERVER_HEADERS_TIMEOUT_MS` / `SERVER_KEEPALIVE_TIMEOUT_MS` / `SERVER_MAX_CONNECTIONS` | `45000` / `10000` / `5000` / `512` | Node 连接与请求超时、最大连接数 |
 | `POST_MAX_OFFSET` / `POST_RETENTION_DAYS` | `5000` / `90` | 分页最大偏移与帖子保留天数 |
 | `CRAWL_CRON` | `20 3 * * *` | 5 段 cron 定时表达式 |
+| `SOURCE_AUTO_SCHEDULE` | `1` | 按源自适应间隔每分钟巡检轻量采集开关（设 `0` 关闭，只保留 cron 与手动抓取） |
 | `BACKUP_ENABLED` / `BACKUP_INTERVAL_MS` | `1` / `86400000` | 自动在线备份开关与间隔（毫秒），备份写入数据目录 `backups/` |
 | `SKILLS_CATCH_DATA_DIR` | `./data` | SQLite 数据目录、备份目录与安全盐文件目录 |
 | `SEMANTIC_SEARCH_ENABLED` | `1` | 本地 ONNX 向量召回开关（设 `0` 关闭，退回纯词法检索） |
@@ -160,16 +172,18 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 - `POST /api/search`：自然语言检索，Body `{"query": "...", "ai": false, "filters": {...}}`；`ai: true` 才启用模型精排
 - `GET /api/search/results`：参数 `key`、`offset`、`limit` 以及筛选/排序字段，对全量匹配池过滤排序分页
 - `POST /api/feedback`：切换点赞或收藏，Body `{"id", "kind": "up"|"save"}`
-- `GET /api/posts`：原始推荐帖子流（支持 `offset` 上限保护或 `cursor` 分页，返回 `nextCursor`）
+- `GET /api/posts`：原始推荐帖子流（支持 `platform`、`time`、`sort`、`linked`、`q` 筛选及 `offset` 上限保护或 `cursor` 分页，返回具体推荐 `skills` 与仓库级推荐 `repoLinks`）
 - `POST /api/events`：客户端行为事件上报（携带 `eventId` 与有效 `eventTokens` 且在每日上限内才写入 `verified=1` 漏斗统计；排序只参考正向复制转化率，上限 +2 分）
 - `GET /api/health`：默认仅返回存活状态；管理员附加 `?full=1` 返回详细自检、漏斗、预算与审计摘要
 - `POST /api/crawl`、`POST /api/crawl/stop`、`GET /api/crawl/status`：抓取触发与中止需管理员权限；匿名 `status` 仅返回运行布尔值与简化阶段文案
+- `POST /api/admin/sources/preview`：管理员试抓预览（传 `{ key }` 或草稿 `{ source }`，只抓取返回样本不写库，有限流与审计）
+- `POST /api/admin/sources/control`、`POST /api/admin/sources/save`、`POST /api/admin/sources/delete`：管理员信源启停/角色/间隔调整、自定义源新增/编辑（含 SSRF 目标校验）与删除（仅自定义源可删）
 
 ## 目录结构
 
 ```text
 src/
-  crawlers/           # 各平台抓取器（统一 AbortSignal 与失败分类记录）
+  crawlers/           # 各平台抓取器与通用 Discourse/RSS/Sitemap 抓取器（统一 AbortSignal 与失败分类记录）
   db/                 # SQLite 持久化模块：connection、schema、skills、receipts、tasks、staging、ops
   db.mjs              # db 门面（re-export）与默认连接导出
   pipeline/           # 流水线子模块：analyze、extract-posts、sources、dedup-stage
@@ -188,7 +202,7 @@ src/
   security.mjs        # 可信代理、持久令牌桶限流、配额、防注入清洗与管理鉴权
   server.mjs          # HTTP 服务、DTO 分离与定时任务
 public/
-  js/                 # common.mjs、cover.mjs、render.mjs（ES 模块拆分）
+  js/                 # common.mjs、cover.mjs、render.mjs、post-card.mjs、sources-admin.mjs、source-manager.mjs
   app.js              # 前端交互、状态管理与服务端分页联动
   fonts/              # Noto Serif SC / Cormorant Garamond 自托管字体分片
 scripts/              # 跑批、快照导出与校验、SkillBench 门禁、仓库自检与图标同步

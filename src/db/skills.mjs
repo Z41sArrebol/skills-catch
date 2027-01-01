@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import "./schema.mjs";
 import { db, inTransaction } from "./connection.mjs";
 import { computeQualityScore, computeTrustScore, computeSocialScore, computeMaintainScore } from "../scoring.mjs";
@@ -48,11 +49,16 @@ export function bumpHistoryEpoch() {
   `).run();
 }
 
+function postContentHash(p) {
+  return crypto.createHash("sha1").update(String(p.title || "") + "\n" + String(p.content || "")).digest("hex").slice(0, 16);
+}
+
 export function upsertPost(p) {
   const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
+  const contentHash = postContentHash(p);
   db.prepare(`
-    INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed, source_key, content_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -62,21 +68,25 @@ export function upsertPost(p) {
       likes = COALESCE(excluded.likes, posts.likes),
       comments = COALESCE(excluded.comments, posts.comments),
       created_at = COALESCE(excluded.created_at, posts.created_at),
-      fetched_at = excluded.fetched_at
+      fetched_at = excluded.fetched_at,
+      source_key = COALESCE(NULLIF(excluded.source_key, ''), posts.source_key),
+      content_hash = excluded.content_hash,
+      processed = CASE WHEN posts.processed = 0 OR excluded.content_hash != COALESCE(posts.processed_hash, '') THEN 0 ELSE 1 END
   `).run(
     p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
-    String(p.content || "").slice(0, 4000), p.score || 0,
+    String(p.content || "").slice(0, 14000), p.score || 0,
     p.stars ?? null, p.likes ?? null, p.comments ?? null,
-    createdAt, new Date().toISOString(),
+    createdAt, new Date().toISOString(), String(p.sourceKey || p.source_key || ""), String(contentHash),
   );
 }
 
 export function upsertPostToTable(table, runId, p) {
   const now = new Date().toISOString();
   const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
+  const contentHash = postContentHash(p);
   db.prepare(`
-    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, source_key, content_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(run_id, id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -86,12 +96,14 @@ export function upsertPostToTable(table, runId, p) {
       likes = COALESCE(excluded.likes, ${table}.likes),
       comments = COALESCE(excluded.comments, ${table}.comments),
       created_at = COALESCE(excluded.created_at, ${table}.created_at),
-      fetched_at = excluded.fetched_at
+      fetched_at = excluded.fetched_at,
+      source_key = COALESCE(NULLIF(excluded.source_key, ''), ${table}.source_key),
+      content_hash = excluded.content_hash
   `).run(
     runId, p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
-    String(p.content || "").slice(0, 4000), p.score || 0,
+    String(p.content || "").slice(0, 14000), p.score || 0,
     p.stars ?? null, p.likes ?? null, p.comments ?? null,
-    createdAt, now,
+    createdAt, now, String(p.sourceKey || p.source_key || ""), String(contentHash),
   );
 }
 
@@ -104,7 +116,7 @@ export function getAllPosts(limit = 1000) {
 }
 
 export function markPostsProcessed(ids) {
-  const stmt = db.prepare("UPDATE posts SET processed = 1 WHERE id = ?");
+  const stmt = db.prepare("UPDATE posts SET processed = 1, processed_hash = COALESCE(NULLIF(content_hash, ''), processed_hash) WHERE id = ?");
   for (const id of ids) stmt.run(id);
 }
 
@@ -297,12 +309,18 @@ export function linkMention(skillId, postId, note = "") {
 
 export function getMentionsForSkill(skillId) {
   return db.prepare(`
-    SELECT m.note, p.id AS post_id, p.platform, p.title, p.url, p.author, p.score, p.created_at, p.content
+    SELECT m.note, p.id AS post_id, p.platform, p.title, p.url, p.author, p.score, p.likes, p.comments, p.created_at, p.content, 'specific' AS scope
     FROM mentions m JOIN posts p ON p.id = m.post_id
     WHERE m.skill_id = ?
-    ORDER BY p.score DESC, p.created_at DESC
-    LIMIT 20
-  `).all(skillId);
+    UNION
+    SELECT rm.note, p.id AS post_id, p.platform, p.title, p.url, p.author, p.score, p.likes, p.comments, p.created_at, p.content, 'repo' AS scope
+    FROM repo_mentions rm
+    JOIN skills s ON LOWER(s.repo) = LOWER(rm.repo) AND s.id = ?
+    JOIN posts p ON p.id = rm.post_id
+    WHERE NOT EXISTS (SELECT 1 FROM mentions m2 WHERE m2.skill_id = ? AND m2.post_id = p.id)
+    ORDER BY score DESC, created_at DESC
+    LIMIT 30
+  `).all(skillId, skillId, skillId);
 }
 
 export function addVote(skillId, kind, delta) {
@@ -356,14 +374,32 @@ export function getUserVotes(ipHash) {
 export function getStats() {
   const skillCount = db.prepare("SELECT COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL").get().c;
   const postCount = db.prepare("SELECT COUNT(*) AS c FROM posts").get().c;
-  const mentionCount = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c;
+  const mentionCount = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c
+    + db.prepare("SELECT COUNT(*) AS c FROM repo_mentions").get().c;
   const byPlatform = {};
   for (const r of db.prepare(`
-    SELECT p.platform, COUNT(DISTINCT m.skill_id) AS skills, COUNT(DISTINCT p.id) AS posts
-    FROM mentions m JOIN posts p ON p.id = m.post_id
-    GROUP BY p.platform
+    SELECT platform, COUNT(DISTINCT skillId) AS skills, COUNT(DISTINCT postId) AS posts
+    FROM (
+      SELECT p.platform AS platform, m.skill_id AS skillId, p.id AS postId
+      FROM mentions m JOIN posts p ON p.id = m.post_id
+      WHERE p.id NOT LIKE 'ghrepo:%'
+    )
+    GROUP BY platform
   `).all()) {
     byPlatform[r.platform] = { skills: r.skills, posts: r.posts };
+  }
+  const repoByPlatform = {};
+  for (const r of db.prepare(`
+    SELECT p.platform AS platform, COUNT(DISTINCT LOWER(rm.repo)) AS repos
+    FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id
+    WHERE p.id NOT LIKE 'ghrepo:%'
+    GROUP BY p.platform
+  `).all()) {
+    repoByPlatform[r.platform] = Number(r.repos || 0);
+  }
+  for (const [plat, repos] of Object.entries(repoByPlatform)) {
+    if (!byPlatform[plat]) byPlatform[plat] = { skills: 0, posts: 0 };
+    byPlatform[plat].repoMentions = repos;
   }
   const postPlatforms = {};
   for (const r of db.prepare("SELECT platform, COUNT(*) AS c FROM posts GROUP BY platform").all()) {
@@ -485,6 +521,7 @@ export function querySkillList(params = {}) {
   const discovery = String(params.discovery || "");
   const verification = String(params.verification || "");
   const risk = String(params.risk || "");
+  const repo = String(params.repo || "").trim().slice(0, 100).toLowerCase();
   const sort = String(params.sort || "hot");
   const q = String(params.q || "").trim().toLowerCase().slice(0, 80);
   const minStars = Math.max(0, parseInt(params.minStars || "0", 10) || 0);
@@ -492,7 +529,7 @@ export function querySkillList(params = {}) {
   const offset = Math.min(maxOffset, Math.max(0, parseInt(params.offset || "0", 10) || 0));
   const limit = Math.min(60, Math.max(1, parseInt(params.limit || "30", 10) || 30));
 
-  const cacheKey = JSON.stringify({ category, platform, runtime, discovery, verification, risk, sort, q, minStars, offset, limit, epoch: getDataEpoch() });
+  const cacheKey = JSON.stringify({ category, platform, runtime, discovery, verification, risk, repo, sort, q, minStars, offset, limit, epoch: getDataEpoch() });
   if (listCache.key === cacheKey && Date.now() - listCache.at < 15_000) {
     return { ...listCache.payload, fromCache: true };
   }
@@ -502,6 +539,7 @@ export function querySkillList(params = {}) {
   const sqlConds = ["s.duplicate_of IS NULL", "s.availability NOT IN ('deleted', 'repo_missing')", "s.takedown_status != 'removed'"];
   const sqlArgs = [];
   if (category) { sqlConds.push("s.category = ?"); sqlArgs.push(category); }
+  if (repo) { sqlConds.push("LOWER(s.repo) = ?"); sqlArgs.push(repo); }
   if (runtime) { sqlConds.push("s.runtime = ?"); sqlArgs.push(runtime); }
   if (discovery) { sqlConds.push("s.discovery = ?"); sqlArgs.push(discovery); }
   if (risk && RISK_LEVEL_META[risk]) { sqlConds.push("s.risk_level = ?"); sqlArgs.push(risk); }
@@ -511,7 +549,9 @@ export function querySkillList(params = {}) {
   else if (verification === "needs_review") sqlConds.push("s.verification_state IN ('needs_review', 'stale')");
   if (minStars) { sqlConds.push("s.stars >= ?"); sqlArgs.push(minStars); }
   if (platform) {
-    sqlConds.push("EXISTS (SELECT 1 FROM mentions m JOIN posts p ON p.id = m.post_id WHERE m.skill_id = s.id AND p.platform = ?)");
+    sqlConds.push(`(
+      EXISTS (SELECT 1 FROM mentions m JOIN posts p ON p.id = m.post_id WHERE m.skill_id = s.id AND p.platform = ? AND p.id NOT LIKE 'ghrepo:%')
+    )`);
     sqlArgs.push(platform);
   }
   if (q) {
@@ -598,22 +638,60 @@ function rebuildSkillSocialMetrics() {
       COUNT(DISTINCT m.post_id) AS mentionsCount,
       COUNT(DISTINCT p.platform) AS platformCount,
       COUNT(DISTINCT p.author) AS authorCount,
-      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN p.author END) AS socialAuthors,
-      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN p.platform END) AS socialPlatforms,
+      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.author END) AS socialAuthors,
+      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.platform END) AS socialPlatforms,
       COALESCE(SUM(p.score), 0) AS engagement,
-      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' THEN COALESCE(p.score, 0) * 1.0 / sq.cnt ELSE 0 END), 0) AS weightedEngagement,
-      COALESCE(SUM(1.0 / sq.cnt), 0) AS specificMentions,
-      COALESCE(SUM(EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0)), 0) AS recencyWeight
+      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN COALESCE(p.likes, p.score, 0) * 1.0 / MAX(1.0, sq.cnt * 0.5) ELSE 0 END), 0) AS weightedEngagement,
+      COALESCE(SUM(CASE WHEN sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN 1.0 / sq.cnt ELSE 0 END), 0) AS specificMentions,
+      COALESCE(SUM(CASE WHEN sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' THEN EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) * CASE WHEN COALESCE(sh.participation, 'editorial') = 'editorial' THEN 1.0 ELSE 0.25 END ELSE 0 END), 0) AS recencyWeight
     FROM mentions m JOIN posts p ON p.id = m.post_id
+    LEFT JOIN source_health sh ON sh.source = COALESCE(NULLIF(p.source_key, ''), p.platform)
     JOIN (SELECT post_id, COUNT(DISTINCT skill_id) AS cnt FROM mentions GROUP BY post_id) sq ON sq.post_id = m.post_id
     GROUP BY m.skill_id
   `).all()) {
     map.set(r.skillId, r);
   }
   const platforms = new Map();
-  for (const r of db.prepare("SELECT DISTINCT m.skill_id AS skillId, p.platform FROM mentions m JOIN posts p ON p.id = m.post_id").all()) {
+  for (const r of db.prepare("SELECT DISTINCT m.skill_id AS skillId, p.platform FROM mentions m JOIN posts p ON p.id = m.post_id WHERE p.id NOT LIKE 'ghrepo:%'").all()) {
     if (!platforms.has(r.skillId)) platforms.set(r.skillId, []);
     platforms.get(r.skillId).push(r.platform);
+  }
+
+  const repoAgg = new Map();
+  for (const r of db.prepare(`
+    SELECT LOWER(rm.repo) AS repoLow,
+      COUNT(DISTINCT rm.post_id) AS repoPosts,
+      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.author END) AS repoAuthors,
+      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) ELSE 0 END), 0) AS repoRecency,
+      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN COALESCE(p.likes, p.score, 0) ELSE 0 END), 0) AS repoLikes
+    FROM repo_mentions rm
+    JOIN posts p ON p.id = rm.post_id
+    LEFT JOIN source_health sh ON sh.source = COALESCE(NULLIF(p.source_key, ''), p.platform)
+    GROUP BY LOWER(rm.repo)
+  `).all()) {
+    repoAgg.set(r.repoLow, { ...r, platforms: [], socialPlatforms: new Set() });
+  }
+  for (const r of db.prepare("SELECT DISTINCT LOWER(rm.repo) AS repoLow, p.platform FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id").all()) {
+    const agg = repoAgg.get(r.repoLow);
+    if (!agg) continue;
+    if (!agg.platforms.includes(r.platform)) agg.platforms.push(r.platform);
+  }
+  for (const sk of db.prepare("SELECT id, LOWER(repo) AS repoLow FROM skills WHERE duplicate_of IS NULL").all()) {
+    const agg = repoAgg.get(sk.repoLow);
+    const cur = map.get(sk.id);
+    if (!agg) {
+      if (cur) cur.repoMentionsCount = 0;
+      continue;
+    }
+    const base = cur || { mentionsCount: 0, platformCount: 0, authorCount: 0, socialAuthors: 0, socialPlatforms: 0, engagement: 0, weightedEngagement: 0, specificMentions: 0, recencyWeight: 0 };
+    map.set(sk.id, {
+      ...base,
+      socialAuthors: Number(base.socialAuthors || 0) + Math.min(agg.repoAuthors, 8) * 0.35,
+      socialPlatforms: Number(base.socialPlatforms || 0),
+      recencyWeight: Number(base.recencyWeight || 0) + Math.min(agg.repoRecency, 12) * 0.18,
+      weightedEngagement: Number(base.weightedEngagement || 0) + Math.min(agg.repoLikes, 5000) * 0.03,
+      repoMentionsCount: agg.repoPosts,
+    });
   }
   metricsCache = { at: Date.now(), map, platforms };
   return metricsCache;

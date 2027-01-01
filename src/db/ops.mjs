@@ -3,6 +3,7 @@ import { isPidAlive } from "./schema.mjs";
 import { computeSourceHealthRow, clearRunStaging, STAGING_TABLES } from "./staging.mjs";
 import { bumpDataEpoch, bumpIndexEpoch, upsertPost, refreshSkillVerificationState, invalidateSkillCaches } from "./skills.mjs";
 import { reconcilePipelineTasks } from "./tasks.mjs";
+import { reconcileAllMentionEvidence } from "../repo-mentions.mjs";
 
 export function reconcileRuns() {
   const running = db.prepare("SELECT id, pid, started_at FROM runs WHERE status = 'running'").all();
@@ -23,9 +24,11 @@ export function recordSourceResult(source, info) {
   const prev = db.prepare("SELECT * FROM source_health WHERE source = ?").get(source);
   const next = computeSourceHealthRow(prev, info);
   db.prepare(`
-    INSERT INTO source_health (source, last_attempt_at, last_success_at, last_count, fail_count, consecutive_failures, next_retry_at, last_error, last_duration_ms)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO source_health (source, label, kind, last_attempt_at, last_success_at, last_count, fail_count, consecutive_failures, next_retry_at, last_error, last_duration_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source) DO UPDATE SET
+      label = COALESCE(NULLIF(excluded.label, ''), source_health.label),
+      kind = COALESCE(NULLIF(excluded.kind, ''), source_health.kind),
       last_attempt_at = excluded.last_attempt_at,
       last_success_at = excluded.last_success_at,
       last_count = excluded.last_count,
@@ -35,8 +38,22 @@ export function recordSourceResult(source, info) {
       last_error = excluded.last_error,
       last_duration_ms = excluded.last_duration_ms
   `).run(
-    source, next.last_attempt_at, next.last_success_at, next.last_count, next.fail_count,
+    source, info.label || prev?.label || "", info.kind || prev?.kind || "builtin",
+    next.last_attempt_at, next.last_success_at, next.last_count, next.fail_count,
     next.consecutive_failures, next.next_retry_at, next.last_error, next.last_duration_ms,
+  );
+  db.prepare(`
+    UPDATE source_health SET
+      new_count = COALESCE(?, new_count), last_new_at = COALESCE(?, last_new_at),
+      empty_runs = COALESCE(?, empty_runs), parse_empty_runs = COALESCE(?, parse_empty_runs),
+      cursor_json = COALESCE(?, cursor_json),
+      participation = COALESCE(?, participation),
+      next_run_at = COALESCE(?, next_run_at),
+      interval_minutes = COALESCE(?, interval_minutes)
+    WHERE source = ?
+  `).run(
+    next.new_count ?? null, next.last_new_at ?? null, next.empty_runs ?? null, next.parse_empty_runs ?? null,
+    next.cursor_json ?? null, next.participation ?? null, next.next_run_at ?? null, next.interval_minutes ?? null, source,
   );
   return { consecutiveFailures: next.consecutive_failures, nextRetryAt: next.next_retry_at };
 }
@@ -119,6 +136,7 @@ export function pruneOldData() {
       DELETE FROM posts WHERE processed = 1
         AND fetched_at < ?
         AND NOT EXISTS (SELECT 1 FROM mentions m WHERE m.post_id = posts.id)
+        AND NOT EXISTS (SELECT 1 FROM repo_mentions rm WHERE rm.post_id = posts.id)
         AND NOT EXISTS (SELECT 1 FROM pipeline_task_posts tp JOIN pipeline_tasks t ON t.kind = tp.kind AND t.target_key = tp.target_key WHERE tp.post_id = posts.id AND t.status IN ('pending', 'failed'))
     `).run(isoDaysAgo(postRetentionDays));
     db.prepare("DELETE FROM vote_records WHERE created_at < ?").run(isoDaysAgo(62));
@@ -145,6 +163,28 @@ export function pruneOldData() {
     } catch {}
   }
   return out;
+}
+
+export function cleanHistoricalMentionSpam() {
+  const key = "mention_quality_v6";
+  if (db.prepare("SELECT value FROM meta_kv WHERE key = ?").get(key)) return { ran: false, removed: 0 };
+  let removed = 0;
+  let removedSpecific = 0;
+  inTransaction(() => {
+    const before = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c + db.prepare("SELECT COUNT(*) AS c FROM repo_mentions").get().c;
+    const specificBefore = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c;
+    reconcileAllMentionEvidence();
+    const after = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c + db.prepare("SELECT COUNT(*) AS c FROM repo_mentions").get().c;
+    const specificAfter = db.prepare("SELECT COUNT(*) AS c FROM mentions").get().c;
+    removed = Math.max(0, before - after);
+    removedSpecific = Math.max(0, specificBefore - specificAfter);
+    db.prepare("INSERT INTO meta_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, new Date().toISOString());
+  });
+  if (removed > 0 || removedSpecific > 0) {
+    bumpDataEpoch();
+    invalidateSkillCaches();
+  }
+  return { ran: true, removed, removedSpecific };
 }
 
 export function createRun() {

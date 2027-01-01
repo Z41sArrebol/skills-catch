@@ -167,7 +167,7 @@
             <button type="button" class="posts-q-clear hidden" id="postsQClear" aria-label="清空关键词" title="清空关键词">×</button>
           </form>
           <div class="posts-filter-actions">
-            <button type="button" class="chip-filter linked-toggle" id="postLinkedBtn" aria-pressed="false">只看已关联技能</button>
+            <button type="button" class="chip-filter linked-toggle" id="postLinkedBtn" aria-pressed="false">只看已关联推荐</button>
             <button type="button" class="posts-reset-btn hidden" id="postsResetBtn">重置筛选</button>
           </div>
         </div>
@@ -191,6 +191,7 @@
           <button class="pill-btn" id="sourceRunBtn">立即抓取</button>
         </div>
         <div class="coverage-strip" id="coverageStrip"></div>
+        <div id="sourceManagerPanel"></div>
         <div id="healthPanel"></div>
 
         <div class="sources-lower">
@@ -211,6 +212,27 @@
         <div id="reportQueuePanel"></div>
       </section>
     </main>
+  </div>
+
+  <!-- SOURCE PREVIEW MODAL -->
+  <div class="modal-backdrop hidden" id="sourcePreviewBackdrop">
+    <div class="crawl-modal spv-modal" role="dialog" aria-modal="true" aria-labelledby="sourcePreviewTitle">
+      <div class="cm-head">
+        <div class="cm-title" id="sourcePreviewTitle">试抓预览</div>
+        <button class="icon-btn" id="sourcePreviewCloseBtn" type="button" title="关闭" aria-label="关闭试抓预览"></button>
+      </div>
+      <div class="spv-body" id="sourcePreviewBody"></div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="repoSkillsBackdrop">
+    <div class="crawl-modal spv-modal" role="dialog" aria-modal="true" aria-labelledby="repoSkillsTitle">
+      <div class="cm-head">
+        <div class="cm-title" id="repoSkillsTitle">仓库收录技能</div>
+        <button class="icon-btn" id="repoSkillsCloseBtn" type="button" title="关闭" aria-label="关闭仓库技能列表"></button>
+      </div>
+      <div class="spv-body" id="repoSkillsBody"></div>
+    </div>
   </div>
 
   <!-- FEEDBACK / REPORT MODAL -->

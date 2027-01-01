@@ -155,7 +155,7 @@ function addColumnIfMissing(table, column, definition) {
   }
 }
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 11;
 
 const TRUST_COLUMN_DEFS = [
   ["verification_state", "TEXT NOT NULL DEFAULT 'discovered'"],
@@ -552,6 +552,34 @@ function runMigrations() {
     });
   }
 
+  if (version < 10) {
+    inTransaction(() => {
+      db.exec("PRAGMA user_version = 10");
+    });
+  }
+
+  if (version < 11) {
+    inTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS repo_mentions (
+          repo TEXT NOT NULL,
+          post_id TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (repo, post_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_repo_mentions_post ON repo_mentions(post_id);
+        CREATE TABLE IF NOT EXISTS repo_mentions_stage (
+          run_id INTEGER NOT NULL,
+          repo TEXT NOT NULL,
+          post_id TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (run_id, repo, post_id)
+        );
+        PRAGMA user_version = 11;
+      `);
+    });
+  }
+
   // Idempotent additive columns for databases already at user_version = 8.
   addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing("skill_events", "ip_hash", "TEXT NOT NULL DEFAULT ''");
@@ -561,6 +589,27 @@ function runMigrations() {
     for (const col of ["stars", "likes", "comments"]) {
       addColumnIfMissing(table, col, "INTEGER");
     }
+    addColumnIfMissing(table, "source_key", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(table, "content_hash", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(table, "processed_hash", "TEXT NOT NULL DEFAULT ''");
+  }
+  for (const table of ["source_health", "source_health_stage"]) {
+    if (!tableColumns(table).length) continue;
+    addColumnIfMissing(table, "label", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(table, "kind", "TEXT NOT NULL DEFAULT 'builtin'");
+    addColumnIfMissing(table, "enabled", "INTEGER NOT NULL DEFAULT 1");
+    addColumnIfMissing(table, "participation", "TEXT NOT NULL DEFAULT 'editorial'");
+    addColumnIfMissing(table, "interval_minutes", "INTEGER NOT NULL DEFAULT 360");
+    addColumnIfMissing(table, "next_run_at", "TEXT");
+    addColumnIfMissing(table, "new_count", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(table, "last_new_at", "TEXT");
+    addColumnIfMissing(table, "empty_runs", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(table, "parse_empty_runs", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(table, "config_json", "TEXT NOT NULL DEFAULT '{}'");
+    addColumnIfMissing(table, "cursor_json", "TEXT NOT NULL DEFAULT '{}'");
+  }
+  if (tableColumns("source_health_stage").length) {
+    addColumnIfMissing("source_health_stage", "extra_json", "TEXT NOT NULL DEFAULT ''");
   }
   if (tableColumns("search_history").length) {
     addColumnIfMissing("search_history", "skill_feedback", "TEXT NOT NULL DEFAULT '{}'");

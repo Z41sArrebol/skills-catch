@@ -60,7 +60,7 @@ function postMetricsHtml(p) {
   const score = Number(p.score || 0);
   const out = [];
   if (p.platform === "github") {
-    if (p.id.startsWith("ghissue:")) {
+    if (p.id.startsWith("ghissue:") || p.id.startsWith("ghdisc:")) {
       out.push(metricHtml("message-circle", "评论", fmtNum(p.comments ?? score), "该 Issue 的评论数"));
       if (p.likes != null) out.push(metricHtml("thumbs-up", "赞", fmtNum(p.likes), "该 Issue 收到的表情回应数"));
     } else {
@@ -84,9 +84,14 @@ function postMetricsHtml(p) {
   } else if (p.platform === "juejin") {
     out.push(metricHtml("thumbs-up", "赞", fmtNum(p.likes ?? score), "掘金文章点赞数"));
     if (p.comments != null) out.push(metricHtml("message-circle", "评论", fmtNum(p.comments), "掘金文章评论数"));
+  } else if (p.platform === "linuxdo" || p.platform === "cursor_forum" || p.platform === "openai_forum") {
+    if (p.likes != null) out.push(metricHtml("thumbs-up", "赞", fmtNum(p.likes), "主题点赞数"));
+    if (p.comments != null) out.push(metricHtml("message-circle", "回复", fmtNum(p.comments), "主题回复数"));
+  } else if (p.platform === "anthropic") {
+    out.push(`<span class="pi-metric pi-m-note" title="Anthropic 官方站点文章">${icon("book-open", 13)}<span class="pi-m-label">官方动态</span></span>`);
   } else {
-    out.push(metricHtml("thumbs-up", "赞", fmtNum(p.likes ?? score), "文章点赞数"));
-    if (p.comments != null) out.push(metricHtml("message-circle", "评论", fmtNum(p.comments), "文章评论数"));
+    if (p.likes != null || score) out.push(metricHtml("thumbs-up", "赞", fmtNum(p.likes ?? score), "点赞数"));
+    if (p.comments != null) out.push(metricHtml("message-circle", "评论", fmtNum(p.comments), "评论数"));
   }
   return out.join("");
 }
@@ -94,31 +99,42 @@ function postMetricsHtml(p) {
 export function postCardHtml(p, expanded = new Set()) {
   const pm = PLATFORM_META[p.platform] || { label: p.platform, short: p.platform, mark: "S" };
   const cleanBody = cleanPostBody(p);
-  const links = postRepoLinks(p);
   const skills = p.skills || [];
+  const repoLinks = (p.repoLinks || []).filter((r) => r.repo);
+  const links = [...postRepoLinks(p)];
+  for (const r of repoLinks) {
+    if (!links.some((l) => l.toLowerCase() === r.repo.toLowerCase())) links.push(r.repo);
+  }
   const linksOpen = expanded.has(`${p.id}:links`);
   const skillsOpen = expanded.has(`${p.id}:skills`);
 
-  const isGhIssue = p.platform === "github" && p.id.startsWith("ghissue:");
+  const isGhIssue = p.platform === "github" && (p.id.startsWith("ghissue:") || p.id.startsWith("ghdisc:"));
   const rawTitle = String(p.title || p.url);
   const displayTitle = p.platform === "github" ? rawTitle.replace(/\s*\(\d[\d,]*\s+stars?\)$/i, "") : rawTitle;
-  const subLabel = p.platform === "github" ? (isGhIssue ? "Issue" : "仓库") : "";
+  const subLabel = p.platform === "github" ? (p.id.startsWith("ghdisc:") ? "讨论" : (isGhIssue ? "Issue" : "仓库")) : "";
 
-  const linksBody = linksOpen
-    ? links.map((l) => `<a href="https://github.com/${esc(l)}" target="_blank" rel="noopener noreferrer" class="gh-pill">${icon("git-branch", 11)}<span class="gh-pill-txt">${esc(l)}</span></a>`).join("")
-    : links.slice(0, 2).map((l) => `<a href="https://github.com/${esc(l)}" target="_blank" rel="noopener noreferrer" class="gh-pill">${icon("git-branch", 11)}<span class="gh-pill-txt">${esc(l)}</span></a>`).join("");
-  const linksToggle = links.length > 2
-    ? `<button type="button" class="pi-more-btn" data-pi-toggle="links" data-pi-id="${esc(p.id)}" title="展开全部 ${links.length} 个 GitHub 仓库">${linksOpen ? "收起" : `+${links.length - 2}`}</button>`
+  const linksBody = (linksOpen ? links : links.slice(0, 1)).map((l) =>
+    `<a href="https://github.com/${esc(l)}" target="_blank" rel="noopener noreferrer" class="gh-pill" title="${esc(l)}">${icon("git-branch", 11)}<span class="gh-pill-txt">${esc(l)}</span></a>`
+  ).join("");
+  const linksToggle = links.length > 1
+    ? `<button type="button" class="pi-more-btn" data-pi-toggle="links" data-pi-id="${esc(p.id)}" title="展开全部 ${links.length} 个 GitHub 仓库">${linksOpen ? "收起" : `+${links.length - 1}`}</button>`
     : "";
 
   const narrow = typeof window !== "undefined" && window.innerWidth <= 760;
-  const skillLimit = narrow ? 2 : 3;
+  const skillLimit = narrow ? 1 : 2;
+  const repoLimit = narrow ? 1 : 1;
   const visibleSkills = skillsOpen ? skills : skills.slice(0, skillLimit);
-  const skillsBody = visibleSkills.map((s) =>
+  const visibleRepos = skillsOpen ? repoLinks : repoLinks.slice(0, repoLimit);
+  const skillChips = visibleSkills.map((s) =>
     `<button type="button" class="pi-skill-chip" data-open="${esc(s.id)}" title="${esc(s.note || s.name)}">${icon("package", 12)}<span class="pi-chip-txt">${esc(s.name)}</span></button>`
   ).join("");
-  const skillsToggle = skills.length > 1
-    ? `<button type="button" class="pi-more-btn" data-pi-toggle="skills" data-pi-id="${esc(p.id)}">${skillsOpen ? "收起" : `全部 ${skills.length}`}</button>`
+  const repoChips = visibleRepos.map((r) =>
+    `<button type="button" class="pi-skill-chip pi-repo-chip" data-pi-repo="${esc(r.repo)}" title="查看 ${esc(r.repo)} 下已收录的 ${r.skillCount || 0} 个技能">${icon("folder", 12)}<span class="pi-chip-txt">${esc(r.repo)}</span><span class="pi-repo-tag">${r.skillCount || 0} 技能</span></button>`
+  ).join("");
+  const recCount = skills.length + repoLinks.length;
+  const skillsBody = skillChips + repoChips;
+  const skillsToggle = recCount > skillLimit + repoLimit
+    ? `<button type="button" class="pi-more-btn" data-pi-toggle="skills" data-pi-id="${esc(p.id)}">${skillsOpen ? "收起" : `全部 ${recCount}`}</button>`
     : "";
 
   return `<article class="post-item" data-post-id="${esc(p.id)}">
@@ -133,9 +149,9 @@ export function postCardHtml(p, expanded = new Set()) {
       ${links.length ? `<div class="pi-chips-row">${linksBody}${linksToggle}</div>` : `<span class="pi-links-none">未附 GitHub 链接</span>`}
     </div>
     <div class="pi-skills-slot ${skillsOpen ? "is-open" : ""}">
-      ${skills.length
+      ${recCount
         ? `<div class="pi-skills-wrap"><div class="pi-skills-inner">${skillsBody}</div>${skillsToggle}</div>`
-        : `<span class="pi-skills-none">未关联具体技能</span>`}
+        : `<span class="pi-skills-none">未关联推荐</span>`}
     </div>
     <div class="pi-foot">
       <div class="pi-metrics">${postMetricsHtml(p)}</div>

@@ -5,7 +5,7 @@ import { extractBodySections } from "./skill-sections.mjs";
 import { redactPersonalInfo } from "./capabilities.mjs";
 import { classifyMatchTier as classifyTierInline } from "./scoring.mjs";
 
-export const LOCAL_INDEX_VERSION = "local-hybrid-v12.16-needs-io-refclean";
+export const LOCAL_INDEX_VERSION = "local-hybrid-v13.0-matchscore-unified";
 
 // Only lines explicitly denying format support count as negation, e.g. "不支持 PDF"
 // or "does not support xlsx". Never matches words like "whenever" or generic warnings
@@ -248,7 +248,7 @@ const GENERIC_STOP = new Set([
   "识别", "处理", "支持", "提取", "解析", "生成", "制作", "文件", "文档", "自动", "批量", "工具", "软件", "系统", "功能",
 ]);
 
-const STOP_SEG_SPLIT = /(?:帮我|请帮我|能不能|有没有|我想要|我需要|一个|一份|一些|一下|怎么|如何|进行|这个|那个|这份|我的|给我|把|用|和|与|并|并且|以及|然后|同时|里面的|里的|里面|在|中|里|的|了|成|为|想要|需要)+/;
+const STOP_SEG_SPLIT = /(?:帮我|请帮我|能不能|有没有|我想要|我需要|一个|一份|一些|一段|一篇|一下|怎么|如何|进行|这个|那个|这份|我的|给我|把|用|和|与|并|并且|以及|然后|同时|里面的|里的|里面|在|中|里|的|了|成|为|想要|需要|让它|总是|我有)+/;
 
 // Build a domain lexicon from concept terms (length >= 2), longest first, so complete phrases
 // like 浏览器 / 填表单 / 技术方案 / 演示文稿 are matched as single tokens and never split into 览器 / 示文.
@@ -264,6 +264,7 @@ const DOMAIN_LEXICON = (() => {
   return [...set].sort((a, b) => b.length - a.length);
 })();
 
+const FRAG_EDGE_RE = /^(?:的|了|着|过|它|这|那|哪|谁|很|更|太|是|都|也|还|就|把|被|给|从|到|和|与|或|及)|(?:的|了|着|过|它|哪|吗|呢|吧|啊)$/;
 const CORE_SUBTERMS = [
   "排名", "搜索", "抓取", "爬虫", "翻译", "字幕", "剪辑", "审查", "评审", "漏洞", "安全", "测试",
   "分支", "合并", "拆分", "提取", "摘要", "清洗", "筛选", "统计", "均值", "汇总", "去重", "外链",
@@ -339,12 +340,12 @@ function lexiconTokenWeights(text) {
     if (text.length < 2) return;
     const clean = text.split(STOP_SEG_SPLIT).filter((s) => s.length >= 2 && !GENERIC_STOP.has(s));
     for (const seg of clean) {
-      if (seg.length === 2) add(seg, 0.95);
+      if (seg.length === 2 && !FRAG_EDGE_RE.test(seg)) add(seg, 0.95);
       else if (seg.length <= 6) {
-        add(seg, 1.0);
-        for (let i = 0; i < seg.length - 1; i++) add(seg.slice(i, i + 2), 0.5);
+        if (!FRAG_EDGE_RE.test(seg)) add(seg, 1.0);
+        for (let i = 0; i < seg.length - 1; i++) { const bg = seg.slice(i, i + 2); if (!FRAG_EDGE_RE.test(bg)) add(bg, 0.5); }
       } else {
-        for (let i = 0; i < seg.length - 1; i++) add(seg.slice(i, i + 2), 0.45);
+        for (let i = 0; i < seg.length - 1; i++) { const bg = seg.slice(i, i + 2); if (!FRAG_EDGE_RE.test(bg)) add(bg, 0.45); }
       }
     }
   };
@@ -596,7 +597,14 @@ export function parseQueryStructure(query) {
   ];
   for (const [k, re] of actionRules) if (re.test(q)) actions.add(k);
 
-  return { q, formatHits, wantsHtmlSlides, actions, excludeTerms, formatExclusions, safeDepsOnly, htmlOnlyExcl, direction };
+  const wantsPromptOptimize = /提示词|\bprompt\b/i.test(q) && /优化|改进|润色|调优|稳定|让.{0,4}更好/i.test(q);
+  const wantsPromptDebug = /提示词|\bprompt\b/i.test(q) && /调试|排查|偏离预期|不听话|失效|不稳定|输出跑偏/i.test(q);
+  const wantsBrowserDebug = /浏览器|网页/.test(q) && /控制台|报错|网络请求|白屏|devtools|错误码|接口报错/i.test(q);
+  const wantsCommitMessage = /\bcommit\b|提交信息|提交说明/i.test(q) && /写|规范|生成|拟/.test(q);
+  const wantsTemplateFillEdit = !!formatHits.ppt && /模板/.test(q) && /填|修改|编辑|溢出|套用/.test(q);
+  const wantsSecurityVulnAudit = /漏洞|安全漏洞|vulnerability|cve/i.test(q) && /审|查|扫|挖|找|检测/.test(q) && !/加固|hardening|依赖.*版本|升级.*版本/i.test(q);
+  const wantsInternalCommsWrite = /周报|内部通知|通知文档|公司内部|状态报告/.test(q) && /写|起草|撰写|生成|整理/.test(q);
+  return { q, formatHits, wantsHtmlSlides, actions, excludeTerms, formatExclusions, safeDepsOnly, htmlOnlyExcl, direction, wantsPromptOptimize, wantsPromptDebug, wantsBrowserDebug, wantsCommitMessage, wantsTemplateFillEdit, wantsSecurityVulnAudit, wantsInternalCommsWrite };
 }
 
 export function rowViolatesHardQueryConstraints(profile, structure) {
@@ -1366,7 +1374,7 @@ export class LocalHybridIndex {
           // without overriding hard format/direction/exclusion penalties below.
           const semStrength = Math.max(0, Math.min(1, (sem.z - 2.2) / 2.8)) * Math.max(0, Math.min(1, (sem.cos - 0.51) / 0.12));
           const baseRel = rel;
-          const lift = Math.min(0.62, semStrength * 0.56 + (sem.cos >= 0.52 ? 0.06 : 0));
+          const lift = Math.min(0.2, semStrength * 0.17 + (sem.cos >= 0.52 ? 0.018 : 0));
           rel = Math.max(rel, baseRel + (1 - baseRel) * lift);
         }
       }
@@ -1567,6 +1575,47 @@ export class LocalHybridIndex {
         }
       }
       if (p.nonCanonical) rel *= 0.88;
+      if (intent.wantsPromptOptimize || intent.wantsPromptDebug) {
+        const targetText = p.shortText;
+        const doesPromptOpt = /优化|改进|润色|调优|重构|optimiz|improv|refin/i.test(targetText) && (p.concepts.prompt || 0) >= 2;
+        const doesPromptDebug = /调试|排查|诊断|偏离|稳定|debug|troubleshoot/i.test(targetText);
+        if (intent.wantsPromptOptimize && !doesPromptOpt && !(intent.wantsPromptDebug && doesPromptDebug)) rel *= 0.66;
+        if (intent.wantsPromptDebug && !doesPromptDebug && !doesPromptOpt) rel *= 0.62;
+        if (/提示词库|查找.*提示词|检索模板|prompts\.chat|提示词模板库/.test(targetText)) rel *= 0.55;
+      }
+      if (intent.wantsBrowserDebug) {
+        const targetText = p.shortText + " " + (p.bm25["console"] ? "console" : "") + " " + (p.bm25["devtools"] ? "devtools" : "");
+        if (/console|控制台|devtools|网络请求|network request/.test(targetText)) rel *= 1.28;
+        else if ((p.prominence.browser || 0) >= 0.28) rel *= 0.72;
+      }
+      if (intent.wantsCommitMessage) {
+        const targetText = p.shortText + " " + (p.bm25["conventional"] ? "conventional" : "");
+        if (/提交信息|commit message|conventional commit|生成.*commit|提交记录/.test(targetText)) rel *= 1.25;
+        if (/工具链配置|commitlint.*配置|分支.*版本管理|版本号|分支管理/.test(targetText) && !/直接输出|生成.*提交信息/.test(targetText)) rel *= 0.76;
+      }
+      if (intent.wantsTemplateFillEdit) {
+        if (p.primaryFormat === "ppt" && /版式|溢出|编辑|修改|填槽|填充|填入/.test(p.shortText)) rel *= 1.18;
+        if (/spec\.json|结构解析|解析模板结构/.test(p.shortText) && !/修改|编辑/.test(p.shortText)) rel *= 0.85;
+      }
+      if (intent.wantsSecurityVulnAudit) {
+        if ((p.prominence.security_hardening || 0) >= 0.18) rel *= 0.58;
+        if ((p.prominence.security || 0) >= 0.28 && (p.prominence.code_review || 0) >= 0.2) rel *= 1.06;
+      }
+      if (intent.wantsInternalCommsWrite) {
+        if (p.primaryFormat === "video" || /短视频|周报.*视频|转.*视频/.test(p.shortText)) rel *= 0.42;
+        if (/公众号运营|评论互动|热点采集|起号/.test(p.shortText) && !/内部沟通|内部通知/.test(p.shortText)) rel *= 0.52;
+        if (/状态报告|status report|internal comms|内部沟通/.test(p.textField)) rel *= 1.18;
+      }
+      if ((capabilityQ.includes("stats") || capabilityQ.includes("data_analysis")) && /python|数据集|统计分析/.test(intent.q)) {
+        if ((p.prominence.data_analysis || 0) >= 0.28) rel *= 1.2;
+        if (/药物|医药|法规|临床|生物|化学|文献|分子/.test(p.shortText)) rel *= 0.55;
+        if (/散点图|可视化|图表/.test(p.shortText) && (p.prominence.data_viz || 0) >= 0.2) rel *= 0.85;
+      }
+      if (/readme|docs\s*目录|markdown.*文档/i.test(intent.q) && (p.concepts.tech_doc || 0) >= 1) {
+        const targetText = p.shortText;
+        if (/prd|用户故事|需求分析|需求文档|产品需求/.test(targetText) && !/readme/.test(targetText)) rel *= 0.5;
+        if (/adr|readme/i.test(targetText) && !/api 文档|openapi/i.test(targetText)) rel *= 1.12;
+      }
 
       if (semanticCos > 0 && !excluded && semanticById) {
         const sem = semanticById.get(p.id);
@@ -1591,8 +1640,8 @@ export class LocalHybridIndex {
             // Low lexical overlap: semantic evidence drives recall directly.
             rel = Math.max(rel, ceiling);
           } else if (ceiling > rel) {
-            // Both keyword and semantic signals hit: blend instead of flattening to a constant ceiling.
-            rel = rel + (ceiling - rel) * 0.55;
+            // Both keyword and semantic signals hit: modest semantic lift only, never flatten lexical gaps.
+            rel = rel + (ceiling - rel) * 0.165;
           }
         }
       }
@@ -1810,14 +1859,18 @@ function parseRowCaps(row) {
   try { return JSON.parse(row.capabilities_json); } catch { return undefined; }
 }
 
+export function withUnifiedMatchScore(item, rel100) {
+  const baseTotal = item.scores?.composite ?? item.scores?.total ?? 0;
+  const blended = Math.max(0, Math.min(100, Math.round(rel100 * 0.65 + baseTotal * 0.35)));
+  return {
+    ...item,
+    scores: { ...item.scores, composite: baseTotal, total: blended },
+    matchScore: blended,
+  };
+}
+
 export function rankByRelevanceBands(pool) {
-  return [...pool].sort((a, b) => {
-    const bandA = Math.floor(a.scores.relevance / 2), bandB = Math.floor(b.scores.relevance / 2);
-    if (bandA !== bandB) return bandB - bandA;
-    const blendA = a.scores.relevance * 0.8 + a.scores.total * 0.2;
-    const blendB = b.scores.relevance * 0.8 + b.scores.total * 0.2;
-    return blendB - blendA || b.scores.relevance - a.scores.relevance;
-  });
+  return [...pool].sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
 }
 
 // Single shared local search pipeline used by BOTH production /api/search and eval-skillbench.
@@ -1842,7 +1895,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
       const row = byId.get(s.p.id);
       if (!row) continue;
       const reason = buildGroundedReasonLocal(row, intent, s.sharedConcepts);
-      const item = decorateItem(row, s.rel100, reason);
+      const item = withUnifiedMatchScore(decorateItem(row, s.rel100, reason), s.rel100);
       if (!matchesRecallFilters(item, row, filters, s.p)) continue;
       item.reason = reason;
       item.matchStrength = matchStrengthTier(s.rel100);
@@ -1888,7 +1941,8 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
   if (backfill && strongPool.length < targetPool) {
     weakExtra = buildPool(Math.min(minRel, 0.085), Math.min(minRel100, 8), { isBackfill: true })
       .map((x) => ({ ...x, matchStrength: "weak" }))
-      .filter((x) => !strongIds.has(x.id) && ((x.matchedTerms || []).length > 0 || options.semanticIds?.has?.(x.id)));
+      .filter((x) => !strongIds.has(x.id) && ((x.matchedTerms || []).length > 0 || options.semanticIds?.has?.(x.id)))
+      .filter((x) => !(x.unmetConstraints || []).some((u) => /^(PDF|PPT|Excel|Word|视频|音频|Figma)$/.test(u)));
   }
   const weakSorted = rankByRelevanceBands(weakExtra);
   // Evaluation and candidate lists keep a bounded set of weak backfill items for
@@ -1896,9 +1950,20 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
   const weakAllowance = Math.max(0, Math.min(weakSorted.length, candidateLimit - strongPool.length, 12));
   const preSorted = strongPool.concat(weakSorted.slice(0, weakAllowance));
   const recallTopIds = preSorted.slice(0, 30).map((it) => ({ id: it.id, rel100: it.scores.relevance, unmet: it.unmetConstraints || [] }));
-  const ranked = diversifyByRepo
-    ? diversifyByRepo(preSorted, { topN: candidateLimit, maxPerRepo: 2 })
-    : preSorted.slice(0, candidateLimit);
+  const diversifyCrowded = (list) => {
+    if (!diversifyByRepo) return list.slice(0, candidateLimit);
+    const repoDiv = diversifyByRepo(list, { topN: candidateLimit, maxPerRepo: 2 });
+    const picked = [], deferred = [], nameCount = new Map();
+    for (const it of repoDiv) {
+      const key = String(it.name || "").toLowerCase();
+      const cnt = nameCount.get(key) || 0;
+      if (picked.length < candidateLimit && cnt >= 2) { deferred.push(it); continue; }
+      nameCount.set(key, cnt + 1);
+      picked.push(it);
+    }
+    return [...picked, ...deferred];
+  };
+  const ranked = diversifyCrowded(preSorted);
   const topRel = ranked[0]?.scores?.relevance || 0;
   return {
     items: ranked.slice(0, candidateLimit),

@@ -51,10 +51,17 @@ export function parseGithubRepoUrl(rawUrl) {
     if (parts[2] === "tree" || parts[2] === "blob") {
       const after = parts.slice(3);
       const skillIdx = after.findIndex((p) => /^skill\.md$/i.test(p));
-      if (skillIdx >= 0) {
-        subPath = after.slice(0, skillIdx + 1).join("/");
-      } else if (after.length > 1 && after.slice(1).every((seg) => /^[A-Za-z0-9_.-]+$/.test(seg))) {
-        subPath = after.slice(1).join("/") + "/SKILL.md";
+      if (skillIdx >= 1) {
+        subPath = after.slice(1, skillIdx + 1).join("/");
+      } else if (skillIdx === 0) {
+        subPath = "SKILL.md";
+      } else if (parts[2] === "tree" && after.length > 1) {
+        const dirSegs = after.slice(1);
+        const last = dirSegs[dirSegs.length - 1];
+        if (/\.[A-Za-z0-9]{1,6}$/.test(last)) dirSegs.pop();
+        if (dirSegs.length && dirSegs.every((seg) => /^[A-Za-z0-9_.-]+$/.test(seg))) {
+          subPath = dirSegs.join("/") + "/SKILL.md";
+        }
       }
     }
     return { repo, subPath, cleanUrl: `https://github.com/${repo}${parts.length > 2 ? "/" + parts.slice(2).join("/") : ""}` };
@@ -74,6 +81,7 @@ export function extractGithubUrls(text) {
     for (const m of rawText.matchAll(re)) {
       const after = rawText.slice(m.index + m[0].length, m.index + m[0].length + 3);
       if (after.startsWith("…") || after.startsWith("...")) continue;
+      if (/^\/(?:issues|pull|pulls|discussions|commit|commits|releases|actions|wiki|projects|milestones)(?:\/|$|[?#])/i.test(rawText.slice(m.index + m[0].length))) continue;
       const raw = m[0].replace(/&amp;/g, "&").replace(/[.,;:!?]+$/, "").replace(/\/+$/, "");
       const parsed = parseGithubRepoUrl(raw);
       if (!parsed) continue;
@@ -85,18 +93,21 @@ export function extractGithubUrls(text) {
       }
     }
   }
-  for (const m of rawText.matchAll(/\b(?:npx|pnpm\s+dlx|bunx)\s+(?:@?[a-z0-9@/_-]*\/)?skills\s+add\s+(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/gi)) {
+  for (const m of rawText.matchAll(/\b(?:npx|pnpm\s+dlx|bunx)\s+(?:@?[a-z0-9@/_-]*\/)?skills\s+add\s+(?:https?:\/\/github\.com\/)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)([^\n`"']{0,120})/gi)) {
     const candidate = m[1].replace(/\.git$/, "");
+    const tail = m[2] || "";
+    const flag = tail.match(/(?:--skill(?:\s+|=)|-s\s+)([A-Za-z0-9_-]{2,80})/i)?.[1];
+    const cleanFlag = flag && !/^(?:skill|skills)$/i.test(flag) ? flag : null;
+    const subPath = cleanFlag ? `${cleanFlag}/SKILL.md` : null;
     const parsed = parseGithubRepoUrl(`https://github.com/${candidate}`);
-    if (parsed) found.set(parsed.repo.toLowerCase() + "|", parsed);
+    if (parsed) found.set(parsed.repo.toLowerCase() + "|" + (subPath || ""), { ...parsed, subPath });
   }
-  const byRepo = new Map();
-  for (const p of found.values()) {
-    const k = p.repo.toLowerCase();
-    if (!byRepo.has(k)) byRepo.set(k, p);
-    else if (p.subPath && !byRepo.get(k).subPath) byRepo.set(k, p);
-  }
-  return [...byRepo.values()];
+  return [...found.values()].filter((p) => !/\/(?:issues|pull|pulls|discussions|commit|commits|releases|actions|wiki|projects|milestones)\b/i.test(p.cleanUrl || ""));
+}
+
+export function referencesRepo(text, repoLow) {
+  const target = String(repoLow || "").toLowerCase();
+  return extractGithubUrls(text).some((r) => r.repo.toLowerCase() === target);
 }
 
 export async function ghFetch(endpoint, raw = false, signal) {
@@ -146,12 +157,12 @@ export async function fetchRawReadme(fullName, filePath, options = {}) {
   return "";
 }
 
-const IGNORE_SKILL_DIRS = /(^|\/)(node_modules|\.git|vendor|fixtures?|__tests__|test|tests|examples\/.*\/node_modules)\//i;
+const IGNORE_SKILL_DIRS = /(^|\/)(node_modules|\.git|\.repos|vendor|third[_-]?party|fixtures?|__tests__|test|tests)(\/|$)/i;
 
 function isCandidateSkillPath(p) {
   if (!/(^|\/)SKILL\.md$/.test(p)) return false;
   if (IGNORE_SKILL_DIRS.test(p)) return false;
-  if (/(^|\/)(templates?|boilerplate)\/[^/]*SKILL\.md$/i.test(p)) return false;
+  if (/(^|\/)(templates?|boilerplate|examples?)\/[^/]*\/SKILL\.md$/i.test(p)) return false;
   return true;
 }
 

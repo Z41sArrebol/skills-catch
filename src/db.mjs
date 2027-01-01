@@ -24,7 +24,7 @@ export {
 } from "./db/receipts.mjs";
 
 export {
-  stageSkill, stageLinkMention, stageMerge, publishRunStaging, clearRunStaging, reconcileMentionProvenance,
+  stageSkill, stageLinkMention, stageLinkRepoMention, stageMerge, publishRunStaging, clearRunStaging, getPostWithStaged,
   stagePost, stageProcessedPost, stageRepoCache, getStagedOrCanonicalRepoCache,
   stageAvailability, stageSourceHealth, stagePipelineTask, getStagedTasks,
   getUnprocessedPostsWithStaged, getStagedProcessedPostIds, STAGING_TABLES,
@@ -37,8 +37,10 @@ export {
 } from "./db/tasks.mjs";
 
 export {
-  reconcileRuns, recordSourceResult, getSourceHealth, markSkillAvailability, markSkillsMissingPaths,
+  reconcileRuns, recordSourceResult, getSourceHealth, markSkillAvailability, markSkillsMissingPaths, cleanHistoricalMentionSpam,
   pruneOldData, createRun, appendRunLog, getActiveExternalRun, finishRun, getLastRun, backfillSourceHealthFromHistory,
 } from "./db/ops.mjs";
+
+export { linkRepoMention, getRepoMentionCountsMap, reconcileAllMentionEvidence } from "./repo-mentions.mjs";
 
 export default db;

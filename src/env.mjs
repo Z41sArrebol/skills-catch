@@ -202,9 +202,11 @@ export async function assertPublicTarget(targetUrl) {
 }
 
 export async function httpRequest(url, options = {}) {
-  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body, signal } = options;
+  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body, signal, deadlineMs = 0 } = options;
+  if (deadlineMs > 0 && Date.now() >= deadlineMs) throw Object.assign(new Error("Source deadline exceeded"), { code: "DEADLINE_EXCEEDED", name: "TimeoutError", deadlineExceeded: true });
+  const effectiveTimeoutMs = deadlineMs > 0 ? Math.max(1000, Math.min(timeoutMs, deadlineMs - Date.now())) : timeoutMs;
   const dispatcher = proxy && proxyAgent ? proxyAgent : directAgent;
-  const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : null;
+  const timeoutSignal = effectiveTimeoutMs > 0 ? AbortSignal.timeout(effectiveTimeoutMs) : null;
   const combinedSignal = signal && timeoutSignal
     ? (AbortSignal.any ? AbortSignal.any([signal, timeoutSignal]) : signal)
     : (signal || timeoutSignal);
@@ -212,6 +214,7 @@ export async function httpRequest(url, options = {}) {
   let curMethod = method;
   let curBody = body;
   const baseHeaders = { "user-agent": UA, "accept-language": "en-US,en;q=0.9", ...headers };
+  try {
   for (let hop = 0; hop <= 3; hop++) {
     const isConfiguredPrivate = isAllowedPrivateOrigin(currentUrl);
     if (!isConfiguredPrivate) await assertPublicTarget(currentUrl);
@@ -248,7 +251,12 @@ export async function httpRequest(url, options = {}) {
     }
     return res;
   }
-  throw new Error("Too many HTTP redirects");
+  } catch (e) {
+    if (!signal?.aborted && timeoutSignal?.aborted) {
+      throw Object.assign(new Error(`Request timeout after ${effectiveTimeoutMs}ms for ${new URL(currentUrl).hostname}`), { code: "ETIMEDOUT", name: "TimeoutError", deadlineExceeded: deadlineMs > 0 && Date.now() >= deadlineMs - 200 });
+    }
+    throw e;
+  }
 }
 
 export async function httpText(url, options = {}) {

@@ -49,6 +49,7 @@ test("extractGithubUrls supports skills add commands and ignores ellipsized URLs
   assert.ok(found.some((f) => f.repo.toLowerCase() === "anthropics/skills"));
   assert.ok(found.some((f) => f.repo === "octocat/hello-world"));
   assert.ok(!found.some((f) => f.repo === "obra/superp"));
+  assert.equal(found.find((f) => f.repo.toLowerCase() === "anthropics/skills")?.subPath, "pdf/SKILL.md");
 });
 
 test("parseGithubRepoUrl rejects non-github domains", () => {

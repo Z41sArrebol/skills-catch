@@ -54,6 +54,29 @@ test("postCardHtml renders platform-native metrics without vague '互动' label"
   }
 });
 
+test("postCardHtml never claims missing GitHub link when linked repos exist and keeps single-row link slots compact", () => {
+  const html = postCardHtml({
+    id: "reddit:abc", platform: "reddit", title: "How to make a skill", url: "https://www.reddit.com/r/x/comments/abc/",
+    author: "u", content: "正文前半段没有链接", score: 2100, likes: 2100, comments: 43,
+    skills: [], repoLinks: [{ repo: "OpenSenseNova/SenseNova-Skills", skillCount: 8 }],
+  });
+  assert.ok(!html.includes("未附 GitHub 链接"), "linked repo must suppress contradictory 'no link' label");
+  assert.ok(html.includes('href="https://github.com/OpenSenseNova/SenseNova-Skills"'), "linked repo should be rendered as clickable GitHub link");
+
+  const merged = postCardHtml({
+    id: "x:2", platform: "x", title: "Two links", url: "https://x.com/u/status/2",
+    author: "u", content: "https://github.com/a/one", score: 10, skills: [],
+    repoLinks: [{ repo: "b/two", skillCount: 2 }],
+  });
+  assert.ok(merged.includes("+1"), "extra repo link exposed via +N toggle instead of wrapping to second row");
+
+  const none = postCardHtml({
+    id: "x:3", platform: "x", title: "No links", url: "https://x.com/u/status/3",
+    author: "u", content: "纯经验分享", score: 10, skills: [], repoLinks: [],
+  });
+  assert.ok(none.includes("未附 GitHub 链接"));
+});
+
 test("x posts without created_at derive Snowflake timestamp and upsert backfills missing created_at", () => {
   assert.equal(tweetCreatedAt("x:1675626836821409792", null), "2023-07-02T22:05:44.196Z");
   assert.equal(tweetCreatedAt("x:1675626836821409792", "not-a-date"), "2023-07-02T22:05:44.196Z");

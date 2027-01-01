@@ -134,8 +134,12 @@ test("vote toggling is idempotent per kind and source overview exposes schedule"
 
   const src = await getJson("/api/sources");
   assert.equal(src.status, 200);
-  assert.equal(src.body.sources.length, 7);
+  assert.ok(src.body.sources.length >= 11, "sources overview includes 11 builtin sources plus any custom sources");
   assert.ok("nextRunAt" in src.body.sources[0]);
+  const anonSrc = await fetch(base + "/api/sources", { headers: { "x-forwarded-for": "203.0.113.10" } }).then((r) => r.json());
+  assert.ok(!("config" in (anonSrc.sources[0] || {})), "non-admin /api/sources never exposes raw source config");
+  assert.ok(src.body.sources.some((s) => s.key === "linuxdo" && s.participation === "editorial"));
+  assert.ok(src.body.sources.some((s) => s.key === "anthropic" && s.participation === "editorial"));
 });
 
 test("static assets are content-versioned across HTML and ESM imports with safe cache headers", async () => {

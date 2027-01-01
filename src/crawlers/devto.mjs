@@ -10,14 +10,20 @@ export async function crawlDevto(signal, onLog = () => {}) {
     try {
       const list = await httpJson(`https://dev.to/api/articles?tag=${tag}&per_page=20`, { proxy: false, timeoutMs: 15000, signal });
       tracker.ok();
+      let detailReads = 0;
       for (const item of Array.isArray(list) ? list : []) {
         if (signal?.aborted) break;
         if (posts.has(`devto:${item.id}`)) continue;
         const title = item.title || "";
-        if (!/skill/i.test(title) && tag !== "claudecode") continue;
+        const desc = item.description || "";
+        const pubMs = Date.parse(item.published_at || "");
+        if (Number.isFinite(pubMs) && pubMs < Date.now() - 90 * 86400_000) continue;
+        if (!/skill|SKILL\.md/i.test(`${title} ${desc}`)) continue;
         await sleep(350, signal);
         if (signal?.aborted) break;
         let body = item.description || "";
+        if (detailReads >= 14) continue;
+        detailReads++;
         try {
           const detail = await httpJson(`https://dev.to/api/articles/${item.id}`, { proxy: false, timeoutMs: 15000, signal });
           tracker.ok();
@@ -27,7 +33,7 @@ export async function crawlDevto(signal, onLog = () => {}) {
           if (isAbortError(e, signal)) throw e;
           onLog(`dev.to detail skipped [article ${item.id}] ${String(e.message || e).slice(0, 100)}`);
         }
-        if (!body.includes("github.com") && !/SKILL\.md/i.test(body)) continue;
+        if (!body.includes("github.com") && !/SKILL\.md/i.test(body) && !/skills\s+add/i.test(body)) continue;
         posts.set(`devto:${item.id}`, {
           id: `devto:${item.id}`,
           platform: "devto",

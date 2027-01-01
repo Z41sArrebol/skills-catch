@@ -45,7 +45,9 @@ export const REPORT_STATUS_META = {
   dismissed: { label: "已驳回", tone: "muted" },
 };
 
-const KNOWN_PLATFORMS = ["x", "reddit", "github", "hackernews", "devto", "v2ex", "juejin"];
+import { BUILTIN_SOURCES } from "./source-registry.mjs";
+
+const KNOWN_PLATFORMS = BUILTIN_SOURCES.map((s) => s.key);
 
 export function stripEmoji(str) {
   return String(str || "").replace(/[\p{Extended_Pictographic}\u{FE0F}\u{200D}\u{1F1E6}-\u{1F1FF}]/gu, "");
@@ -280,7 +282,7 @@ export function collectHealthReport() {
   const openReportCount = db.prepare("SELECT COUNT(*) AS c FROM skill_reports WHERE status IN ('open', 'triaged')").get().c;
 
   const checks = [
-    { key: "source_health", label: "source_health 记录", ok: sourceHealthRows > 0 && sourcesMissing.length === 0, gate: true, value: `${sourceHealthRows}/7 平台`, detail: sourcesMissing.length ? "缺失：" + sourcesMissing.join(", ") : "覆盖全部 7 个抓取来源" },
+    { key: "source_health", label: "内置信源健康记录", ok: sourcesMissing.length === 0, gate: true, value: `${BUILTIN_SOURCES.length - sourcesMissing.length}/${BUILTIN_SOURCES.length} 内置信源`, detail: sourcesMissing.length ? "缺失：" + sourcesMissing.join(", ") : `覆盖全部 ${BUILTIN_SOURCES.length} 个内置信源` },
     { key: "staging", label: "staging 残留", ok: stagingResidual === 0, gate: true, value: String(stagingResidual), detail: "非运行中批次遗留的暂存行（应为 0）" },
     { key: "tasks", label: "任务队列 pending / parked", ok: true, gate: false, value: `${tasksPending} / ${tasksParked}`, detail: "持久化重试或停放任务数，随跑批调度消费" },
     { key: "index", label: "搜索索引 = 正式 Skill 数", ok: indexBuilt && searchIndexCount === canonicalActiveCount, gate: true, value: `${searchIndexCount} / ${canonicalActiveCount}`, detail: indexBuilt ? "索引与当前可见 canonical 数对齐" : "索引尚未建立" },
@@ -292,7 +294,7 @@ export function collectHealthReport() {
   return {
     ok: checks.filter((c) => c.gate).every((c) => c.ok),
     checkedAt: new Date().toISOString(),
-    sourceHealthRows, sourceHealthExpected: 7, sourcesMissing,
+    sourceHealthRows, sourceHealthExpected: BUILTIN_SOURCES.length, sourcesMissing,
     stagingResidual, tasksPending, tasksParked,
     searchIndexCount, canonicalActiveCount, indexBuilt,
     lastPublishedRun: lastPublished ? { id: lastPublished.id, finishedAt: lastPublished.finished_at, startedAt: lastPublished.started_at } : null,

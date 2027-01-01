@@ -1,5 +1,7 @@
 import { canonicalPathRank } from "./local-search.mjs";
 import db, { inTransaction } from "./db.mjs";
+import { partitionPostRepoEvidence } from "./mention-quality.mjs";
+import { linkRepoMention } from "./repo-mentions.mjs";
 
 // Word 5-shingle Jaccard on the body (excluding frontmatter) detects mirrors/forks
 // without relying on LLM-paraphrased summaries.
@@ -64,28 +66,11 @@ export function relinkMentionsFromPosts(skill) {
   const repoLow = skill.repo.toLowerCase();
   const rows = db.prepare("SELECT id, title, content FROM posts WHERE LOWER(title || ' ' || content) LIKE ?").all(`%${repoLow}%`);
   const ins = db.prepare("INSERT INTO mentions (skill_id, post_id, note) VALUES (?, ?, '') ON CONFLICT(skill_id, post_id) DO NOTHING");
-  const skDir = skill.path.toLowerCase().replace(/\/skill\.md$/, "");
-  const skLeaf = skDir.split("/").pop();
+  const repoSkills = db.prepare("SELECT id, path FROM skills WHERE LOWER(repo) = ? AND duplicate_of IS NULL").all(repoLow);
   for (const p of rows) {
-    const text = (p.title + "\n" + p.content).toLowerCase();
-    const repoEsc = repoLow.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const subRe = new RegExp(`github\\.com/${repoEsc}/(?:tree|blob)/[^/\\s]+/([^\\s"'<>),\\]]+)`, "gi");
-    const subDirs = new Set();
-    for (const m of text.matchAll(subRe)) {
-      const sub = m[1].replace(/\/+$/, "");
-      if (sub && sub !== "skills" && sub !== ".claude/skills" && sub !== "skill") subDirs.add(sub);
-    }
-    const rootMention = new RegExp(`github\\.com/${repoEsc}(?:\\s|$|[)"'<>\\]，。、；])`, "i").test(text)
-      || new RegExp(`skills\\s+add\\s+(?:https?://github\\.com/)?${repoEsc}`).test(text);
-    if (rootMention || !subDirs.size) {
-      if (rootMention || text.includes(repoLow)) ins.run(skill.id, p.id);
-      continue;
-    }
-    const matched = [...subDirs].some((sd) => {
-      const cleanSd = sd.replace(/\/skill\.md$/i, "");
-      return skDir === cleanSd || skDir.endsWith("/" + cleanSd) || cleanSd.endsWith("/" + skDir) || (cleanSd.split("/").length === 1 && skLeaf === cleanSd);
-    });
-    if (matched) ins.run(skill.id, p.id);
+    const part = partitionPostRepoEvidence({ post: p, text: `${p.title}\n${p.content}`, repoLow, skills: repoSkills });
+    if (part.specific.some((s) => s.id === skill.id)) ins.run(skill.id, p.id);
+    else if (part.repoLevel && skill.path.toLowerCase() === "skill.md") linkRepoMention(repoLow, p.id, "");
   }
 }
 

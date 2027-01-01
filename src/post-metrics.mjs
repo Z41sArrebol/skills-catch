@@ -1,8 +1,10 @@
 import { chromium } from "playwright-core";
 import { config, findChromeExecutable, httpJson, sleep } from "./env.mjs";
 import { getGithubToken } from "./github.mjs";
+import { httpRequest, UA as HTTP_UA } from "./env.mjs";
 import db, { inTransaction } from "./db.mjs";
 import { isAbortError } from "./crawlers/common.mjs";
+import { discoursePostLikes } from "./crawlers/generic.mjs";
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -137,6 +139,24 @@ async function refreshV2ex(rows, signal) {
   return updates;
 }
 
+async function refreshDiscourseJson(rows, signal) {
+  const updates = [];
+  await mapLimit(rows, 3, async (row) => {
+    const m = row.url.match(/^(https?:\/\/[^/]+\/t\/(?:[^/]+\/)?(\d+))/i);
+    if (!m) return;
+    const origin = m[1].split("/t/")[0];
+    const jsonUrl = new URL(row.url).hostname === "linux.do" ? `${origin}/t/topic/${m[2]}.json` : `${origin}/t/${m[2]}.json`;
+    const res = await httpRequest(jsonUrl, {
+      proxy: true, timeoutMs: 12000, signal, headers: { accept: "application/json", "user-agent": HTTP_UA },
+    });
+    if (!res.ok) { res.body?.cancel?.(); return; }
+    const d = await res.json();
+    const op = (d.post_stream?.posts || []).find((p) => p.post_number === 1) || d.post_stream?.posts?.[0] || {};
+    updates.push({ id: row.id, likes: discoursePostLikes(op, d), comments: Math.max(0, Number(d.posts_count || 1) - 1) });
+  }, signal);
+  return updates;
+}
+
 async function withBrowserPage(fn) {
   const executablePath = findChromeExecutable();
   if (!executablePath) throw new Error("Chrome/Chromium not found");
@@ -239,6 +259,9 @@ const REFRESHERS = {
   v2ex: refreshV2ex,
   juejin: refreshJuejin,
   reddit: refreshReddit,
+  linuxdo: refreshDiscourseJson,
+  cursor_forum: refreshDiscourseJson,
+  openai_forum: refreshDiscourseJson,
 };
 
 export async function refreshPostMetrics({ platforms = Object.keys(REFRESHERS), limit = 2000, signal, onLog = () => {} } = {}) {
@@ -246,12 +269,23 @@ export async function refreshPostMetrics({ platforms = Object.keys(REFRESHERS), 
   for (const platform of platforms) {
     const fn = REFRESHERS[platform];
     if (!fn || signal?.aborted) continue;
-    const rows = db.prepare("SELECT id, url FROM posts WHERE platform = ? LIMIT ?").all(platform, limit);
+    const rows = db.prepare(`
+      SELECT id, url FROM posts WHERE platform = ?
+      ORDER BY CASE WHEN likes IS NULL OR comments IS NULL THEN 0 ELSE 1 END, fetched_at ASC
+      LIMIT ?
+    `).all(platform, limit);
     const t0 = Date.now();
     const updates = await fn(rows, signal);
     writeBatch(updates);
     summary[platform] = { fetched: rows.length, updated: updates.length, ms: Date.now() - t0 };
     onLog(`${platform}: ${updates.length}/${rows.length} 条指标已更新（${Date.now() - t0}ms）`);
   }
+  try {
+    const { reconcileAllMentionEvidence } = await import("./repo-mentions.mjs");
+    reconcileAllMentionEvidence();
+    const { bumpDataEpoch, invalidateSkillCaches } = await import("./db.mjs");
+    bumpDataEpoch();
+    invalidateSkillCaches();
+  } catch {}
   return summary;
 }

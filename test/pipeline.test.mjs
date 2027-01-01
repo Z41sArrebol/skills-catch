@@ -89,6 +89,77 @@ test("partial source failure still lets healthy source posts persist", async () 
   assert.equal(stagingLeft, 0);
 });
 
+test("pipeline stages root skill mentions and non-root repo endorsements without ReferenceError or sub-skill fanout", async () => {
+  const sources = [
+    {
+      key: "root-split-src", label: "Root Split", timeoutMs: 2000, maxRetries: 0,
+      fn: async () => [
+        { id: "rootsplit:1", platform: "x", title: "推荐单技能工具 https://github.com/splitorg/root-tool", content: "好用 https://github.com/splitorg/root-tool", url: "https://x.com/rootsplit1", author: "u1", score: 5, created_at: new Date().toISOString() },
+        { id: "rootsplit:2", platform: "reddit", title: "仓库不错 https://github.com/splitorg/multi-pack", content: "合集仓库 https://github.com/splitorg/multi-pack", url: "https://reddit.com/rootsplit2", author: "u2", score: 3, created_at: new Date().toISOString() },
+      ],
+    },
+  ];
+  const stats = await runPipeline({
+    sources, skipExternalCheck: true, skipCrawl: false, skipCodeSearch: true, skipLlmDedup: true, coreRepos: [], maxKimiPosts: 10,
+    deps: {
+      chatJson: async () => ({ items: [{ repo: "splitorg/root-tool", path_hint: "", note: "单技能推荐" }, { repo: "splitorg/multi-pack", path_hint: "", note: "仓库合集" }] }),
+      fetchRepoBundle: async (repo) => {
+        const root = repo.endsWith("root-tool");
+        const paths = root ? ["SKILL.md"] : ["skills/a/SKILL.md", "skills/b/SKILL.md"];
+        return { meta: { fullName: repo, stars: 80, description: "split test", defaultBranch: "main", pushedAt: new Date().toISOString() }, skillPaths: paths, allSkillPaths: paths, readmeLinks: [] };
+      },
+      fetchSkillMd: async () => ("---\nname: demo\ndescription: split test\n---\n# Demo\nClear instructions for local file processing with deterministic commands and detailed verification steps across environments.\n"),
+      analyzeSkill: async (repo, p) => ({
+        id: `split-${p.split("/")[1]}`, repo, path: p, name: p.split("/")[1], summary: "本地文件批处理与格式转换技能方案",
+        category: "dev", tags: ["test"], needs: ["批处理"], install_cmd: `npx skills add ${repo}`, clients: ["claude"], deps: [], security: "本地", runtime: "prompt",
+        skill_md: "# Demo\nLocal instructions.", stars: 80, repo_desc: "split", pushed_at: new Date().toISOString(),
+      }),
+    },
+  });
+  assert.equal(stats.cancelled, false);
+  const rootLinks = db.prepare("SELECT skill_id FROM mentions WHERE post_id = 'rootsplit:1'").all().map((r) => r.skill_id);
+  const rootSkillRow = db.prepare("SELECT id FROM skills WHERE repo = 'splitorg/root-tool' AND path = 'SKILL.md'").get();
+  assert.ok(rootSkillRow, "root SKILL.md was staged and published");
+  assert.deepEqual(rootLinks, [rootSkillRow.id]);
+  const multiLinks = db.prepare("SELECT skill_id FROM mentions WHERE post_id = 'rootsplit:2'").all();
+  assert.equal(multiLinks.length, 0, "root-only link never fans out to a/b sub-skills");
+  const repoLinks = db.prepare("SELECT repo FROM repo_mentions WHERE post_id = 'rootsplit:2'").all();
+  assert.deepEqual(repoLinks.map((r) => r.repo), ["splitorg/multi-pack"]);
+});
+
+test("new sub-skill hint on a completed repo reopens scan and links the hinted skill", async () => {
+  dbMod.enqueuePipelineTask({ kind: "repo", repo: "packorg/pack", maxPaths: 8, priority: 30, discovery: "social", mentions: { "pack-old:1": "root" } });
+  db.prepare("UPDATE pipeline_tasks SET status = 'done' WHERE kind = 'repo' AND target_key = ?").run("packorg/pack");
+  dbMod.upsertPost({
+    id: "pack-followup:1", platform: "linuxdo", title: "强烈推荐这套 skills",
+    content: "这套 skills 里的 /teach 特别好用，仓库 https://github.com/packorg/pack",
+    url: "https://linux.do/t/topic/999001", author: "mattfan", score: 42, created_at: new Date().toISOString(),
+  });
+  const bundlePaths = Array.from({ length: 11 }, (_, i) => `skills/topic-${i + 1}/SKILL.md`).concat(["skills/productivity/teach/SKILL.md"]);
+  const stats = await runPipeline({
+    skipCrawl: true, skipExternalCheck: true, focused: true, maxKimiPosts: 10, skipLlmDedup: true,
+    deps: {
+      chatJson: async () => ({ items: [{ repo: "packorg/pack", path_hint: "teach", note: "点名 teach" }] }),
+      fetchRepoBundle: async (repo) => ({
+        meta: { fullName: repo, stars: 5000, description: "pack", defaultBranch: "main", pushedAt: new Date().toISOString() },
+        skillPaths: bundlePaths, allSkillPaths: bundlePaths, readmeLinks: [],
+      }),
+      fetchSkillMd: async () => ("---\nname: teach\ndescription: teach concepts\n---\n# Teach\nGenerate interactive courses with quizzes and clear explanations for learners across topics.\n"),
+      analyzeSkill: async (repo, p) => ({
+        id: "pack-teach-id", repo, path: p, name: "teach", summary: "把复杂概念生成互动课程与测验讲解",
+        category: "dev", tags: ["teach"], needs: ["学习"], install_cmd: "npx skills add packorg/pack -s teach",
+        clients: ["claude"], deps: [], security: "本地", runtime: "prompt",
+        skill_md: "# Teach\nInteractive course instructions.", stars: 5000, repo_desc: "pack", pushed_at: new Date().toISOString(),
+      }),
+    },
+  });
+  assert.equal(stats.cancelled, false);
+  const teach = db.prepare("SELECT id FROM skills WHERE repo = 'packorg/pack' AND path = 'skills/productivity/teach/SKILL.md'").get();
+  assert.ok(teach, "explicitly hinted skill outside the default 8-path quota must be ingested");
+  const link = db.prepare("SELECT 1 AS x FROM mentions WHERE skill_id = ? AND post_id = ?").get(teach.id, "pack-followup:1");
+  assert.ok(link, "post mention linked to the newly ingested hinted skill");
+});
+
 test("failed model extraction leaves posts unprocessed for the next run", async () => {
   dbMod.upsertPost({ id: "fail:1", platform: "hackernews", title: "Skill https://github.com/acme/failrepo", content: "Check https://github.com/acme/failrepo", url: "https://example.com/1", author: "bob", score: 1, created_at: new Date().toISOString() });
   dbMod.upsertPost({ id: "ok:2", platform: "hackernews", title: "Skill https://github.com/acme/okrepo", content: "Check https://github.com/acme/okrepo", url: "https://example.com/2", author: "bob", score: 1, created_at: new Date().toISOString() });

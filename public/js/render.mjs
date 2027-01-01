@@ -8,7 +8,7 @@ export function scorePillHtml(skill, isSearch, sort = "hot") {
       const tip = `语义相关度 ${sc.relevance}（当前按此项排序）；综合匹配分 ${sc.total}`;
       return `<span class="score-inline" title="${esc(tip)}">语义相关度 ${sc.relevance}</span>`;
     }
-    const tip = `综合匹配分 ${sc.total}（相关度 ${sc.relevance}）：语义 65% + 信誉 14% + 社区推荐 10% + 活跃 6% + 质量 5%`;
+    const tip = `综合匹配分 ${sc.total}（需求相关性 ${sc.relevance}）：0.65 × 需求相关性 + 0.35 × 质量信誉分`;
     return `<span class="score-inline ${sc.total >= 75 ? "is-strong" : ""}" title="${esc(tip)}">综合匹配分 ${sc.total}</span>`;
   }
   return "";
