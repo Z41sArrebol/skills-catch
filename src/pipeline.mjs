@@ -1,4 +1,4 @@
-import { chatJson, mapLimit } from "./kimi.mjs";
+import { chatJson, mapLimit, getLaneCircuitState, isModelPauseError } from "./kimi.mjs";
 import { fetchRepoBundle, fetchSkillMd, extractGithubUrls } from "./github.mjs";
 import db, {
   getSkillByRepoPath, createRun, finishRun, appendRunLog, reconcileRuns, getStats,
@@ -13,6 +13,7 @@ import { analyzePostMentionProfile, shouldKeepPostMention, shouldKeepRepoMention
 import { extractCapabilities } from "./capabilities.mjs";
 import { logEvent } from "./logger.mjs";
 import { isAbortError } from "./crawlers/common.mjs";
+import { ensureBuiltinSourcesRegistered } from "./source-registry.mjs";
 import {
   skillIdOf, parseFrontmatter, pickRepresentativePaths, analyzeSkillWithKimi,
   normalizeSubHint,
@@ -76,6 +77,19 @@ export function computeBacklogStats({ unprocessedCount, candidatesCount, selecte
   };
   const totalDeferred = items.postsBeyondExtractLimit + items.reposBeyondScanLimit + items.skillsBeyondAnalyzeLimit;
   return { partialCoverage: totalDeferred > 0 || unprocessedAfter > 0, deferred: items, deferredTotal: totalDeferred };
+}
+
+// Recover skill tasks whose previous attempts failed only because the LLM circuit
+// or budget was open. They never reached the model and must not stay penalised.
+export function recoverCircuitPausedTasks() {
+  const nowIso = new Date().toISOString();
+  return db.prepare(`
+    UPDATE pipeline_tasks
+    SET status = 'pending', attempts = 0, next_retry_at = 0,
+        last_error = '', updated_at = ?
+    WHERE status = 'failed'
+      AND last_error IN ('Model circuit open', 'Daily LLM budget exceeded')
+  `).run(nowIso).changes;
 }
 
 function defaultSources(options = {}) {
@@ -184,6 +198,8 @@ function mentionsForSkillPath({ t, skillPath, postCache }) {
 
 export async function runPipeline(options = {}) {
   reconcileRuns();
+  recoverCircuitPausedTasks();
+  ensureBuiltinSourcesRegistered();
   const deps = options.deps || {};
   const baseFetchRepoBundle = deps.fetchRepoBundle || fetchRepoBundle;
   const baseFetchSkillMd = deps.fetchSkillMd || fetchSkillMd;
@@ -506,6 +522,12 @@ export async function runPipeline(options = {}) {
 
     setStage("analyzing", `阅读 SKILL.md 并生成档案 (0/${finalTasks.length})`);
     let analyzedDone = 0;
+    let llmPauseReason = "";
+    const deferSkillTask = (task, reason) => {
+      // Write back accumulated mentions/notes from this run without touching attempts or backoff.
+      stageTaskOutcome(runId, "skill", task.targetKey, "defer", { lastError: "" });
+      if (reason) llmPauseReason = reason;
+    };
     await mapLimit(finalTasks, 4, async (task) => {
       if (signal.aborted) return;
       try {
@@ -524,6 +546,10 @@ export async function runPipeline(options = {}) {
           for (const [pid, note] of task.mentionsMap) stageLinkMention(runId, existing.id, pid, note);
           markDoneTask("skill", task.targetKey);
           stats.skillsReused++;
+          return;
+        }
+        if (llmPauseReason || getLaneCircuitState("crawl").open) {
+          deferSkillTask(task, llmPauseReason || "Model circuit open");
           return;
         }
         const branch = task.meta.defaultBranch || "main";
@@ -549,6 +575,10 @@ export async function runPipeline(options = {}) {
         stats.skillsAnalyzed++;
       } catch (e) {
         if (isAbortError(e, signal) || signal.aborted) return;
+        if (isModelPauseError(e) || getLaneCircuitState("crawl").open) {
+          deferSkillTask(task, e.message || "Model circuit open");
+          return;
+        }
         markRetryTask("skill", task.targetKey, task.attempts, e.message);
         log(`Analyze failed ${task.repo}/${task.path}: ${e.message}`);
       } finally {
@@ -559,6 +589,10 @@ export async function runPipeline(options = {}) {
       }
     });
     throwIfCancelled();
+    if (llmPauseReason) {
+      stats.modelPaused = llmPauseReason;
+      log(`模型调用暂停（${llmPauseReason}）：未分析的 Skill 任务保持原状态留待下轮，不计入失败次数`);
+    }
 
     setStage("dedup", "候选对语义去重与原子发布");
     // Keep root-level SKILL.md rows linked to root-only mentions; sub-skills only keep
@@ -649,6 +683,7 @@ export async function runSourceBatch(options = {}) {
   const keys = Array.isArray(options.keys) ? [...new Set(options.keys.map(String))] : [];
   if (!keys.length) throw new Error("keys 不能为空");
   reconcileRuns();
+  ensureBuiltinSourcesRegistered();
   const ext = getActiveExternalRun();
   if (crawlState.running || ext) throw new Error("已有抓取或提炼批次正在运行，请稍后再试");
   const allDefs = listSourceDefs({ enabledOnly: false });

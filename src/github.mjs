@@ -271,7 +271,8 @@ export async function fetchRepoBundleExtended(repoFullName, options = {}) {
   if (!licenseSpdx && licenseRes.status === 200) {
     try {
       const lj = JSON.parse(licenseRes.text);
-      licenseSpdx = lj.license?.spdx_id && lj.license.spdx_id !== "NOASSERTION" ? lj.license.spdx_id : (lj.name || "");
+      // lj.name on GitHub's license endpoint is the filename (e.g. "LICENSE.md"), not an SPDX id.
+      licenseSpdx = lj.license?.spdx_id && lj.license.spdx_id !== "NOASSERTION" ? lj.license.spdx_id : "";
       licensePath = lj.path || "";
       licenseUrl = lj.html_url || licenseUrl;
     } catch {}

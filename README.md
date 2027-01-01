@@ -12,7 +12,7 @@
 ## 一致性、持久队列与原子发布
 
 - **跨表 staging 与单事务发布**：帖子、模型提炼结果与 `processed` 标记、仓库树缓存 `repo_cache`、技能可用性 `availability`、来源健康 `source_health`、技能与推荐关系、语义合并映射、任务入队与执行结果全部先写入按 `run_id` 隔离的 staging 表，最终由 `publishRunStaging()` 在单个 SQLite 事务内提交。运行失败、异常退出或主动中止时整批回滚并清理 staging，正式表不残留半次跑批的副作用（回执账本独立保留以防重复扣费）。
-- **持久任务队列 `pipeline_tasks`**：帖子提炼出的所有仓库、扫描仓库发现的所有 `SKILL.md` 路径，无论是否超出本轮 `maxRepos` / `maxSkills` 上限，都写入持久任务表。任务支持跨轮自动续跑、失败指数退避（15 分钟起，封顶 6 小时）、连续失败 6 次后转入 `parked` 停放。
+- **持久任务队列 `pipeline_tasks`**：帖子提炼出的所有仓库、扫描仓库发现的所有 `SKILL.md` 路径，无论是否超出本轮 `maxRepos` / `maxSkills` 上限，都写入持久任务表。任务支持跨轮自动续跑、失败指数退避（15 分钟起，封顶 6 小时）、连续失败 6 次后转入 `parked` 停放。模型熔断或预算耗尽时立即暂停后续派发，未执行任务保留 `pending` 且不增加 `attempts`，下轮自动恢复（历史因熔断/预算失败的记录也会在启动流水线时恢复）。
 - **帖子生命周期**：帖子只在对应提炼结果已持久化入任务表后才标记 `processed`；模型提炼失败的帖子保持未处理状态留待下轮。清理旧帖时跳过仍被未完成任务引用的帖子。界面数据源页展示真实持久 backlog（未处理帖、待扫仓库、待析技能、退避中与停放数）。
 
 ## 去重机制
@@ -97,7 +97,7 @@
 - **子技能精准追踪与证据收敛**：子技能推荐线索按子路径持久化在仓库任务的 `meta.subMentions` 中，后续新发现子技能 hint 可重开已完成任务做精准补抓，安装命令 `--skill <name>` 解析为对应 `subPath`。推荐关系拆为两张表——`mentions` 只存**点名推荐具体技能**（帖子给出具体子路径 URL、`--skill` 参数、`repo@skill` 或推荐根目录 `SKILL.md`），`repo_mentions` 存**推荐整个仓库**（帖子只贴 `owner/repo` 根链接且未点名具体子技能）。`reconcileAllMentionEvidence`（支持按 `scopePostIds` / `scopeRepos` 局部收敛）在发布与定时维护中统一清理越界关联、防串号与超量扩散。`issues` / `pull` / `releases` 等非仓库推荐链接不计入仓库出处，bot 账号一律过滤。
 - **平台口径统一**：侧栏平台计数、卡片平台徽章和 `platform` 筛选三处口径一致，均统计非 `ghrepo:` 仓库种子的具体点名 `mentions`；`hot_signal` 来源的点名称可以显示徽章并参与筛选，但在推荐打分权重中折价。仓库级 `repo_mentions` 单独展示为「推荐整个仓库」胶囊。
 - **帖子流原生指标与排序**：帖子卡片展示各平台原生指标（GitHub Star / 评论、X 与 Reddit 赞 / 评论、HN 积分 / 评论、Linux.do 与论坛赞 / 回复），技能芯片代表点名推荐，仓库胶囊点击弹出该仓库已收录技能列表，仓库链接胶囊直达 GitHub。默认排序对 `hot_signal` 来源降权、对单帖关联数过多的合集帖防霸榜；支持平台、时间、关键词与「只看已关联推荐」筛选。
-- **自定义信源与管理页**：信源管理页支持按角色筛选、启停、调整角色与间隔、「抓一次」聚焦采集并只提炼本批信源的待处理帖（上限 200 篇未处理帖、80 个仓库任务），以及添加自定义信源（支持 `discourse_rss`、`discourse_json`、`rss`、`sitemap` 四类，配置 `urls`、可选 `urlPrefix`、`urlPattern`、`includeKeywords`、`excludeKeywords`、`detailBudget` 等）。新增/编辑表单提供「先预览」草稿试抓（只抓取不落库），内置源试抓预览有独立的 22–28 秒预算，慢浏览器源（X、Reddit）按预算提前截断详情补抓；保存和预览前均执行 `validateSourceSpec`（拒绝内网/回环 IP、URL 内嵌凭据、未知配置键和非法正则）与 `assertSourceNetworkTargets`（DNS 解析后拦截私网目标）。
+- **自定义信源与管理页**：信源管理页支持按角色筛选、启停、调整角色与间隔、「抓一次」聚焦采集并只提炼本批信源的待处理帖（上限 200 篇未处理帖、80 个仓库任务），以及添加自定义信源（支持 `discourse_rss`、`discourse_json`、`rss`、`sitemap` 四类，配置 `urls`、可选 `urlPrefix`、`urlPattern`、`includeKeywords`、`excludeKeywords`、`detailBudget` 等）。新增/编辑表单提供「先预览」草稿试抓（只抓取不落库），内置源试抓预览有独立的 22–28 秒预算，慢浏览器源（X、Reddit）按预算提前截断详情补抓；保存和预览前均执行 `validateSourceSpec`（拒绝内网/回环 IP、URL 内嵌凭据、未知配置键、非法正则及嵌套量词正则）与 `assertSourceNetworkTargets`（DNS 解析后拦截私网目标）。
 
 请遵守各平台服务条款与 robots 规则，合理控制抓取频率。采集结果仅作索引，版权归原作者与仓库所有。
 

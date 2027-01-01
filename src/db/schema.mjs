@@ -155,7 +155,7 @@ function addColumnIfMissing(table, column, definition) {
   }
 }
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 const TRUST_COLUMN_DEFS = [
   ["verification_state", "TEXT NOT NULL DEFAULT 'discovered'"],
@@ -578,6 +578,14 @@ function runMigrations() {
         PRAGMA user_version = 11;
       `);
     });
+    version = 11;
+  }
+  if (version < 12) {
+    inTransaction(() => {
+      addColumnIfMissing("runs", "instance_id", "TEXT NOT NULL DEFAULT ''");
+      db.exec("PRAGMA user_version = 12");
+    });
+    version = 12;
   }
 
   // Idempotent additive columns for databases already at user_version = 8.
@@ -615,6 +623,7 @@ function runMigrations() {
     addColumnIfMissing("search_history", "skill_feedback", "TEXT NOT NULL DEFAULT '{}'");
     addColumnIfMissing("search_history", "feedback_actors_json", "TEXT NOT NULL DEFAULT '{}'");
   }
+  if (tableColumns("runs").length) addColumnIfMissing("runs", "instance_id", "TEXT NOT NULL DEFAULT ''");
   db.prepare("INSERT INTO meta_kv (key, value) VALUES ('history_epoch', '1') ON CONFLICT(key) DO NOTHING").run();
 }
 

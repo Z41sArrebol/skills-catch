@@ -526,7 +526,7 @@ export async function crawlGenericSource(rec, ctx = {}) {
         const entries = [];
         for (const m of xml.matchAll(/<url\b[^>]*>([\s\S]*?)<\/url>/gi)) {
           const loc = normalizePostUrl(tagValue(m[1], ["loc"]), smUrl);
-          if (!loc || !pattern.test(loc)) continue;
+          if (!loc || loc.length > 2048 || !pattern.test(loc)) continue;
           const lm = tagValue(m[1], ["lastmod"]);
           const ts = Date.parse(lm);
           entries.push({ loc, lastmod: Number.isFinite(ts) ? ts : 0 });

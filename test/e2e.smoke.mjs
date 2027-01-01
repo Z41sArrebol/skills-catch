@@ -369,11 +369,12 @@ try {
   await page.evaluate(() => sessionStorage.removeItem("sc_admin_token"));
 
   await page.locator('#mainNav .seg-btn[data-view="posts"]').click();
-  await page.waitForSelector("#view-posts.active .post-item");
-  check(await page.locator("#view-posts.active .post-item").count() > 0, "推荐帖子流正常加载");
+  await page.waitForSelector('#view-posts.active #postList .post-item:not(.skeleton-card)[data-post-id]');
+  await page.waitForFunction(() => [...document.querySelectorAll("#postList .post-item[data-post-id] .pi-title")].some((el) => el.textContent.includes("实测这个 PDF 解析 Skill")), { timeout: 5000 });
+  check(await page.locator("#view-posts.active .post-item[data-post-id]").count() > 0, "推荐帖子流正常加载");
   if (!externalUrl) {
     const dupInfo = await page.evaluate(() => {
-      const items = [...document.querySelectorAll("#postList .post-item")];
+      const items = [...document.querySelectorAll("#postList .post-item:not(.skeleton-card)[data-post-id]")];
       const mdItem = items.find((el) => el.querySelector(".pi-title")?.textContent.includes("实测这个 PDF 解析 Skill"));
       const onlyItem = items.find((el) => el.querySelector(".pi-title")?.textContent.includes("纯标题推荐技能合集"));
       const slots = [".pi-head", ".pi-title", ".pi-body-slot", ".pi-links-slot", ".pi-skills-slot", ".pi-foot"];

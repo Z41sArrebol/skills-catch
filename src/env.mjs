@@ -203,7 +203,7 @@ export async function assertPublicTarget(targetUrl) {
 }
 
 export async function httpRequest(url, options = {}) {
-  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body, signal, deadlineMs = 0 } = options;
+  const { proxy = false, timeoutMs = 20000, headers = {}, method = "GET", body, signal, deadlineMs = 0, maxBodyBytes = 0 } = options;
   if (deadlineMs > 0 && Date.now() >= deadlineMs) throw Object.assign(new Error("Source deadline exceeded"), { code: "DEADLINE_EXCEEDED", name: "TimeoutError", deadlineExceeded: true });
   const effectiveTimeoutMs = deadlineMs > 0 ? Math.max(1000, Math.min(timeoutMs, deadlineMs - Date.now())) : timeoutMs;
   const dispatcher = proxy && proxyAgent ? proxyAgent : directAgent;
@@ -249,6 +249,41 @@ export async function httpRequest(url, options = {}) {
         curBody = undefined;
       }
       continue;
+    }
+    if (maxBodyBytes > 0 && res.body && res.status !== 204 && res.status !== 304) {
+      const reader = res.body.getReader();
+      let sent = 0;
+      const stream = new ReadableStream({
+        async pull(controller) {
+          try {
+            if (sent >= maxBodyBytes) {
+              controller.close();
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            const { done, value } = await reader.read();
+            if (done) {
+              controller.close();
+              return;
+            }
+            if (sent + value.byteLength > maxBodyBytes) {
+              controller.enqueue(value.subarray(0, maxBodyBytes - sent));
+              sent = maxBodyBytes;
+              controller.close();
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            sent += value.byteLength;
+            controller.enqueue(value);
+          } catch (e) {
+            controller.error(e);
+          }
+        },
+        cancel(reason) {
+          return reader.cancel(reason).catch(() => {});
+        },
+      });
+      return new Response(stream, { status: res.status, statusText: res.statusText, headers: res.headers });
     }
     return res;
   }

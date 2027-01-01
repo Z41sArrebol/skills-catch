@@ -171,6 +171,17 @@ export function applyTaskOutcomes(runId) {
         DELETE FROM pipeline_task_posts WHERE kind = ? AND target_key = ? AND post_id IN (SELECT id FROM posts WHERE processed = 1)
       `).run(o.kind, o.target_key);
       done++;
+    } else if (o.outcome === "defer") {
+      // LLM budget/circuit pause: do not increment attempts, do not set backoff,
+      // do not penalise status; also clear accidental staged failure errors.
+      db.prepare(`
+        UPDATE pipeline_tasks SET status = CASE WHEN status = 'failed' THEN 'pending' ELSE status END,
+          last_error = CASE WHEN last_error IN ('Model circuit open', 'Daily LLM budget exceeded') THEN '' ELSE last_error END,
+          next_retry_at = CASE WHEN status = 'failed' THEN 0 ELSE next_retry_at END,
+          updated_at = ?, last_run_id = ?
+        WHERE kind = ? AND target_key = ?
+      `).run(nowIso, runId, o.kind, o.target_key);
+      retry++;
     } else {
       const nextAttempts = (cur.attempts || 0) + 1;
       const nextStatus = o.outcome === "parked" || nextAttempts >= 6 ? "parked" : "failed";

@@ -134,6 +134,7 @@ export function validateSourceSpec(input = {}) {
   if (kind === "sitemap") {
     const pat = String(rawConfig.urlPattern || "").trim();
     if (!pat || pat.length > 160) throw new Error("sitemap 类型需要填写 urlPattern（筛选 URL 的关键词或正则）");
+    if (!isSafeUrlPattern(pat)) throw new Error("urlPattern 包含高风险嵌套量词，请改用简单关键词或扁平正则");
     try { new RegExp(pat, "i"); } catch { throw new Error(`urlPattern 正则无效：${pat}`); }
     config.urlPattern = pat;
   }
@@ -179,7 +180,6 @@ export function ensureBuiltinSourcesRegistered() {
 }
 
 export function listSourceRecords() {
-  ensureBuiltinSourcesRegistered();
   const rows = db.prepare("SELECT * FROM source_health").all();
   const byKey = new Map(rows.map((r) => [r.source, r]));
   const ordered = [];
@@ -251,6 +251,7 @@ export function upsertCustomSource(input, { isNew = false } = {}) {
 }
 
 export function updateSourceControl(key, patch = {}) {
+  ensureBuiltinSourcesRegistered();
   const cur = getSourceRecord(key);
   if (!cur) throw new Error(`信源 ${key} 不存在`);
   const enabled = patch.enabled === undefined ? cur.enabled : !!patch.enabled;
@@ -302,3 +303,17 @@ export async function fetchTextForSource(url, options = {}) {
   }
   return text;
 }
+// Reject nested quantifiers / overlapping repeats that can cause catastrophic
+// backtracking (ReDoS) even with bounded URL lengths.
+export function isSafeUrlPattern(pat) {
+  const s = String(pat || "");
+  if (!s || s.length > 160) return false;
+  // Strip escaped characters so \(+ etc. are not misread as group delimiters.
+  const unescaped = s.replace(/\\./g, "_");
+  // Nested quantifier groups such as (a+)+, (.*)* or ([ab]*){2,} cause exponential backtracking.
+  if (/\([^()]*[+*{][^()]*\)\s*[*+{]/.test(unescaped)) return false;
+  if (/[*+]\s*[*+]/.test(unescaped)) return false;
+  if (/\{\d+(?:,\d*)?\}\s*[*+{]/.test(unescaped)) return false;
+  return true;
+}
+

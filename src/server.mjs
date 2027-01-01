@@ -18,7 +18,7 @@ import { naturalSearch, applySearchQuery, queryFullSearchResults, getSearchIndex
 import { recordSearchHistory, pruneSearchHistory, getSearchHistoryStats, ensureSeedHistorySeeded } from "./search-history.mjs";
 import { getSemanticStatus } from "./semantic-search.mjs";
 import { runPipeline, runSourceBatch, crawlState, cancelPipeline } from "./pipeline.mjs";
-import { listSourceRecords, updateSourceControl, upsertCustomSource, deleteCustomSource, validateSourceSpec, assertSourceNetworkTargets, SOURCE_KIND_META, PARTICIPATION_MODES } from "./source-registry.mjs";
+import { listSourceRecords, ensureBuiltinSourcesRegistered, updateSourceControl, upsertCustomSource, deleteCustomSource, validateSourceSpec, assertSourceNetworkTargets, SOURCE_KIND_META, PARTICIPATION_MODES } from "./source-registry.mjs";
 import { getSourceDef, buildSourceDef, runSourceWithTimeout } from "./pipeline/sources.mjs";
 import { extractGithubUrls } from "./github.mjs";
 import { nextCronOccurrence } from "./cron.mjs";
@@ -1105,6 +1105,8 @@ export function startServer({ port = config.port, host = config.host } = {}) {
     const warmTimer = setTimeout(() => {
       try {
         reconcileRuns();
+        ensureBuiltinSourcesRegistered();
+        cleanHistoricalMentionSpamOnce();
         backfillSourceHealthFromHistory();
         backfillInitialTrustFields();
         refreshAllVerificationStates();
@@ -1118,13 +1120,12 @@ export function startServer({ port = config.port, host = config.host } = {}) {
       }
     }, 800);
     warmTimer.unref();
-    cleanHistoricalMentionSpamOnce();
     const sourceScheduleTimer = setInterval(runDueSourcesSweep, 60 * 1000);
     sourceScheduleTimer.unref();
     const initialDueTimer = setTimeout(() => { runDueSourcesSweep(); }, 90 * 1000);
     initialDueTimer.unref();
     const startupSweepTimer = setTimeout(() => {
-      try { pruneOldData(); runMaintenanceSweep(); } catch {}
+      try { reconcileRuns(); pruneOldData(); runMaintenanceSweep(); } catch {}
     }, 15_000);
     startupSweepTimer.unref();
     const maintenanceTimer = setInterval(runMaintenanceSweep, 15 * 60 * 1000);

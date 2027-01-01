@@ -1,4 +1,4 @@
-import { chatJson, mapLimit } from "../kimi.mjs";
+import { chatJson, mapLimit, getLaneCircuitState, isModelPauseError } from "../kimi.mjs";
 import { extractGithubUrls, fetchRepoBundle } from "../github.mjs";
 import db, { markPostsProcessed, stageProcessedPost, linkMention, stageLinkMention, linkRepoMention, stageLinkRepoMention } from "../db.mjs";
 import { httpRequest } from "../env.mjs";
@@ -64,7 +64,7 @@ export function postExtractionPriority(post) {
 async function fetchExternalRepoLinks(rawUrl, signal) {
   const fetchOnce = async (proxy) => {
     const res = await httpRequest(rawUrl, {
-      proxy, timeoutMs: 8000, signal,
+      proxy, timeoutMs: 8000, signal, maxBodyBytes: 600_000,
       headers: { accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" },
     });
     if (!res.ok) {
@@ -76,7 +76,7 @@ async function fetchExternalRepoLinks(rawUrl, signal) {
       res.body?.cancel?.();
       return "";
     }
-    return (await res.text()).slice(0, 600_000);
+    return await res.text();
   };
   let html = "";
   try {
@@ -238,8 +238,13 @@ export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiP
   logger(`Posts with GitHub links: ${candidates.length} (rescued ${rescuedCount}, repo seeds ${repoSeedResults.length}), Kimi extraction on ${toAnalyze.length}, deferred backlog ${Math.max(0, candidates.length - toAnalyze.length)}`);
 
   let done = 0;
+  let llmPaused = false;
   const extracted = await mapLimit(toAnalyze, 5, async ({ post, links }) => {
     if (signal?.aborted) return { postId: post.id, platform: post.platform, items: [], skipped: true };
+    if (llmPaused || getLaneCircuitState("crawl").open) {
+      llmPaused = true;
+      return { postId: post.id, platform: post.platform, items: [], skipped: true, paused: true };
+    }
     const candidateList = [...new Set(links.map((l) => l.repo))];
     const subHintsByRepo = {};
     for (const l of links) {
@@ -304,6 +309,11 @@ export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiP
       return { postId: post.id, platform: post.platform, items };
     } catch (e) {
       if (isAbortError(e, signal) || signal?.aborted) return { postId: post.id, platform: post.platform, items: [], skipped: true, error: "aborted" };
+      if (isModelPauseError(e) || getLaneCircuitState("crawl").open) {
+        llmPaused = true;
+        logger(`模型提炼因限流/预算/熔断暂停，剩余候选帖子保留到下一轮：${e.message}`);
+        return { postId: post.id, platform: post.platform, items: [], skipped: true, paused: true };
+      }
       return { postId: post.id, platform: post.platform, items: [], error: e.message };
     } finally {
       done++;

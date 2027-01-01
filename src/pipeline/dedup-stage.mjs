@@ -1,4 +1,4 @@
-import { chatJson } from "../kimi.mjs";
+import { chatJson, isModelPauseError } from "../kimi.mjs";
 import { stageMerge } from "../db.mjs";
 import db from "../db.mjs";
 import { compareCanonicalPreference, canMergePair, canMergeCrossRepo, shingleJaccard, normalizedSkillName, bodyShingles } from "../dedup.mjs";
@@ -183,6 +183,10 @@ export async function semanticDedup({ runId, signal, chat = chatJson, maxLlmPair
       }
     } catch (e) {
       if (signal?.aborted || e.code === "ABORTED") break;
+      if (isModelPauseError(e)) {
+        logger(`Semantic pair dedup paused (model budget/circuit): ${e.message}`);
+        break;
+      }
       logger(`Semantic pair dedup batch skipped: ${e.message}`);
     }
   }

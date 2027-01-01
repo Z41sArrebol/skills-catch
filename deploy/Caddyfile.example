@@ -2,7 +2,8 @@ skills.example.com {
     encode zstd gzip
 
     # Admin endpoints: restrict by trusted client IP at edge if possible.
-    @admin path /api/admin/* /api/crawl /api/crawl/*
+    # Exact matches for crawl start/stop only; /api/crawl/status stays public like Nginx.
+    @admin path /api/admin/* /api/crawl /api/crawl/stop
     handle @admin {
         # Uncomment to enforce IP allowlist at Caddy layer:
         # @allowed remote_ip 203.0.113.10

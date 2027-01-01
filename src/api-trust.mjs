@@ -21,6 +21,11 @@ import { ROOT } from "./env.mjs";
 import { renderVersionedIndexHtml } from "./static-assets.mjs";
 import { recordHistoryFeedback } from "./search-history.mjs";
 
+function isSpdxLicense(value) {
+  const s = String(value || "").trim();
+  return !!s && !/^(?:licence|license|copying)(?:\.(?:md|txt|rst))?$/i.test(s) && !s.startsWith("Other") && /^[A-Za-z0-9.+_-]+$/.test(s);
+}
+
 export const TRACKABLE_EVENTS = new Set([
   "search", "search_zero", "result_click", "detail_open", "copy_install",
   "download_skill", "download_bundle", "export_config", "open_github",
@@ -172,7 +177,7 @@ export function buildDetailExtras(row, { monthlyIpHash = null, monthlyPrevIpHash
     meta: {
       author: row.author_name || String(row.repo || "").split("/")[0],
       maintainer: String(row.repo || "").split("/")[0],
-      license: row.license_spdx || "未声明 / 见仓库",
+      license: isSpdxLicense(row.license_spdx) ? row.license_spdx : (row.license_url || row.license_spdx ? "见仓库 LICENSE" : "未声明 / 见仓库"),
       licenseUrl: row.license_url || "",
       commitSha: row.commit_sha || "",
       commitShort: row.commit_sha ? row.commit_sha.slice(0, 8) : "",
@@ -736,7 +741,7 @@ export function renderSkillPageHtml(req, id) {
     codeRepository: `https://github.com/${row.repo}`,
     url: canonicalUrl,
     programmingLanguage: "Markdown",
-    license: row.license_spdx ? `https://spdx.org/licenses/${encodeURIComponent(row.license_spdx)}` : undefined,
+    license: isSpdxLicense(row.license_spdx) ? `https://spdx.org/licenses/${encodeURIComponent(row.license_spdx)}` : (row.license_url || undefined),
     dateModified: row.updated_at,
   }).replace(/</g, "\\u003c");
   const cspHash = crypto.createHash("sha256").update(ld).digest("base64");
@@ -746,7 +751,7 @@ export function renderSkillPageHtml(req, id) {
       <h1 style="font-size:22px;margin:0 0 8px">${escHtml(title)}</h1>
       <div style="color:#4f4a43;line-height:1.6;margin-bottom:10px">${escHtml(desc)}</div>
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;font-size:12px;color:#176b75">
-        <span>仓库：${escHtml(row.repo)}</span><span>验证：${escHtml(v.label)}</span><span>风险：${rLabel}</span>${row.license_spdx ? `<span>许可证：${escHtml(row.license_spdx)}</span>` : ""}
+        <span>仓库：${escHtml(row.repo)}</span><span>验证：${escHtml(v.label)}</span><span>风险：${rLabel}</span><span>许可证：${escHtml(isSpdxLicense(row.license_spdx) ? row.license_spdx : (row.license_spdx || row.license_url ? "见仓库 LICENSE" : "未声明"))}</span>
       </div>
       <div style="background:#f2efe7;padding:10px 12px;font-family:monospace;font-size:12px;border:1px solid #e3ddd2">${escHtml(row.install_cmd || "")}</div>
       <div style="margin-top:10px"><a href="https://github.com/${escHtml(row.repo)}" rel="noopener">原始 GitHub 仓库</a> · <a href="/">返回技能库</a></div>

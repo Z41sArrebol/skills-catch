@@ -539,7 +539,7 @@ export function lightTrustFields(row, openCounts) {
     riskLevel: row.risk_level || "unaudited",
     riskLabel: rMeta.label,
     riskTone: rMeta.tone,
-    license: row.license_spdx || "",
+    license: /^(?:licence|license|copying)(?:\.(?:md|txt|rst))?$/i.test(row.license_spdx || "") ? "" : (row.license_spdx || ""),
   };
 }
 
@@ -626,7 +626,7 @@ export function querySkillList(params = {}) {
   if (sort === "recent") primaryKey = "COALESCE(s.pushed_at, '') DESC";
   else if (sort === "mentions") primaryKey = `${mentionsSql} DESC, ${votesSql} DESC, s.stars DESC`;
   else if (sort === "top") primaryKey = `${votesSql} DESC, s.stars DESC`;
-  else if (sort === "verified") primaryKey = `CASE WHEN s.verification_state = 'install_verified' AND s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' AND COALESCE(s.last_verified_at, '') >= '${staleCutoff}' THEN 1 ELSE 0 END DESC, ${baseScoreSql} DESC, s.stars DESC`;
+  else if (sort === "verified") primaryKey = `CASE WHEN s.verification_state = 'install_verified' AND s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed' AND COALESCE(s.last_verified_at, '') >= ? THEN 1 ELSE 0 END DESC, ${baseScoreSql} DESC, s.stars DESC`;
   else if (sort === "hot") primaryKey = `${baseScoreSql} DESC, ${mentionsSql} DESC, s.stars DESC`;
 
   const orderFull = `${riskTierSql} ASC, ${primaryKey}, s.id ASC`;
@@ -645,7 +645,7 @@ export function querySkillList(params = {}) {
     SELECT ${SKILL_LIST_COLUMNS} FROM skills s JOIN ranked ON ranked.rid = s.id
     ORDER BY ${outerOrder}
     LIMIT ? OFFSET ?
-  `).all(...sqlArgs, limit, offset);
+  `).all(...(sort === "verified" ? [staleCutoff, staleCutoff] : []), ...sqlArgs, limit, offset);
 
   const items = rows.map((r) => {
     const s = social.map.get(r.id) || { mentionsCount: 0, platformCount: 0, authorCount: 0, engagement: 0 };
@@ -669,7 +669,7 @@ export function querySkillList(params = {}) {
     });
   });
 
-  const tagRows = db.prepare(`SELECT s.tags FROM skills s WHERE ${whereSql} ORDER BY ${orderFull} LIMIT 120`).all(...sqlArgs);
+  const tagRows = db.prepare(`SELECT s.tags FROM skills s WHERE ${whereSql} ORDER BY ${orderFull} LIMIT 120`).all(...sqlArgs, ...(sort === "verified" ? [staleCutoff] : []));
   const tagCounts = new Map();
   for (const r of tagRows) for (const t of safeParseArr(r.tags)) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
   const tags = [...tagCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 28).map(([t, c]) => ({ tag: t, count: c }));

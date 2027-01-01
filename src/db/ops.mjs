@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { db, inTransaction } from "./connection.mjs";
 import { isPidAlive } from "./schema.mjs";
 import { computeSourceHealthRow, clearRunStaging, STAGING_TABLES } from "./staging.mjs";
@@ -5,10 +6,25 @@ import { bumpDataEpoch, bumpIndexEpoch, upsertPost, refreshSkillVerificationStat
 import { reconcilePipelineTasks } from "./tasks.mjs";
 import { reconcileAllMentionEvidence } from "../repo-mentions.mjs";
 
+// Unique per process launch so container restarts that reuse PID 1 cannot
+// masquerade a dead predecessor's run as still running.
+export const PROCESS_INSTANCE_ID = crypto.randomUUID();
+
 export function reconcileRuns() {
-  const running = db.prepare("SELECT id, pid, started_at FROM runs WHERE status = 'running'").all();
+  const running = db.prepare("SELECT id, pid, started_at, instance_id FROM runs WHERE status = 'running'").all();
   for (const r of running) {
-    const alive = r.pid ? isPidAlive(r.pid) : (Date.now() - new Date(r.started_at).getTime() < 60 * 60 * 1000);
+    let alive;
+    if (r.pid === process.pid && r.instance_id === PROCESS_INSTANCE_ID) {
+      alive = true;
+    } else if (r.pid === process.pid && r.instance_id !== PROCESS_INSTANCE_ID) {
+      // Same PID as ourselves but created by a previous process/container instance.
+      alive = false;
+    } else if (r.pid && isPidAlive(r.pid)) {
+      // Another live process (e.g. a parallel CLI crawl) owns it.
+      alive = true;
+    } else {
+      alive = !r.pid ? (Date.now() - new Date(r.started_at).getTime() < 60 * 60 * 1000) : false;
+    }
     if (!alive) {
       const now = new Date().toISOString();
       db.prepare("UPDATE runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE id = ?").run(now, r.id);
@@ -17,8 +33,6 @@ export function reconcileRuns() {
   }
   reconcilePipelineTasks();
 }
-
-reconcileRuns();
 
 export function recordSourceResult(source, info) {
   const prev = db.prepare("SELECT * FROM source_health WHERE source = ?").get(source);
@@ -190,7 +204,8 @@ export function cleanHistoricalMentionSpam() {
 }
 
 export function createRun() {
-  const info = db.prepare("INSERT INTO runs (started_at, status, pid) VALUES (?, 'running', ?)").run(new Date().toISOString(), process.pid);
+  const info = db.prepare("INSERT INTO runs (started_at, status, pid, instance_id) VALUES (?, 'running', ?, ?)")
+    .run(new Date().toISOString(), process.pid, PROCESS_INSTANCE_ID);
   return Number(info.lastInsertRowid);
 }
 
@@ -200,7 +215,17 @@ export function appendRunLog(id, logs) {
 
 export function getActiveExternalRun() {
   const row = db.prepare("SELECT * FROM runs WHERE status = 'running' ORDER BY id DESC LIMIT 1").get();
-  if (!row || !isPidAlive(row.pid)) return null;
+  if (!row) return null;
+  const ownedByUs = row.pid === process.pid && row.instance_id === PROCESS_INSTANCE_ID;
+  if (!ownedByUs) {
+    const staleSelfPid = row.pid === process.pid && row.instance_id !== PROCESS_INSTANCE_ID;
+    if (staleSelfPid || !row.pid || !isPidAlive(row.pid)) {
+      const now = new Date().toISOString();
+      db.prepare("UPDATE runs SET status = 'interrupted', finished_at = COALESCE(finished_at, ?) WHERE id = ? AND status = 'running'").run(now, row.id);
+      clearRunStaging(row.id);
+      return null;
+    }
+  }
   return row;
 }
 

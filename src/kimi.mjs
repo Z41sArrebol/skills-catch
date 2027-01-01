@@ -27,6 +27,17 @@ export function getLaneCircuitState(laneName = "crawl") {
   return { open: c.openUntil > Date.now(), reason: c.openUntil > Date.now() ? c.reason : "", openUntil: c.openUntil > Date.now() ? c.openUntil : null };
 }
 
+// Non-content model outages must pause queued work rather than consuming task attempts.
+const MODEL_PAUSE_CODES = new Set([
+  "CIRCUIT_OPEN", "BUDGET_EXCEEDED", "QUEUE_FULL", "QUEUE_TIMEOUT",
+  "NO_KEY", "HTTP_429_QUOTA", "HTTP_401_REFUSED", "HTTP_402_REFUSED", "HTTP_403_REFUSED",
+]);
+
+export function isModelPauseError(err) {
+  if (!err) return false;
+  return MODEL_PAUSE_CODES.has(err.code) || err.circuitTrip === true;
+}
+
 function tripCircuit(lane, reason, durationMs = 5 * 60_000) {
   const c = circuits[lane] || circuits.crawl;
   c.openUntil = Date.now() + durationMs;
