@@ -45,6 +45,8 @@ export async function crawlJuejin(signal, onLog = () => {}) {
           author: item.result_model?.author_user_info?.user_name || "",
           content: `${info.title || ""}\n${info.brief_content || ""}`,
           score: Number(info.digg_count || 0) + Number(info.comment_count || 0),
+          likes: Number(info.digg_count || 0),
+          comments: Number(info.comment_count || 0),
           created_at: info.ctime ? new Date(Number(info.ctime) * 1000).toISOString() : null,
         });
       }

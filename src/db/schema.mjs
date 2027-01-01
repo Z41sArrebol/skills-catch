@@ -155,7 +155,29 @@ function addColumnIfMissing(table, column, definition) {
   }
 }
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 9;
+
+const TRUST_COLUMN_DEFS = [
+  ["verification_state", "TEXT NOT NULL DEFAULT 'discovered'"],
+  ["repo_verified_at", "TEXT"],
+  ["install_verified_at", "TEXT"],
+  ["install_last_status", "TEXT NOT NULL DEFAULT ''"],
+  ["install_last_message", "TEXT NOT NULL DEFAULT ''"],
+  ["install_verify_json", "TEXT NOT NULL DEFAULT ''"],
+  ["install_origin", "TEXT NOT NULL DEFAULT ''"],
+  ["risk_level", "TEXT NOT NULL DEFAULT 'unaudited'"],
+  ["risk_json", "TEXT NOT NULL DEFAULT ''"],
+  ["field_evidence_json", "TEXT NOT NULL DEFAULT ''"],
+  ["io_example_json", "TEXT NOT NULL DEFAULT ''"],
+  ["author_name", "TEXT NOT NULL DEFAULT ''"],
+  ["license_spdx", "TEXT NOT NULL DEFAULT ''"],
+  ["license_url", "TEXT NOT NULL DEFAULT ''"],
+  ["commit_sha", "TEXT NOT NULL DEFAULT ''"],
+  ["repo_fork", "INTEGER NOT NULL DEFAULT 0"],
+  ["repo_archived", "INTEGER NOT NULL DEFAULT 0"],
+  ["claim_status", "TEXT NOT NULL DEFAULT 'unclaimed'"],
+  ["takedown_status", "TEXT NOT NULL DEFAULT 'none'"],
+];
 
 function runMigrations() {
   let version = Number(db.prepare("PRAGMA user_version").get().user_version || 0);
@@ -389,7 +411,162 @@ function runMigrations() {
       addColumnIfMissing("availability_stage", "present_paths_json", "TEXT");
       db.exec("PRAGMA user_version = 6");
     });
+    version = 6;
   }
+  if (version < 7) {
+    inTransaction(() => {
+      for (const [col, def] of TRUST_COLUMN_DEFS) {
+        addColumnIfMissing("skills", col, def);
+        addColumnIfMissing("skills_stage", col, def);
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_skills_verification ON skills(verification_state);
+        CREATE INDEX IF NOT EXISTS idx_skills_risk ON skills(risk_level);
+        CREATE TABLE IF NOT EXISTS skill_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event TEXT NOT NULL,
+          skill_id TEXT,
+          position INTEGER,
+          page TEXT NOT NULL DEFAULT '',
+          device TEXT NOT NULL DEFAULT '',
+          query_hash TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_skill_events_event_time ON skill_events(event, created_at);
+        CREATE INDEX IF NOT EXISTS idx_skill_events_skill_time ON skill_events(skill_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_skill_events_query_time ON skill_events(query_hash, created_at);
+
+        CREATE TABLE IF NOT EXISTS skill_reports (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ticket TEXT UNIQUE NOT NULL,
+          skill_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          detail TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open',
+          admin_note TEXT NOT NULL DEFAULT '',
+          ip_hash TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_skill_reports_skill ON skill_reports(skill_id, status);
+        CREATE INDEX IF NOT EXISTS idx_skill_reports_status ON skill_reports(status, created_at);
+
+        CREATE TABLE IF NOT EXISTS skill_bundles (
+          skill_id TEXT PRIMARY KEY,
+          repo TEXT NOT NULL,
+          commit_sha TEXT NOT NULL DEFAULT '',
+          files_json TEXT NOT NULL DEFAULT '[]',
+          file_count INTEGER NOT NULL DEFAULT 0,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          complete INTEGER NOT NULL DEFAULT 1,
+          fetched_at TEXT NOT NULL
+        );
+      `);
+      addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");
+      db.exec("PRAGMA user_version = 7");
+    });
+    version = 7;
+  }
+
+  if (version < 8) {
+    inTransaction(() => {
+      addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing("skill_events", "ip_hash", "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing("skill_events", "verified", "INTEGER NOT NULL DEFAULT 0");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS event_dedup (
+          event_id TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_event_dedup_time ON event_dedup(created_at);
+        CREATE INDEX IF NOT EXISTS idx_skill_events_ip_skill ON skill_events(ip_hash, skill_id, event, created_at);
+
+        CREATE TABLE IF NOT EXISTS admin_audit (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id TEXT NOT NULL DEFAULT '',
+          actor TEXT NOT NULL,
+          action TEXT NOT NULL,
+          target TEXT NOT NULL DEFAULT '',
+          detail_json TEXT NOT NULL DEFAULT '{}',
+          ip_hash TEXT NOT NULL DEFAULT '',
+          result TEXT NOT NULL DEFAULT 'ok',
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_time ON admin_audit(created_at);
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_action ON admin_audit(action, created_at);
+
+        CREATE TABLE IF NOT EXISTS verify_runs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trigger_kind TEXT NOT NULL DEFAULT 'admin',
+          actor_hash TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'running',
+          limit_n INTEGER NOT NULL DEFAULT 0,
+          sandbox_limit INTEGER NOT NULL DEFAULT 0,
+          summary_json TEXT NOT NULL DEFAULT '{}',
+          repos_checked INTEGER NOT NULL DEFAULT 0,
+          sandbox_attempted INTEGER NOT NULL DEFAULT 0,
+          sandbox_passed INTEGER NOT NULL DEFAULT 0,
+          error TEXT NOT NULL DEFAULT '',
+          started_at TEXT NOT NULL,
+          finished_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_verify_runs_started ON verify_runs(started_at);
+      `);
+      db.exec("PRAGMA user_version = 8");
+    });
+    version = 8;
+  }
+
+  if (version < 9) {
+    inTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS search_history (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          norm_query TEXT NOT NULL,
+          display_query TEXT NOT NULL,
+          vector BLOB,
+          intent_sig TEXT NOT NULL DEFAULT '{}',
+          skill_ids_json TEXT NOT NULL DEFAULT '[]',
+          skill_feedback TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'pending',
+          origin TEXT NOT NULL DEFAULT 'user',
+          distinct_actors INTEGER NOT NULL DEFAULT 1,
+          verified_signals INTEGER NOT NULL DEFAULT 0,
+          trust_score REAL NOT NULL DEFAULT 1.0,
+          hit_count INTEGER NOT NULL DEFAULT 1,
+          last_used_at INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(norm_query, intent_sig)
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_history_status ON search_history(status, last_used_at);
+        CREATE TABLE IF NOT EXISTS search_history_actors (
+          history_id INTEGER NOT NULL,
+          actor_hash TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (history_id, actor_hash)
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_history_actors_time ON search_history_actors(created_at);
+      `);
+      db.exec("PRAGMA user_version = 9");
+    });
+  }
+
+  // Idempotent additive columns for databases already at user_version = 8.
+  addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing("skill_events", "ip_hash", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing("skill_events", "verified", "INTEGER NOT NULL DEFAULT 0");
+  for (const table of ["posts", "posts_stage"]) {
+    if (!tableColumns(table).length) continue;
+    for (const col of ["stars", "likes", "comments"]) {
+      addColumnIfMissing(table, col, "INTEGER");
+    }
+  }
+  if (tableColumns("search_history").length) {
+    addColumnIfMissing("search_history", "skill_feedback", "TEXT NOT NULL DEFAULT '{}'");
+    addColumnIfMissing("search_history", "feedback_actors_json", "TEXT NOT NULL DEFAULT '{}'");
+  }
+  db.prepare("INSERT INTO meta_kv (key, value) VALUES ('history_epoch', '1') ON CONFLICT(key) DO NOTHING").run();
 }
 
 runMigrations();

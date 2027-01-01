@@ -1,8 +1,12 @@
 import {
   icon, esc, safeUrl, fmtDate, fmtDateTime, fmtNum,
-  PLATFORM_META, RUNTIME_META, RUN_STATUS_META, HOT_NEEDS, FOCUSABLE,
+  PLATFORM_META, RUNTIME_META, RUN_STATUS_META, HOT_NEEDS,
 } from "./js/common.mjs";
-import { skillCardHtml as renderCardHtml, renderCapabilitySection } from "./js/render.mjs";
+import { skillCardHtml as renderCardHtml } from "./js/render.mjs";
+import { renderDetailView, renderDetailSkeleton, renderDetailError } from "./js/detail.mjs";
+import { createReportModal } from "./js/report-modal.mjs";
+import { renderHealthAndQueue } from "./js/sources-admin.mjs";
+import { postCardHtml } from "./js/post-card.mjs";
 
 const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSearch, {
   catByKey, upvoted: state.upvoted, saved: state.saved, sort: state.sort,
@@ -30,8 +34,12 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     minStars: 0,
     minScore: 0,
     safeDeps: false,
+    tier: "",
+    listVerifiedOnly: false,
+    searchFilterExpanded: false,
+    searchError: null,
     searchMeta: null,
-    adminEnabled: true,    categories: [],
+    adminEnabled: false,    categories: [],
     stats: { skills: 0, posts: 0, mentions: 0, byPlatform: {}, postPlatforms: {} },
     modelConfigured: false,
     upvoted: new Set(JSON.parse(localStorage.getItem("sc_upvoted") || "[]")),
@@ -39,7 +47,15 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     postsOffset: 0,
     postsPlatform: "",
     postsLinkedOnly: true,
+    postsSort: "default",
+    postsTime: "",
+    postsQuery: "",
+    postsQueryDraft: "",
+    postsTotal: 0,
+    postsLoading: false,
     postsCache: [],
+    postExpanded: new Set(),
+    postsKwTimer: null,
     crawlTimer: null,
     skillsOffset: 0,
     skillsTotal: 0,
@@ -52,14 +68,76 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     searchSeq: 0,
     detailAbort: null,
     detailSeq: 0,
-    drawerLastFocus: null,
+    detailId: null,
+    detailData: null,
+    detailClient: "claude-code",
+    detailCache: new Map(),
+    listReturnUrl: "/",
+    listLastFocus: null,
+    healthTimer: null,
     schedule: null,
     sourceOverview: null,
+    eventTokens: {},
   };
+
+  const TRACK_QUEUE = [];
+  let trackTimer = null;
+  const EVENT_SCOPE_MAP = {
+    result_click: "click", detail_open: "detail", copy_install: "copy",
+    open_github: "click", download_skill: "detail", download_bundle: "detail", export_config: "detail",
+  };
+  function rememberEventTokens(tokens) {
+    if (!tokens || typeof tokens !== "object") return;
+    for (const [id, scopes] of Object.entries(tokens)) {
+      state.eventTokens[id] = { ...(state.eventTokens[id] || {}), ...(scopes || {}) };
+    }
+    const keys = Object.keys(state.eventTokens);
+    if (keys.length > 2000) {
+      for (const k of keys.slice(0, keys.length - 1500)) delete state.eventTokens[k];
+    }
+  }
+  function trackEvent(event, extra = {}) {
+    const skillId = extra.skillId || undefined;
+    const scope = EVENT_SCOPE_MAP[event];
+    TRACK_QUEUE.push({
+      event,
+      eventId: (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9_-]/g, ""),
+      skillId,
+      eventToken: scope && skillId ? state.eventTokens[skillId]?.[scope] : undefined,
+      position: Number.isInteger(extra.position) ? extra.position : undefined,
+      page: extra.page || (state.detailId ? "detail" : state.view),
+      device: window.innerWidth < 768 ? "mobile" : "desktop",
+      query: extra.query || (state.searchMode ? state.searchQuery : (state.keyword || "")),
+    });
+    if (TRACK_QUEUE.length >= 10) flushTrackEvents();
+    else if (!trackTimer) trackTimer = setTimeout(() => { trackTimer = null; flushTrackEvents(); }, 3000);
+  }
+  function flushTrackEvents(useBeacon = false) {
+    if (trackTimer) { clearTimeout(trackTimer); trackTimer = null; }
+    if (!TRACK_QUEUE.length) return;
+    const batch = TRACK_QUEUE.splice(0, 30);
+    const payload = JSON.stringify({ events: batch });
+    if (useBeacon && navigator.sendBeacon) {
+      navigator.sendBeacon("/api/events", new Blob([payload], { type: "application/json" }));
+      return;
+    }
+    fetch("/api/events", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: payload,
+      keepalive: useBeacon,
+    }).catch(() => {});
+  }
+
+  function currentSkillQuery() {
+    return state.searchMode ? state.searchQuery : (state.keyword || "");
+  }
 
   function readUrlState() {
     const u = new URL(location.href);
     const p = u.searchParams;
+    const skillMatch = u.pathname.match(/^\/skill\/([A-Za-z0-9_-]{1,80})\/?$/);
+    state.detailId = skillMatch ? decodeURIComponent(skillMatch[1]) : null;
     state.view = ["skills", "posts", "sources"].includes(p.get("view")) ? p.get("view") : "skills";
     state.category = p.get("cat") || "";
     state.platform = p.get("plat") || "";
@@ -67,17 +145,68 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     state.sort = p.get("sort") || "hot";
     state.keyword = p.get("kw") || "";
     state.safeDeps = p.get("safe") === "1";
+    state.tier = p.get("tier") || "";
+    state.listVerifiedOnly = p.get("vonly") === "1";
     state.minStars = Math.max(0, Number(p.get("ms")) || 0);
     state.minScore = Math.max(0, Number(p.get("msc")) || 0);
+    const ppSorts = ["default", "hot", "comments", "recent", "skills"];
+    state.postsSort = ppSorts.includes(p.get("ps")) ? p.get("ps") : "default";
+    state.postsTime = ["7d", "30d"].includes(p.get("pt")) ? p.get("pt") : "";
+    state.postsQuery = (p.get("pq") || "").slice(0, 60);
+    state.postsQueryDraft = state.postsQuery;
+    state.postsLinkedOnly = p.get("pl") !== "0";
+    state.searchFilterExpanded = false;
+    state.searchError = null;
     state.postsPlatform = p.get("pp") || "";
     state.searchQuery = p.get("q") || "";
     state.searchMode = !!state.searchQuery;
     $("keywordFilterInput").value = state.keyword;
     $("topSearchInput").value = state.searchQuery;
+    syncVerifiedBtn();
+  }
+
+  function syncVerifiedBtn() {
+    const vBtn = $("verifiedOnlyToggleBtn");
+    if (!vBtn) return;
+    vBtn.classList.toggle("active", !!state.listVerifiedOnly);
+    vBtn.setAttribute("aria-pressed", state.listVerifiedOnly ? "true" : "false");
+  }
+
+  function setMobileFiltersOpen(open) {
+    const side = $("sidebarListWrap");
+    if (!side) return;
+    const next = !!open && !state.detailId;
+    side.classList.toggle("mobile-open", next);
+    document.body.classList.toggle("filter-open", next);
+    $("mobileFilterBackdrop")?.classList.toggle("hidden", !next);
+    $("mobileFilterBtn")?.setAttribute("aria-expanded", String(next));
+  }
+
+  function isFilterDrawerOpen() {
+    return $("sidebarListWrap")?.classList.contains("mobile-open");
+  }
+
+  function setNavMenuOpen(open) {
+    $("navMenuPop")?.classList.toggle("hidden", !open);
+    $("navToggleBtn")?.setAttribute("aria-expanded", String(!!open));
+  }
+
+  function syncRunsScrollHint() {
+    const hint = $("runsScrollHint");
+    const wrap = $("runsTableWrap");
+    if (!hint || !wrap) return;
+    const visible = !!wrap.offsetParent;
+    const overflow = visible && wrap.scrollWidth > wrap.clientWidth + 4;
+    hint.classList.toggle("hidden", !overflow);
   }
 
   function syncUrl({ push = false } = {}) {
+    if (state.detailId || state.view === "detail") {
+      state.listReturnUrl = buildListReturnUrl();
+      return;
+    }
     const u = new URL(location.href);
+    if (/^\/skill\//.test(u.pathname)) u.pathname = "/";
     const p = u.searchParams;
     const setOrDel = (k, v, def = "") => { if (v && v !== def) p.set(k, String(v)); else p.delete(k); };
     setOrDel("view", state.view, "skills");
@@ -90,8 +219,91 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     setOrDel("ms", state.minStars || "", "");
     setOrDel("msc", state.minScore || "", "");
     setOrDel("pp", state.postsPlatform);
+    setOrDel("pl", state.postsLinkedOnly ? "1" : "0", "1");
+    setOrDel("ps", state.postsSort, "default");
+    setOrDel("pt", state.postsTime);
+    setOrDel("pq", state.postsQuery);
     setOrDel("q", state.searchMode ? state.searchQuery : "");
+    setOrDel("tier", state.tier || "");
+    setOrDel("vonly", state.listVerifiedOnly ? "1" : "", "");
     history[push ? "pushState" : "replaceState"]({}, "", u.pathname + (p.toString() ? "?" + p.toString() : ""));
+  }
+
+  function buildListReturnUrl() {
+    const u = new URL(location.href);
+    u.pathname = "/";
+    const p = u.searchParams;
+    p.delete("view");
+    if (state.view !== "skills") p.set("view", state.view);
+    const setP = (k, v, def = "") => { if (v && v !== def) p.set(k, String(v)); else p.delete(k); };
+    setP("cat", state.category);
+    setP("plat", state.platform);
+    setP("rt", state.runtime);
+    setP("sort", state.sort, "hot");
+    setP("kw", state.keyword);
+    setP("q", state.searchMode ? state.searchQuery : "");
+    setP("tier", state.tier);
+    setP("vonly", state.listVerifiedOnly ? "1" : "");
+    setP("pp", state.postsPlatform);
+    setP("pl", state.postsLinkedOnly ? "1" : "0", "1");
+    setP("ps", state.postsSort, "default");
+    setP("pt", state.postsTime);
+    setP("pq", state.postsQuery);
+    return "/" + (p.toString() ? "?" + p.toString() : "");
+  }
+
+  function skeletonGridCols() {
+    const grid = $("cardGrid");
+    if (!grid || !grid.clientWidth) return 1;
+    const tracks = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean);
+    return Math.max(1, tracks.length);
+  }
+
+  function renderSkillSkeletons() {
+    const cols = skeletonGridCols();
+    const count = cols * (cols === 1 ? 4 : 2);
+    $("cardGrid").innerHTML = Array.from({ length: count }, () =>
+      `<div class="skeleton-card" aria-hidden="true">
+        <div class="sk-cover"></div>
+        <div class="sk-body">
+          <div class="sk-line sk-tag"></div>
+          <div class="sk-line sk-title"></div>
+          <div class="sk-line sk-text"></div>
+          <div class="sk-line sk-text short"></div>
+          <div class="sk-line sk-text short"></div>
+          <div class="sk-reason"></div>
+          <div class="sk-foot"><span class="sk-pill"></span><span class="sk-pill"></span></div>
+        </div>
+      </div>`
+    ).join("");
+  }
+
+  function renderPostSkeletons() {
+    const list = $("postList");
+    const tracks = list && list.clientWidth ? getComputedStyle(list).gridTemplateColumns.split(" ").filter(Boolean) : [];
+    const cols = Math.max(1, tracks.length);
+    const count = cols * (cols === 1 ? 3 : 2);
+    list.setAttribute("aria-busy", "true");
+    list.innerHTML = Array.from({ length: count }, () =>
+      `<article class="post-item skeleton-card sk-post" aria-hidden="true">
+        <div class="pi-head"><span class="sk-bar w80"></span><span class="sk-bar w120"></span><span class="sk-bar w56 sk-push"></span></div>
+        <div class="pi-title"><div class="sk-bar w-full h18"></div><div class="sk-bar w72 h18 sk-mt6"></div></div>
+        <div class="pi-body-slot"><div class="sk-bar w-full"></div><div class="sk-bar w92 sk-mt6"></div><div class="sk-bar w60 sk-mt6"></div></div>
+        <div class="pi-links-slot sk-chip-row"><span class="sk-pill w140"></span><span class="sk-pill w110"></span></div>
+        <div class="pi-skills-slot sk-chip-row"><span class="sk-pill w110"></span><span class="sk-pill w130"></span><span class="sk-pill w70"></span></div>
+        <div class="pi-foot sk-foot-row"><span class="sk-bar w140"></span><span class="sk-bar w80"></span></div>
+      </article>`
+    ).join("");
+  }
+
+  function resetCanonical() {
+    document.title = "skills.catch";
+    const link = $("canonicalLink");
+    if (link) link.href = location.origin + "/";
+    document.querySelectorAll('meta[name="description"], meta[property^="og:"], script[type="application/ld+json"]').forEach((el) => {
+      if (el.closest("#view-detail")) return;
+      el.remove();
+    });
   }
 
   function saveSets() {
@@ -105,9 +317,22 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => el.classList.add("hidden"), 2200);
+    announce(msg);
+  }
+
+  function announce(msg) {
+    const el = $("liveAnnouncer");
+    if (!el) return;
+    clearTimeout(announce._t);
+    el.textContent = "";
+    announce._t = setTimeout(() => { el.textContent = String(msg || ""); }, 40);
   }
 
   async function api(url, opts = {}) {
+    const savedToken = sessionStorage.getItem("sc_admin_token");
+    if (savedToken && String(url).startsWith("/api/")) {
+      opts = { ...opts, headers: { ...(opts.headers || {}), authorization: "Bearer " + savedToken } };
+    }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -125,13 +350,44 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
 
   function renderInlineMetrics() {
     const s = state.stats || {};
-    const busy = $("sideStatusDot").classList.contains("busy");
+    const busy = $("sideStatusDot")?.classList.contains("busy");
     $("inlineMetrics").innerHTML = [
-      `<span class="fm-item"><span class="fm-num">${s.skills || 0}</span> 个已核验 Skill</span>`,
+      `<span class="fm-item"><span class="fm-num">${s.skills || 0}</span> 个收录 Skill</span>`,
       `<span class="fm-item"><span class="fm-num">${s.mentions || 0}</span> 条推荐</span>`,
       busy ? `<span class="fm-item"><span class="fm-num">抓取中</span></span>` : "",
     ].join("");
-    $("sideLastSync").textContent = s.lastUpdated ? "更新于 " + fmtDate(s.lastUpdated) : (s.posts ? "已抓取帖子" : "尚未同步");
+    if ($("sideLastSync")) $("sideLastSync").textContent = s.lastUpdated ? "更新于 " + fmtDate(s.lastUpdated) : (s.posts ? "已抓取帖子" : "尚未同步");
+    syncPageChrome();
+  }
+
+  function syncPageChrome() {
+    const onSkills = state.view === "skills" && !state.detailId;
+    const showBrowseHero = onSkills && !state.searchMode;
+    $("view-skills")?.classList.toggle("is-searching", onSkills && state.searchMode);
+    $("sbAiRerankBtn")?.classList.toggle("hidden", !onSkills || !state.searchMode);
+    $("sideAiRerankBtn")?.classList.toggle("hidden", !onSkills || !state.searchMode);
+    document.querySelector(".search-hero")?.classList.toggle("hidden", !showBrowseHero);
+    $("categoryStrip")?.classList.toggle("hidden", !showBrowseHero);
+    if ($("inlineMetrics")) $("inlineMetrics").style.display = (state.view === "skills" || state.detailId) ? "none" : "";
+    renderCategoryStrip();
+    syncDrawerControls();
+  }
+
+  function renderCategoryStrip() {
+    const el = $("categoryStrip");
+    if (!el || !state.categories?.length) return;
+    const items = [{ key: "", label: "全部", count: state.stats.skills || 0 }, ...state.categories.filter((c) => c.count !== 0)];
+    el.innerHTML = items.map((c) => `<button type="button" class="cat-pill ${state.category === c.key ? "active" : ""}" data-strip-cat="${esc(c.key)}">${esc(c.label)}<i>${c.count}</i></button>`).join("");
+  }
+
+  function syncDrawerControls() {
+    if ($("sideVerifiedCheck")) $("sideVerifiedCheck").checked = !!state.listVerifiedOnly;
+    if ($("sideMinStars")) $("sideMinStars").value = String(state.minStars || 0);
+    $("sideResetBtn")?.classList.toggle("hidden", !hasActiveFilterConditions());
+  }
+
+  function hasActiveFilterConditions() {
+    return !!(state.category || state.platform || state.runtime || state.minStars || state.minScore || state.safeDeps || state.tier || state.listVerifiedOnly);
   }
 
   function renderSidebar() {
@@ -145,8 +401,6 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     ].join("");
     const applySidebarChoice = (fn) => {
       fn();
-      $("sidebarListWrap")?.classList.remove("mobile-open");
-      $("mobileFilterBtn")?.setAttribute("aria-expanded", "false");
       switchView("skills", { fromSidebar: true });
       renderSidebar();
       renderActiveFilterBar();
@@ -173,6 +427,8 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       });
       $("categoryList").dataset.delegated = "1";
     }
+    renderCategoryStrip();
+    syncDrawerControls();
   }
 
   function syncSortTabs() {
@@ -192,12 +448,16 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     state.minStars = 0;
     state.minScore = 0;
     state.safeDeps = false;
+    state.tier = "";
     state.keyword = "";
+    state.listVerifiedOnly = false;
+    state.searchFilterExpanded = false;
     $("keywordFilterInput").value = "";
     state.sort = "hot";
     renderSidebar();
     renderActiveFilterBar();
     syncSortTabs();
+    syncVerifiedBtn();
   }
 
   function exitSearchIfNeeded() {
@@ -211,50 +471,102 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       state.searchMeta = null;
       state.searchPageSeq++;
       $("searchBanner").classList.add("hidden");
-      $("hotNeeds").classList.remove("hidden");
       $("topSearchInput").value = "";
+      if ($("resultSearchInput")) $("resultSearchInput").value = "";
       resetSearchFilters();
     }
+    syncPageChrome();
   }
 
   function renderActiveFilterBar() {
     const chips = [];
     if (state.category) {
       const c = catByKey(state.category);
-      chips.push(`<button class="chip-filter active" data-clear="category"><span class="cat-dot" style="background:${c.color}"></span>${esc(c.label)} <span class="cf-close">${icon("close", 12)}</span></button>`);
+      chips.push(`<button type="button" class="chip-filter active" data-clear="category">${esc(c.label)} <span class="cf-close">${icon("close", 11)}</span></button>`);
     }
-    if (state.platform) chips.push(`<button class="chip-filter active" data-clear="platform">来源：${esc(PLATFORM_META[state.platform]?.short || state.platform)} <span class="cf-close">${icon("close", 12)}</span></button>`);
+    if (state.platform) chips.push(`<button type="button" class="chip-filter active" data-clear="platform">${esc(PLATFORM_META[state.platform]?.short || state.platform)} <span class="cf-close">${icon("close", 11)}</span></button>`);
     if (state.runtime) {
       const r = RUNTIME_META.find((x) => x.key === state.runtime);
-      chips.push(`<button class="chip-filter active" data-clear="runtime">${esc(r ? r.label : state.runtime)} <span class="cf-close">${icon("close", 12)}</span></button>`);
+      chips.push(`<button type="button" class="chip-filter active" data-clear="runtime">${esc(r ? r.label : state.runtime)} <span class="cf-close">${icon("close", 11)}</span></button>`);
     }
+    if (state.minStars) chips.push(`<button type="button" class="chip-filter active" data-clear="minStars">Stars ≥${state.minStars} <span class="cf-close">${icon("close", 11)}</span></button>`);
+    if (state.minScore) chips.push(`<button type="button" class="chip-filter active" data-clear="minScore">评分 ≥${state.minScore} <span class="cf-close">${icon("close", 11)}</span></button>`);
+    if (state.safeDeps) chips.push(`<button type="button" class="chip-filter active" data-clear="safeDeps">免联网 <span class="cf-close">${icon("close", 11)}</span></button>`);
+    $("activeFiltersBar").classList.toggle("hidden", chips.length === 0);
     $("activeFiltersBar").innerHTML = chips.join("");
     $("activeFiltersBar").querySelectorAll("button[data-clear]").forEach((b) => {
       b.onclick = () => {
-        state[b.dataset.clear] = "";
+        const k = b.dataset.clear;
+        if (k === "minStars" || k === "minScore") state[k] = 0;
+        else if (k === "safeDeps") state[k] = false;
+        else state[k] = "";
         renderSidebar();
         if (state.searchMode) renderSearchResults(); else loadSkills();
         syncUrl();
       };
     });
-    syncMobileFilterLabel();
+    syncFilterButtonState();
+    syncDrawerControls();
   }
 
-  function syncMobileFilterLabel() {
+  function syncFilterButtonState() {
     const btn = $("mobileFilterBtn");
     if (!btn) return;
-    const n = [state.category, state.platform, state.runtime, state.minStars, state.minScore, state.safeDeps].filter(Boolean).length;
-    btn.innerHTML = `${icon("filter", 13)}<span>筛选${n ? ` · ${n}` : ""}</span>`;
+    const n = [state.category, state.platform, state.runtime, state.minStars, state.minScore, state.safeDeps, state.tier, state.listVerifiedOnly].filter(Boolean).length;
+    btn.innerHTML = `${icon("sliders", 13)}<span>筛选${n ? ` ${n}` : ""}</span>`;
+    btn.classList.toggle("active", n > 0);
+    btn.setAttribute("aria-label", n ? `筛选，已选 ${n} 个条件` : "筛选");
   }
 
   function renderHotNeeds() {
-    $("hotNeeds").innerHTML = HOT_NEEDS.map((h) => `<button class="hot-need" data-need="${esc(h)}">${esc(h)}</button>`).join("");
+    $("hotNeeds").innerHTML = HOT_NEEDS.map((h) => `<button type="button" class="hot-need" data-need="${esc(h)}" title="试试：${esc(h)}">${esc(h)}</button>`).join("");
     $("hotNeeds").querySelectorAll("button").forEach((b) => {
       b.onclick = () => {
         $("topSearchInput").value = b.dataset.need;
         runNaturalSearch(b.dataset.need);
       };
     });
+    renderRecentNeeds();
+  }
+
+  function readRecentSearches() {
+    try {
+      const list = JSON.parse(localStorage.getItem("sc_recent_searches") || "[]");
+      return Array.isArray(list) ? list.filter((x) => typeof x === "string" && x.trim().length >= 2).slice(0, 6) : [];
+    } catch { return []; }
+  }
+
+  function saveRecentSearch(q) {
+    const text = String(q || "").trim();
+    if (text.length < 2 || text.length > 120) return;
+    const next = [text, ...readRecentSearches().filter((x) => x !== text)].slice(0, 6);
+    try { localStorage.setItem("sc_recent_searches", JSON.stringify(next)); } catch {}
+    renderRecentNeeds();
+  }
+
+  function renderRecentNeeds() {
+    const box = $("recentNeeds");
+    if (!box) return;
+    const list = readRecentSearches();
+    if (!list.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = `<span class="recent-label">${icon("clock", 13)} 最近</span>` +
+      list.map((q) => `<button type="button" class="hot-need recent-need" data-recent="${esc(q)}" title="再次搜索：${esc(q)}">${esc(q)}</button>`).join("") +
+      `<button type="button" class="recent-clear" id="recentClearBtn" title="清空最近搜索">清空</button>`;
+    box.querySelectorAll("[data-recent]").forEach((b) => {
+      b.onclick = () => {
+        $("topSearchInput").value = b.dataset.recent;
+        runNaturalSearch(b.dataset.recent);
+      };
+    });
+    $("recentClearBtn").onclick = () => {
+      try { localStorage.removeItem("sc_recent_searches"); } catch {}
+      renderRecentNeeds();
+    };
   }
 
   async function sendFeedback(id, kind) {
@@ -264,6 +576,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       if (r.active) set.add(id); else set.delete(id);
       const attr = kind === "up" ? "data-up" : "data-save";
       document.querySelectorAll("[" + attr + '="' + CSS.escape(id) + '"]').forEach((b) => b.classList.toggle("active", r.active));
+      document.querySelectorAll("[" + attr + '="' + CSS.escape(id) + '"]').forEach((b) => b.setAttribute("aria-pressed", r.active ? "true" : "false"));
       saveSets();
       showToast(r.active ? (kind === "up" ? "已标记为「有用」" : "已收藏这个技能") : (kind === "up" ? "已取消「有用」" : "已取消收藏"));
     } catch (err) { showToast(err.message); }
@@ -278,16 +591,51 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       const sv = e.target.closest("[data-save]");
       if (sv) { e.stopPropagation(); sendFeedback(sv.dataset.save, "save"); return; }
       const cp = e.target.closest("[data-copy]");
-      if (cp) { e.stopPropagation(); copyText(cp.dataset.copy); return; }
+      if (cp) {
+        e.stopPropagation();
+        const label = cp.dataset.copyLabel || "安装命令";
+        copyText(cp.dataset.copy, label);
+        trackEvent(label === "安装命令" ? "copy_install" : "detail_share", { skillId: cp.closest("[data-id]")?.dataset.id || cp.dataset.id });
+        return;
+      }
       const op = e.target.closest("[data-open]");
-      if (op) { e.stopPropagation(); openSkillDetail(op.dataset.open); return; }
+      if (op) {
+        e.stopPropagation();
+        if (op.tagName === "A" && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) return;
+        if (op.tagName === "A") e.preventDefault();
+        const card = op.closest(".skill-card");
+        const idx = card && card.parentElement === $("cardGrid") ? [...$("cardGrid").children].indexOf(card) : -1;
+        openSkillDetail(op.dataset.open, { pushUrl: true, position: idx >= 0 ? idx : undefined, fromCard: true });
+        return;
+      }
     });
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
       if (e.target.closest("button, a, input, select, textarea")) return;
       const op = e.target.closest("[data-open]");
-      if (op) { e.preventDefault(); openSkillDetail(op.dataset.open); }
+      if (op) {
+        e.preventDefault();
+        const card = op.closest(".skill-card");
+        const idx = card && card.parentElement === $("cardGrid") ? [...$("cardGrid").children].indexOf(card) : -1;
+        openSkillDetail(op.dataset.open, { pushUrl: true, position: idx >= 0 ? idx : undefined, fromCard: true });
+      }
     });
+  }
+
+  function renderBridgeItems(bridgeItems) {
+    const extra = $("searchExtraRow");
+    if (!extra) return;
+    if (!state.searchMode || !bridgeItems || !bridgeItems.length) {
+      extra.classList.add("hidden");
+      extra.innerHTML = "";
+      return;
+    }
+    extra.classList.remove("hidden");
+    const trimmed = bridgeItems.slice(0, 3);
+    const up = trimmed.filter((s) => s.bridgeKind === "upstream");
+    const down = trimmed.filter((s) => s.bridgeKind === "downstream");
+    const title = up.length ? "上下游衔接技能" : (down.length ? "下游处理与导出技能" : "上游解析技能");
+    extra.innerHTML = `<div class="ser-head"><span class="ser-title">${esc(title)}</span><span class="ser-count">${trimmed.length} 个</span></div><div class="card-grid ser-grid bridge-grid">${trimmed.map((s, i) => skillCardHtml(s, i, true)).join("")}</div>`;
   }
   function updateLoadMoreBar() {
     const wrap = $("skillsLoadMoreWrap");
@@ -308,7 +656,9 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       grid.innerHTML = "";
       $("emptyState").classList.remove("hidden");
       $("searchExtraRow").classList.add("hidden");
+      $("searchTierNotice")?.classList.add("hidden");
       updateLoadMoreBar();
+      announce(isSearch ? "未找到匹配的技能" : "当前筛选条件下暂无技能");
       return;
     }
     $("emptyState").classList.add("hidden");
@@ -340,6 +690,67 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       extra.classList.add("hidden");
       extra.innerHTML = "";
     }
+    if (!append) announce(`当前显示 ${state.searchMode ? state.searchTotal : items.length} 个技能`);
+  }
+
+  function failBoxHtml(message, retryId) {
+    return `<div class="load-fail-box" role="alert"><span>加载失败：${esc(message || "网络请求异常")}</span><button type="button" id="${retryId}">重新加载</button></div>`;
+  }
+
+  function paintSearchResults(items, bridgeItems) {
+    const tc = state.searchFacets?.tiers || {};
+    const direct = Number(tc.direct) || 0;
+    const partial = Number(tc.partial) || 0;
+    const reference = Number(tc.reference) || 0;
+    const refOnly = state.searchMode && !state.tier && direct === 0 && partial === 0 && reference > 0;
+    const notice = $("searchTierNotice");
+    updateInlineTitle();
+    if (refOnly) {
+      $("emptyState").classList.add("hidden");
+      renderBridgeItems(bridgeItems);
+      if (notice) {
+        notice.classList.remove("hidden");
+        notice.innerHTML = `<div class="tn-main"><div class="tn-title">没有直接解决方案 <span class="tn-ref-n">${reference} 个相关参考</span></div></div><button type="button" class="tier-notice-btn" id="revealRefsBtn">${state.refRevealed ? "收起相关参考" : `查看相关参考（${reference}）`}</button>`;
+        $("revealRefsBtn").onclick = () => { state.refRevealed = !state.refRevealed; paintSearchResults(items, bridgeItems); };
+      }
+      if (!state.refRevealed) {
+        $("cardGrid").innerHTML = "";
+        $("skillsLoadMoreWrap").classList.add("hidden");
+        paintFallbackBrowse(bridgeItems);
+        if ($("inlineTitleText")) $("inlineTitleText").textContent = `没有直接解决方案（相关参考 ${reference}）`;
+        $("feedInlineTitle").textContent = `没有直接解决方案（相关参考 ${reference}）`;
+        $("feedEyebrowText").textContent = "0 个直接匹配";
+        announce(`没有直接解决方案，找到 ${reference} 个相关参考，已默认收起`);
+        return;
+      }
+    } else if (notice) {
+      notice.classList.add("hidden");
+      notice.innerHTML = "";
+      state.refRevealed = false;
+    }
+    renderSkillGrid(items, true, false);
+    renderBridgeItems(bridgeItems);
+  }
+
+  async function paintFallbackBrowse(bridgeItems) {
+    const extra = $("searchExtraRow");
+    if (!extra) return;
+    if (bridgeItems && bridgeItems.length) {
+      renderBridgeItems(bridgeItems);
+      return;
+    }
+    const seq = (state.fallbackBrowseSeq = (state.fallbackBrowseSeq || 0) + 1);
+    extra.classList.remove("hidden");
+    extra.innerHTML = `<div class="ser-head"><span class="ser-title">库内热门参考</span><span class="ser-sub">非当前需求匹配</span></div>`;
+    try {
+      const res = await api("/api/skills?sort=hot&limit=8");
+      if (seq !== state.fallbackBrowseSeq || !state.searchMode) return;
+      const items = (res.items || []).slice(0, 8);
+      for (const s of items) if (s.scores) state.scoreCache[s.id] = s.scores;
+      extra.innerHTML = `<div class="ser-head"><span class="ser-title">库内热门参考</span><span class="ser-sub">非当前需求匹配</span></div><div class="card-grid ser-grid">${items.map((s, i) => skillCardHtml(s, i, false)).join("")}</div>`;
+    } catch {
+      if (seq === state.fallbackBrowseSeq) extra.classList.add("hidden");
+    }
   }
 
   function searchFilters() {
@@ -351,6 +762,8 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       minScore: state.minScore || 0,
       safeDeps: !!state.safeDeps,
       keyword: state.keyword || "",
+      tier: state.tier || "",
+      verification: state.listVerifiedOnly ? "install_verified" : "",
     };
   }
 
@@ -368,31 +781,40 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   function paintSearchMeta(res) {
     if (!res) return;
     const isAi = res.mode === "ai";
-    $("sbModeBadge").textContent = isAi ? "AI 语义精排" : "本地混合检索（零 Token）";
-    const kwChips = (res.queryInfo?.keywords || []).slice(0, 6).map((k) => `<button class="meta-chip" data-kw="${esc(k)}">${esc(k)}</button>`).join("");
+    const sig = res.signalStats || {};
+    $("sbModeBadge").textContent = isAi ? "AI 语义精排" : (sig.semanticHits > 0 || sig.historyReused > 0 ? "本地检索 · 零 Token · 语义增强" : "本地检索 · 零 Token");
+    $("sbModeBadge").title = isAi ? "已调用模型对候选进行语义盲评" : "全程本地完成关键词、正文区块与向量语义匹配，不消耗模型 API Token";
+    $("sbModeBadge").classList.toggle("is-ai", isAi);
     const stg = res.stages || {};
     const fbText = {
-      budget_exceeded: "AI 尝试预算已用完，当前为零 Token 本地结果",
+      budget_exceeded: "AI 预算已用完，展示本地结果",
       circuit_open: "模型熔断保护中，当前为零 Token 本地结果",
       llm_unavailable: "模型暂不可用，已回退零 Token 本地结果",
       aborted: "AI 请求已取消，当前为零 Token 本地结果",
       error: "AI 请求异常，已回退零 Token 本地结果",
     }[res.fallbackReason] || (res.fallbackReason ? "AI 未完成，已回退零 Token 本地结果" : "");
-    const budget = state.llmBudget;
-    const budgetText = budget ? `<span title="预算按 HTTP 请求尝试次数扣减（含失败重试；回执命中与并发合并不重复扣）">今日 AI 尝试 ${budget.searchUsed}/${budget.searchLimit}</span>` : "";
+    const tc = res.facets?.tiers || state.searchFacets?.tiers || {};
+    const direct = Number(tc.direct) || 0;
+    const partial = Number(tc.partial) || 0;
     const countText = res.weakFallback
-      ? "强相关候选较少，展示少量弱相关参考"
-      : `匹配 ${res.total ?? state.searchTotal} 个相关技能`;
+      ? "仅展示少量弱相关参考"
+      : (!state.tier && direct === 0 && partial === 0 && Number(tc.reference) > 0
+          ? `无直接解决项 · 相关参考 ${tc.reference} 个`
+          : "");
+    const relatedHtml = (res.relatedSearches && res.relatedSearches.length)
+      ? `<span class="sb-related"><span class="sb-related-label">相似需求：</span>${res.relatedSearches.slice(0, 3).map((r) => `<button type="button" class="sb-related-btn" data-related-q="${esc(r.query)}">${esc(r.query)}</button>`).join("")}</span>`
+      : "";
+    const reuseText = sig.historyReused > 0 ? `<span class="sb-meta-group">${sig.historyReused} 项参考了历史经验</span>` : "";
     $("sbMeta").innerHTML = [
-      `<span>扫描 ${res.searchedCount || stg.corpus || 0} 个技能 · ${countText}</span>`,
-      kwChips ? `<span>·</span><span>需求词：</span>${kwChips}` : "",
-      fbText ? `<span>·</span><span>${esc(fbText)}</span>` : (!isAi ? `<span>·</span><span>可点击「AI 深度精排」让模型二次评估</span>` : (res.fromCache ? `<span>·</span><span>已命中缓存</span>` : "")),
-      budgetText ? `<span>·</span>${budgetText}` : "",
-    ].filter(Boolean).join(" ");
-    $("sbMeta").querySelectorAll("[data-kw]").forEach((el) => {
-      el.onclick = () => {
-        $("topSearchInput").value = el.dataset.kw;
-        runNaturalSearch(el.dataset.kw);
+      countText ? `<span>${countText}</span>` : "",
+      fbText ? `<span class="sb-meta-group">${esc(fbText)}</span>` : "",
+      reuseText,
+      relatedHtml,
+    ].filter(Boolean).join("");
+    $("sbMeta").querySelectorAll("[data-related-q]").forEach((b) => {
+      b.onclick = () => {
+        $("topSearchInput").value = b.dataset.relatedQ;
+        runNaturalSearch(b.dataset.relatedQ);
       };
     });
   }
@@ -428,18 +850,34 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const scoreOpts = [[0, "不限"], [55, "≥55"], [65, "≥65"], [75, "≥75"]].map(([v, l]) =>
       `<button class="sf-pill ${state.minScore === v ? "active" : ""}" data-sf="minScore" data-val="${v}">${l}</button>`
     ).join("");
+    const tc = facets.tiers || {};
+    const tierPills = [
+      ["", "全部", (tc.direct || 0) + (tc.partial || 0) + (tc.reference || 0)],
+      ["direct", "直接解决", tc.direct || 0],
+      ["partial", "部分满足", tc.partial || 0],
+      ["reference", "相关参考", tc.reference || 0],
+    ].map(([k, l, n]) => `<button class="sf-pill tier-pill tier-${k || "all"} ${state.tier === k ? "active" : ""}" data-sf="tier" data-val="${k}">${l} <i>${n}</i></button>`).join("");
     el.innerHTML = `
-      <div class="sf-group"><span>分类</span><button class="sf-pill ${!state.category ? "active" : ""}" data-sf="category" data-val="">全部</button>${catPills}</div>
-      ${platPills ? `<div class="sf-group"><span>来源</span><button class="sf-pill ${!state.platform ? "active" : ""}" data-sf="platform" data-val="">全部</button>${platPills}</div>` : ""}
-      <div class="sf-group"><span>Stars</span>${starOpts}</div>
-      <div class="sf-group"><span>评分</span>${scoreOpts}</div>
-      <div class="sf-group"><button class="sf-pill ${state.safeDeps ? "active" : ""}" data-sf="safeDeps" data-val="1">免 API / 联网</button></div>
-      <button class="sf-reset" id="sfResetBtn">重置</button>`;
+      <div class="sf-group"><span>任务分层</span>${tierPills}</div>
+      ${state.searchFilterExpanded ? `<div class="sf-group sf-adv"><span>分类</span><button class="sf-pill ${!state.category ? "active" : ""}" data-sf="category" data-val="">全部</button>${catPills}</div>` : ""}
+      ${platPills ? `<div class="sf-group sf-adv"><span>来源</span><button class="sf-pill ${!state.platform ? "active" : ""}" data-sf="platform" data-val="">全部</button>${platPills}</div>` : ""}
+      <div class="sf-group sf-adv"><span>运行形态</span><button class="sf-pill ${!state.runtime ? "active" : ""}" data-sf="runtime" data-val="">全部</button>${RUNTIME_META.map((r) => `<button class="sf-pill ${state.runtime === r.key ? "active" : ""}" data-sf="runtime" data-val="${r.key}">${esc(r.label)}</button>`).join("")}</div>
+      <div class="sf-group sf-adv"><span>Stars</span>${starOpts}</div>
+      <div class="sf-group sf-adv"><span>评分</span>${scoreOpts}</div>
+      <div class="sf-group sf-adv"><button class="sf-pill ${state.safeDeps ? "active" : ""}" data-sf="safeDeps" data-val="1">免 API / 联网</button></div>
+      <button class="sf-reset" id="sfResetBtn" type="button">重置条件</button>`;
+    el.classList.toggle("mobile-expanded", !!state.searchFilterExpanded);
+    el.querySelector("#sfResetBtn")?.insertAdjacentHTML("beforebegin", `<button type="button" class="sf-mobile-toggle-btn" id="sfMobileToggleBtn" aria-expanded="${state.searchFilterExpanded ? "true" : "false"}">${icon("sliders", 12)}${state.searchFilterExpanded ? "收起筛选" : "更多筛选"}</button>`);
+    $("sfMobileToggleBtn").onclick = () => {
+      state.searchFilterExpanded = !state.searchFilterExpanded;
+      renderSearchFilterPanel();
+    };
 
     el.querySelectorAll("[data-sf]").forEach((b) => {
       b.onclick = () => {
         const key = b.dataset.sf;
         if (key === "safeDeps") state.safeDeps = !state.safeDeps;
+        else if (key === "tier") state.tier = state.tier === b.dataset.val ? "" : b.dataset.val;
         else if (key === "category") state.category = state.category === b.dataset.val ? "" : b.dataset.val;
         else if (key === "platform") state.platform = state.platform === b.dataset.val ? "" : b.dataset.val;
         else state[key] = Number(b.dataset.val) || 0;
@@ -469,6 +907,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     updateInlineTitle();
     try {
       const res = await api("/api/search/results?" + buildSearchParams({ offset: 0, limit: 30 }).toString(), { signal: ac.signal });
+      rememberEventTokens(res.eventTokens);
       if (seq !== state.searchPageSeq || !state.searchMode) return;
       state.searchMeta = { ...state.searchMeta, ...res, cacheKey: res.cacheKey || state.searchMeta.cacheKey };
       state.searchItems = res.items || [];
@@ -481,13 +920,21 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       renderSearchFilterPanel();
       syncSortTabs();
       updateInlineTitle();
-      renderSkillGrid(state.searchItems, true, false);
+      state.searchError = null;
+      syncVerifiedBtn();
+      paintSearchResults(state.searchItems, res.bridgeItems);
     } catch (e) {
       if (e.name === "AbortError" || seq !== state.searchPageSeq) return;
       if (e.status === 404 && state.searchQuery) {
         runNaturalSearch(state.searchQuery, { keepFilters: true });
         return;
       }
+      $("searchTierNotice")?.classList.add("hidden");
+      renderSkillGrid(state.searchItems || [], true, false);
+      $("emptyState").classList.add("hidden");
+      $("cardGrid").insertAdjacentHTML("afterbegin", failBoxHtml(e.message, "searchFilterRetryBtn"));
+      $("searchFilterRetryBtn").onclick = () => renderSearchResults();
+      announce("筛选更新失败，可点击重新加载");
       showToast("筛选更新失败：" + e.message);
     }
   }
@@ -503,6 +950,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     moreBtn.disabled = true;
     try {
       const res = await api("/api/search/results?" + params.toString(), { signal: ac.signal });
+      rememberEventTokens(res.eventTokens);
       if (seq !== state.searchPageSeq || !state.searchMode) return;
       const existing = new Set(state.searchItems.map((s) => s.id));
       const next = (res.items || []).filter((s) => !existing.has(s.id));
@@ -528,22 +976,28 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     if (state.skillsAbort) state.skillsAbort.abort();
     const ac = new AbortController();
     state.skillsAbort = ac;
-    if (!append) {
+    const hasPrev = !append && state.skillsPageItems.length > 0;
+    if (!append && !hasPrev) {
       state.skillsOffset = 0;
       state.skillsPageItems = [];
-      $("cardGrid").innerHTML = Array.from({ length: 6 }, () => `<div class="skeleton-card"></div>`).join("");
+      renderSkillSkeletons();
       $("emptyState").classList.add("hidden");
       $("skillsLoadMoreWrap").classList.add("hidden");
       $("searchExtraRow").classList.add("hidden");
+    } else if (!append) {
+      state.skillsOffset = 0;
     }
     const params = new URLSearchParams({ sort: state.sort === "semantic" ? "hot" : state.sort, limit: "30", offset: String(state.skillsOffset) });
     if (state.category) params.set("category", state.category);
     if (state.platform) params.set("platform", state.platform);
     if (state.runtime) params.set("runtime", state.runtime);
     if (state.keyword) params.set("q", state.keyword);
+    if (state.minStars) params.set("minStars", String(state.minStars));
+    if (state.listVerifiedOnly) params.set("verification", "install_verified");
     try {
       const data = await api("/api/skills?" + params.toString(), { signal: ac.signal });
-      if (seq !== state.skillsSeq) return;
+      rememberEventTokens(data.eventTokens);
+      if (seq !== state.skillsSeq || state.searchMode || ac.signal.aborted) return;
       state.skillsTotal = data.total || 0;
       const pageItems = data.items || [];
       state.skillsPageItems = append ? [...state.skillsPageItems, ...pageItems] : pageItems;
@@ -552,31 +1006,45 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       updateInlineTitle();
       syncSortTabs();
       renderSkillGrid(state.skillsPageItems, false);
+      syncVerifiedBtn();
       const titleParts = [];
       if (state.category) titleParts.push(catByKey(state.category).label);
       if (state.platform) titleParts.push(PLATFORM_META[state.platform]?.short || state.platform + " 推荐");
       $("feedInlineTitle").textContent = titleParts.length ? titleParts.join(" · ") : "全部技能";
-      $("feedEyebrowText").textContent = `SKILL FEED — 显示 ${state.skillsPageItems.length}/${data.total} 个`;
+      $("feedEyebrowText").textContent = `共 ${data.total} 个`;
       syncUrl();
     } catch (e) {
-      if (e.name === "AbortError" || seq !== state.skillsSeq) return;
-      $("cardGrid").innerHTML = `<div style="padding:20px;color:#b3402a">加载失败：${esc(e.message)}</div>`;
+      if (e.name === "AbortError" || seq !== state.skillsSeq || state.searchMode) return;
+      $("emptyState").classList.add("hidden");
+      if (state.skillsPageItems.length) {
+        renderSkillGrid(state.skillsPageItems, false);
+        $("cardGrid").insertAdjacentHTML("afterbegin", failBoxHtml(`${e.message}（已保留上次结果）`, "listRetryBtn"));
+      } else {
+        $("cardGrid").innerHTML = failBoxHtml(e.message, "listRetryBtn");
+      }
+      $("listRetryBtn").onclick = () => loadSkills();
+      announce("技能列表加载失败，可点击重新加载");
     }
   }
 
   function updateInlineTitle() {
     if (state.searchMode) {
-      $("feedInlineTitle").textContent = `需求检索结果 (${state.searchTotal})`;
-      $("feedEyebrowText").textContent = "SEARCH";
+      $("feedInlineTitle").textContent = `需求检索结果 ${state.searchTotal}`;
+      if ($("resultSearchInput") && document.activeElement !== $("resultSearchInput")) $("resultSearchInput").value = state.searchQuery;
+      $("feedEyebrowText").textContent = "";
     } else {
-      $("feedEyebrowText").textContent = "SKILL FEED";
+      if (!state.category && !state.platform && !state.runtime) $("feedInlineTitle").textContent = "全部技能";
+      $("feedEyebrowText").textContent = state.skillsTotal ? `共 ${state.skillsTotal} 个` : "";
     }
+    syncPageChrome();
   }
 
   async function runNaturalSearch(query, { ai = false, keepFilters = false } = {}) {
     const q = String(query || "").trim();
     if (!q) return;
     const seq = ++state.searchSeq;
+    state.skillsSeq++;
+    if (state.skillsAbort) state.skillsAbort.abort();
     state.searchPageSeq++;
     if (state.searchPageAbort) state.searchPageAbort.abort();
     if (state.searchAbort) state.searchAbort.abort();
@@ -587,15 +1055,16 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     state.searchMode = true;
     state.searchQuery = q;
     if (!keepFilters) resetSearchFilters();
-    $("hotNeeds").classList.add("hidden");
+    state.refRevealed = false;
+    $("searchTierNotice")?.classList.add("hidden");
+    syncPageChrome();
     $("searchBanner").classList.remove("hidden");
-    if (!state.searchMeta) $("searchFilterPanel").classList.add("hidden");
-    $("sbQuery").textContent = "「" + q + "」";
-    $("sbModeBadge").textContent = ai ? "AI 深度精排中" : "本地混合检索";
-    $("sbMeta").innerHTML = ai ? "<span>正在使用模型对候选做语义盲评…</span>" : "<span>零 Token 本地混合检索中…</span>";
-    if (!keepFilters || !state.searchItems.length) {
-      state.searchItems = [];
-      $("cardGrid").innerHTML = Array.from({ length: 4 }, () => `<div class="skeleton-card"></div>`).join("");
+    $("searchFilterPanel").classList.add("hidden");
+    $("sbModeBadge").textContent = ai ? "AI 深度精排中" : "本地检索中";
+    $("sbMeta").innerHTML = ai ? "<span>正在使用模型对候选做语义盲评…</span>" : "<span>正在匹配本地技能库…</span>";
+    const keepPrevItems = ai && state.searchItems.length > 0;
+    if (!keepPrevItems) {
+      renderSkillSkeletons();
     }
     $("emptyState").classList.add("hidden");
     const btn = $("aiSearchBtn");
@@ -605,7 +1074,9 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     aiBtn.disabled = true;
     updateInlineTitle();
     syncSortTabs();
+    syncVerifiedBtn();
     syncUrl();
+    announce(ai ? "正在使用 AI 深度精排检索" : "正在进行本地零 Token 检索");
 
     try {
       const res = await api("/api/search", {
@@ -614,7 +1085,9 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
         body: JSON.stringify({ query: q, ai, filters: searchFilters() }),
         signal: ac.signal,
       });
+      rememberEventTokens(res.eventTokens);
       if (seq !== state.searchSeq || q !== state.searchQuery) return;
+      saveRecentSearch(q);
       state.searchMeta = res;
       state.searchItems = res.items || [];
       state.searchTotal = res.total ?? state.searchItems.length;
@@ -625,218 +1098,146 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       renderSearchFilterPanel();
       renderActiveFilterBar();
       syncSortTabs();
+      syncVerifiedBtn();
       updateInlineTitle();
-      renderSkillGrid(state.searchItems, true, false);
+      paintSearchResults(state.searchItems, res.bridgeItems);
     } catch (e) {
       if (e.name === "AbortError" || seq !== state.searchSeq) return;
       if (ai && state.searchItems.length) {
         $("sbMeta").innerHTML = `<span>AI 精排未完成（${esc(e.message)}），已保留本地检索结果。</span>`;
+        paintSearchResults(state.searchItems, []);
+        announce("AI 精排未完成，已保留本地检索结果");
       } else {
-        state.searchMeta = null;
-        state.searchItems = [];
-        state.searchTotal = 0;
-        state.searchPool = [];
+        const prevItems = state.searchMeta && state.searchMeta.queryInfo ? (state.searchItems || []) : [];
         $("sbModeBadge").textContent = "检索未完成";
-        $("sbMeta").innerHTML = `<span>${esc(e.message)}</span>`;
+        $("sbMeta").innerHTML = `<span>检索失败：${esc(e.message)}</span> <button type="button" class="inline-retry-btn" id="sbRetrySearchBtn">重试检索</button>`;
+        $("sbRetrySearchBtn").onclick = () => runNaturalSearch(state.searchQuery, { ai, keepFilters: true });
         renderSearchFilterPanel();
         renderActiveFilterBar();
         updateInlineTitle();
-        renderSkillGrid([], true);
+        $("emptyState").classList.add("hidden");
+        $("searchTierNotice")?.classList.add("hidden");
+        if (prevItems.length) {
+          renderSkillGrid(prevItems, true, false);
+          $("cardGrid").insertAdjacentHTML("afterbegin", failBoxHtml(`检索未完成（${e.message}），下方为上次结果`, "searchRetryInlineBtn"));
+        } else {
+          $("cardGrid").innerHTML = failBoxHtml(e.message, "searchRetryInlineBtn");
+          $("skillsLoadMoreWrap").classList.add("hidden");
+          $("searchExtraRow").classList.add("hidden");
+        }
+        $("searchRetryInlineBtn").onclick = () => runNaturalSearch(state.searchQuery, { ai, keepFilters: true });
+        $("feedInlineTitle").textContent = "检索未完成";
+        $("feedEyebrowText").textContent = "";
+        announce("检索未完成，请点击重试检索");
       }
     } finally {
       if (seq === state.searchSeq) {
         btn.classList.remove("loading");
-        btn.textContent = "检索";
+        btn.textContent = "搜索";
         aiBtn.disabled = false;
       }
     }
   }
 
-  async function openSkillDetail(id) {
+  async function openSkillDetail(id, { pushUrl = true, position = null, fromCard = false } = {}) {
+    id = String(id || "").trim();
+    if (!id) return;
+    if (!state.detailId) {
+      state.listReturnUrl = buildListReturnUrl();
+      state.listLastFocus = document.activeElement;
+      state.listScrollY = window.scrollY;
+    }
+    if (fromCard) {
+      trackEvent("result_click", { skillId: id, position, page: "list" });
+    }
+    state.detailId = id;
+    state.detailClient = state.detailClient || "claude-code";
+    switchView("detail", { skipUrl: true });
+    if (pushUrl) {
+      history.pushState({}, "", "/skill/" + encodeURIComponent(id));
+    }
+
     const seq = ++state.detailSeq;
     if (state.detailAbort) state.detailAbort.abort();
     const ac = new AbortController();
     state.detailAbort = ac;
 
-    if ($("skillDrawer").classList.contains("hidden")) {
-      state.drawerLastFocus = document.activeElement;
+    const root = $("detailPageRoot");
+    const cached = state.detailCache.get(id);
+    if (cached && Date.now() - (cached.at || 0) < 60_000) {
+      paintDetailData(cached.data);
+      trackEvent("detail_open", { skillId: id, page: "detail" });
+      return;
     }
-    $("drawerBackdrop").classList.remove("hidden");
-    $("skillDrawer").classList.remove("hidden");
-    document.querySelector(".topbar")?.setAttribute("inert", "");
-    document.querySelector(".shell")?.setAttribute("inert", "");
-    $("drawerHead").innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0"><span style="font-size:15px;color:var(--muted)">正在加载详情…</span><button class="icon-btn" id="dhClose" title="关闭">${icon("close", 16)}</button></div>`;
-    $("drawerBody").innerHTML = "";
-    $("dhClose").onclick = closeDrawer;
-    $("dhClose").focus();
-    document.body.style.overflow = "hidden";
+    renderDetailSkeleton(root);
 
     try {
       const data = await api("/api/skills/" + encodeURIComponent(id), { signal: ac.signal });
-      if (seq !== state.detailSeq || $("skillDrawer").classList.contains("hidden")) return;
-      if (data.skill.myVotes) {
-        if (data.skill.myVotes.up) state.upvoted.add(id); else state.upvoted.delete(id);
-        if (data.skill.myVotes.save) state.saved.add(id); else state.saved.delete(id);
-        saveSets();
-      }
-      renderSkillDetail(data);
+      rememberEventTokens(data.eventTokens);
+      if (seq !== state.detailSeq || state.detailId !== id) return;
+      state.detailCache.set(id, { data, at: Date.now() });
+      paintDetailData(data);
+      trackEvent("detail_open", { skillId: id, page: "detail" });
     } catch (e) {
       if (e.name === "AbortError" || seq !== state.detailSeq) return;
-      $("drawerBody").innerHTML = `<div class="d-section">${esc(e.message)}</div>`;
+      renderDetailError(root, e.status === 404 ? "该 Skill 不存在、已合并到其他主条目或已被下架。" : e.message, { missing: e.status === 404 });
+      $("detailNotFoundBackBtn")?.focus();
     }
   }
 
-  function renderScoreBreakdown(s) {
-    const fromSearch = state.scoreCache[s.id];
-    const q = s.qualityScores || {};
-    const pick = (k) => q[k] ?? fromSearch?.[k] ?? 0;
-    const bars = [];
-    if (fromSearch) bars.push(["语义相关度", fromSearch.relevance]);
-    bars.push(["社区信誉", pick("trust")], ["社交推荐", pick("social")], ["维护活跃", pick("maintain")], ["文档质量", pick("quality")]);
-    const total = fromSearch ? fromSearch.total : (s.baseScore || 0);
-    const label = fromSearch ? "综合评分（语义65% · 信誉14% · 社交10% · 活跃6% · 质量5%）" : "质量与热度分项（信誉25% · 社交35% · 活跃20% · 质量20%）";
-    return `<div class="score-breakdown">
-      <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:2px">
-        <span>${label}</span><span class="score-pill high"><b>${total}</b></span>
-      </div>
-      ${bars.map(([name, v]) => `<div class="sb-row"><span>${name}</span><div class="sb-track"><i style="width:${Math.max(0, Math.min(100, v))}%"></i></div><b>${v}</b></div>`).join("")}
-    </div>`;
-  }
-
-  function renderSkillDetail(data) {
+  function paintDetailData(data) {
     const s = data.skill;
-    const cat = catByKey(s.category);
-    $("drawerHead").innerHTML = `
-      <div class="dh-top">
-        <div style="min-width:0;flex:1">
-          <div style="font-size:12px;color:${cat.color};font-weight:700;margin-bottom:4px">${esc(cat.label)} · ${esc(cat.en)}</div>
-          <h2 class="dh-title">${esc(s.name)}</h2>
-          <div class="dh-repo">
-            <span>${icon("git-branch", 13)} ${esc(s.repo)}</span>
-            ${s.path && s.path !== "SKILL.md" ? `<span>/ ${esc(s.path)}</span>` : ""}
-            <span>${icon("star", 13)} ${fmtNum(s.stars)}</span>
-          </div>
-        </div>
-        <button class="icon-btn" id="dhClose" title="关闭">${icon("close", 17)}</button>
-      </div>
-      <div class="dh-actions">
-        <button class="pill-btn" id="dhCopyMain">${icon("copy", 14)} 复制安装命令</button>
-        <a class="pill-btn ghost" href="${esc(safeUrl(s.githubUrl))}" target="_blank" rel="noopener noreferrer">${icon("external-link", 14)} 打开 GitHub</a>
-        <button class="pill-btn ghost" id="dhUpBtn">${icon("thumbs-up", 14)} ${state.upvoted.has(s.id) ? "已标记有用" : "有用"}</button>
-        <button class="pill-btn ghost" id="dhSearchSimilar">搜同类需求</button>
-      </div>`;
-
-    const mentionsHtml = data.mentions && data.mentions.length ? `
-      <div class="mention-list">
-        ${data.mentions.map((m) => {
-          const pm = PLATFORM_META[m.platform] || { short: m.platform, mark: "S" };
-          return `<div class="mention-item">
-            <div class="mi-top">
-              <span class="platform-mark ${esc(m.platform)}">${esc(pm.mark)}</span>
-              <span>${esc(pm.short)}</span>
-              ${m.author ? `<span>@${esc(m.author)}</span>` : ""}
-              <span class="mi-score">${fmtNum(m.score)} 互动 · ${fmtDate(m.created_at)}</span>
-            </div>
-            <h4 class="mi-title"><a href="${esc(safeUrl(m.url))}" target="_blank" rel="noopener noreferrer">${esc(m.title || m.url)}</a></h4>
-            ${m.note ? `<p class="mi-note">推荐理由：${esc(m.note)}</p>` : ""}
-          </div>`;
-        }).join("")}
-      </div>` : "";
-
-    const needsHtml = (s.needs || []).map((n) => `<button class="need-chip" data-need="${esc(n)}">${esc(n)} ${icon("chevron-right", 13)}</button>`).join("");
-    const depsHtml = (s.deps || []).map((d) => `<span class="tag-chip">${esc(d)}</span>`).join("");
-    const clientsHtml = (s.clients || []).map((c) => `<span class="tag-chip">${esc(c)}</span>`).join("");
-
-    $("drawerBody").innerHTML = `
-      <div class="d-section" style="padding-top:18px">
-        <p class="d-summary">${esc(s.summary)}</p>
-        ${s.reason ? `<div class="d-reason">匹配理由：${esc(s.reason)}</div>` : ""}
-        <div class="tag-row">${(s.tags || []).map((t) => `<span class="tag-chip">${esc(t)}</span>`).join("")}</div>
-        ${renderScoreBreakdown(s)}
-      </div>
-
-      <div class="d-section">
-        <div class="d-label">安装与来源路径</div>
-        <div class="install-box">
-          <span class="install-cmd">$ ${esc(s.installCmd)}</span>
-          <button class="copy-btn" id="dInstallCopy">${icon("copy", 13)} 复制</button>
-        </div>
-        <div class="kv-grid">
-          <div class="kv-item"><span class="kv-k">客户端兼容</span><div class="tag-row">${clientsHtml}</div></div>
-          <div class="kv-item"><span class="kv-k">运行依赖</span><div class="tag-row">${depsHtml}</div></div>
-          <div class="kv-item" style="grid-column:1 / -1"><span class="kv-k">仓库路径</span><span class="path-break" style="font-family:var(--mono);font-size:12px">${esc(s.repo)} / ${s.path.split("/").map((seg) => `<span class="path-seg">${esc(seg)}</span>`).join('<span class="path-slash">/</span>')}</span></div>
-          <div class="kv-item"><span class="kv-k">最近提交</span>${esc(fmtDate(s.pushedAt) || "未知")}</div>
-        </div>
-        ${s.availability && s.availability !== "active" ? `<div class="sec-note"><span>可用性状态：${esc(s.availability)}（仓库路径近期校验异常）</span></div>` : ""}
-      </div>
-
-      ${renderCapabilitySection(s)}
-
-      <div class="d-section">
-        <div class="d-label">适合解决的需求（点击可直接检索）</div>
-        <div class="tag-row">${needsHtml}</div>
-      </div>
-
-      <div class="d-section">
-        <div class="d-label">社交平台推荐证据 (${(data.mentions || []).length})</div>
-        ${mentionsHtml}
-      </div>
-
-      <div class="d-section">
-        <div class="d-label">SKILL.md 原文预览</div>
-        <pre class="md-box">${esc((s.skillMd || "").slice(0, 5000))}</pre>
-      </div>
-
-      ${data.related && data.related.length ? `<div class="d-section">
-        <div class="d-label">同类技能</div>
-        <div class="rel-list">${data.related.map((r) => `
-          <button class="rel-item" data-rel="${esc(r.id)}">
-            <div class="rel-name">${esc(r.name)}</div>
-            <div class="rel-sum">${esc(r.summary)}</div>
-          </button>`).join("")}
-        </div>
-      </div>` : ""}
-    `;
-
-    $("dhCopyMain").onclick = () => copyText(s.installCmd);
-    $("dInstallCopy").onclick = () => copyText(s.installCmd);
-    $("dhClose").onclick = closeDrawer;
-    $("dhUpBtn").onclick = () => sendFeedback(s.id, "up");
-    $("dhSearchSimilar").onclick = () => {
-      closeDrawer();
-      $("topSearchInput").value = s.summary;
-      runNaturalSearch(s.summary);
-    };
-    $("drawerBody").querySelectorAll("[data-need]").forEach((b) => {
-      b.onclick = () => {
-        const q = b.dataset.need;
-        closeDrawer();
+    state.detailData = data;
+    document.title = `${s.name} · skills.catch`;
+    const link = $("canonicalLink");
+    if (link) link.href = `${location.origin}/skill/${encodeURIComponent(s.id)}`;
+    renderDetailView($("detailPageRoot"), data, {
+      clientId: state.detailClient,
+      categoryLabel: catByKey(s.category).label,
+      upvoted: state.upvoted,
+      saved: state.saved,
+    }, {
+      onBack: () => closeDetailView(),
+      onCopy: (t, label) => copyText(t, label),
+      onToast: (m) => showToast(m),
+      onTrack: (ev, extra) => trackEvent(ev, extra),
+      onSearch: (q) => {
+        closeDetailView({ pushUrl: false });
         $("topSearchInput").value = q;
         runNaturalSearch(q);
-      };
+      },
+      onOpenSkill: (nextId) => openSkillDetail(nextId, { pushUrl: true, fromCard: false }),
+      onReport: (skillId, kind, presetDetail, opts = {}) => reportModal.open({ skillId, skillName: state.detailData?.skill?.name || skillId, kind, presetDetail, installFail: !!opts.installFail }),
     });
-    $("skillDrawer").querySelector(".drawer-body").scrollTop = 0;
-    setTimeout(() => { $("dhClose")?.focus(); }, 0);
   }
 
-  function closeDrawer() {
+  async function closeDetailView({ pushUrl = true, targetUrl = null } = {}) {
     state.detailSeq++;
     if (state.detailAbort) state.detailAbort.abort();
-    $("drawerBackdrop").classList.add("hidden");
-    $("skillDrawer").classList.add("hidden");
-    document.querySelector(".topbar")?.removeAttribute("inert");
-    document.querySelector(".shell")?.removeAttribute("inert");
-    document.body.style.overflow = "";
-    if (state.drawerLastFocus && typeof state.drawerLastFocus.focus === "function") {
-      try { state.drawerLastFocus.focus(); } catch {}
+    state.detailId = null;
+    state.detailData = null;
+    resetCanonical();
+    const dest = targetUrl || state.listReturnUrl || "/";
+    if (pushUrl) history.pushState({}, "", dest);
+    readUrlState();
+    renderSidebar();
+    renderActiveFilterBar();
+    syncSortTabs();
+    switchView(state.view, { skipUrl: true });
+    window.scrollTo({ top: state.listScrollY || 0, behavior: "instant" });
+    if (state.listLastFocus && document.contains(state.listLastFocus)) {
+      try { state.listLastFocus.focus({ preventScroll: true }); } catch {}
+    } else {
+      document.querySelector("#mainNav .seg-btn.active")?.focus({ preventScroll: true });
     }
-    state.drawerLastFocus = null;
   }
 
-  async function copyText(text) {
+  window.addEventListener("sc:detail-back", () => closeDetailView());
+
+  async function copyText(text, label = "内容") {
     try {
       await navigator.clipboard.writeText(text);
-      showToast("已复制：" + (text.length > 34 ? text.slice(0, 34) + "…" : text));
+      showToast(`已复制${label}：` + (text.length > 34 ? text.slice(0, 34) + "…" : text));
     } catch {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -844,44 +1245,208 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       ta.select();
       document.execCommand("copy");
       ta.remove();
-      showToast("已复制命令");
+      showToast("已复制" + label);
     }
   }
 
-  function switchView(view, { fromSidebar = false } = {}) {
+  function switchView(view, { fromSidebar = false, skipUrl = false } = {}) {
     state.view = view;
-    $("sidebarListWrap")?.classList.remove("mobile-open");
-    $("navMenuPop")?.classList.add("hidden");
-    $("navToggleBtn")?.setAttribute("aria-expanded", "false");
-    document.querySelectorAll("#mainNav .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
-    document.querySelectorAll("#navMenuPop .nav-menu-item").forEach((b) => b.classList.toggle("active", b.dataset.mview === view));
+    const isDetail = view === "detail";
+    document.body.classList.toggle("detail-mode", isDetail);
+    if (!fromSidebar) setMobileFiltersOpen(false);
+    setNavMenuOpen(false);
+    const navKey = isDetail ? "skills" : view;
+    document.querySelectorAll("#mainNav .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === navKey));
+    document.querySelectorAll("#navMenuPop .nav-menu-item").forEach((b) => b.classList.toggle("active", b.dataset.mview === navKey));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + view));
+    syncPageChrome();
     if (view === "posts") loadPosts(true);
-    if (view === "sources") renderSourcesView();
-    syncUrl();
+    if (view === "sources") {
+      renderSourcesView();
+      const lowerEl = document.querySelector("#view-sources .sources-lower");
+      if (lowerEl) lowerEl.style.display = state.adminEnabled ? "" : "none";
+      const qlEl = $("reportQueuePanel");
+      if (qlEl && !state.adminEnabled) qlEl.innerHTML = "";
+    }
+    if (!skipUrl) syncUrl();
+  }
+
+  function renderPostsGrid() {
+    const list = $("postList");
+    if (!list) return;
+    const cols = state.postsCols || 3;
+    list.innerHTML = state.postsCache.map((p, i) => {
+      const rowStart = Math.floor(i / cols) * 6 + 1;
+      return postCardHtml(p, state.postExpanded).replace('class="post-item"', `class="post-item" style="grid-row:${rowStart} / span 6;grid-column:${(i % cols) + 1}"`);
+    }).join("");
+  }
+
+  function syncPostsColumns() {
+    const list = $("postList");
+    if (!list) return;
+    const cols = list.clientWidth > 1100 ? 3 : (list.clientWidth > 680 ? 2 : 1);
+    if (state.postsCols !== cols) {
+      state.postsCols = cols;
+      if (state.postsLoading && !state.postsCache.length) renderPostSkeletons();
+      else renderPostsGrid();
+    }
+  }
+
+  const POST_SORTS = [
+    { key: "default", label: "综合推荐" },
+    { key: "hot", label: "赞 / Star 最多" },
+    { key: "comments", label: "评论最多" },
+    { key: "recent", label: "最新发布" },
+    { key: "skills", label: "提炼技能最多" },
+  ];
+  const POST_TIMES = [
+    { key: "", label: "全部时间" },
+    { key: "7d", label: "近 7 天" },
+    { key: "30d", label: "近 30 天" },
+  ];
+
+  function postsFilterIsDefault() {
+    return !state.postsPlatform && state.postsLinkedOnly && state.postsSort === "default" && !state.postsTime && !state.postsQuery;
+  }
+
+  function resetPostsFilters() {
+    clearTimeout(state.postsKwTimer);
+    state.postsPlatform = "";
+    state.postsLinkedOnly = true;
+    state.postsSort = "default";
+    state.postsTime = "";
+    state.postsQuery = "";
+    state.postsQueryDraft = "";
+    if ($("postsQInput")) $("postsQInput").value = "";
+  }
+
+  function renderPostsFilterControls() {
+    const bar = $("postPlatformBar");
+    if (bar) {
+      bar.innerHTML = [{ key: "", label: "全部平台" }, ...Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.label }))]
+        .map((p) => `<button type="button" class="chip-filter ${state.postsPlatform === p.key ? "active" : ""}" data-p="${p.key}" aria-pressed="${state.postsPlatform === p.key}">${esc(p.label)}</button>`).join("");
+    }
+    const sortTabs = $("postsSortTabs");
+    if (sortTabs) {
+      sortTabs.innerHTML = POST_SORTS.map((s) =>
+        `<button type="button" class="sort-btn ${state.postsSort === s.key ? "active" : ""}" data-psort="${s.key}" aria-pressed="${state.postsSort === s.key}">${esc(s.label)}</button>`
+      ).join("");
+    }
+    const timeTabs = $("postsTimeTabs");
+    if (timeTabs) {
+      timeTabs.innerHTML = POST_TIMES.map((t) =>
+        `<button type="button" class="chip-filter ${state.postsTime === t.key ? "active" : ""}" data-ptime="${t.key}" aria-pressed="${state.postsTime === t.key}">${esc(t.label)}</button>`
+      ).join("");
+    }
+    const linkedBtn = $("postLinkedBtn");
+    if (linkedBtn) {
+      linkedBtn.classList.toggle("active", state.postsLinkedOnly);
+      linkedBtn.setAttribute("aria-pressed", String(state.postsLinkedOnly));
+    }
+    $("postsResetBtn")?.classList.toggle("hidden", postsFilterIsDefault());
+    $("postsQClear")?.classList.toggle("hidden", !state.postsQueryDraft);
+  }
+
+  function bindPostsControls() {
+    const bar = $("postPlatformBar");
+    if (bar && !bar.dataset.delegated) {
+      bar.dataset.delegated = "1";
+      bar.addEventListener("click", (e) => {
+        const b = e.target.closest("button[data-p]");
+        if (!b) return;
+        if (state.postsPlatform === b.dataset.p) return;
+        state.postsPlatform = b.dataset.p;
+        loadPosts(true);
+        syncUrl();
+      });
+    }
+    $("postsSortTabs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-psort]");
+      if (!b || state.postsSort === b.dataset.psort) return;
+      state.postsSort = b.dataset.psort;
+      loadPosts(true);
+      syncUrl();
+    });
+    $("postsTimeTabs")?.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ptime]");
+      if (!b || state.postsTime === b.dataset.ptime) return;
+      state.postsTime = b.dataset.ptime;
+      loadPosts(true);
+      syncUrl();
+    });
+    $("postLinkedBtn")?.addEventListener("click", () => {
+      state.postsLinkedOnly = !state.postsLinkedOnly;
+      loadPosts(true);
+      syncUrl();
+    });
+    const onReset = () => {
+      resetPostsFilters();
+      loadPosts(true);
+      syncUrl();
+    };
+    $("postsResetBtn")?.addEventListener("click", onReset);
+    $("postsEmptyResetBtn")?.addEventListener("click", onReset);
+    $("postsQClear")?.addEventListener("click", () => {
+      clearTimeout(state.postsKwTimer);
+      state.postsQueryDraft = "";
+      state.postsQuery = "";
+      $("postsQInput").value = "";
+      $("postsQClear").classList.add("hidden");
+      loadPosts(true);
+      syncUrl();
+    });
+    $("postsQInput")?.addEventListener("input", (e) => {
+      state.postsQueryDraft = e.target.value;
+      $("postsQClear").classList.toggle("hidden", !state.postsQueryDraft);
+      clearTimeout(state.postsKwTimer);
+      state.postsKwTimer = setTimeout(() => {
+        const next = state.postsQueryDraft.trim().slice(0, 60);
+        if (next === state.postsQuery) return;
+        state.postsQuery = next;
+        loadPosts(true);
+        syncUrl();
+      }, 250);
+    });
+    $("postsQForm")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearTimeout(state.postsKwTimer);
+      const next = state.postsQueryDraft.trim().slice(0, 60);
+      if (next === state.postsQuery) return;
+      state.postsQuery = next;
+      loadPosts(true);
+      syncUrl();
+    });
+    const iconEl = $("postsQIcon");
+    if (iconEl && !iconEl.innerHTML) iconEl.innerHTML = icon("search", 15);
   }
 
   async function loadPosts(reset = false) {
+    bindPostsControls();
+    renderPostsFilterControls();
     if (reset) {
       state.postsOffset = 0;
       state.postsCache = [];
+      state.postExpanded = new Set();
     }
-    const bar = $("postPlatformBar");
-    bar.innerHTML = [{ key: "", label: "全部平台" }, ...Object.entries(PLATFORM_META).map(([k, v]) => ({ key: k, label: v.label }))]
-      .map((p) => `<button class="chip-filter ${state.postsPlatform === p.key ? "active" : ""}" data-p="${p.key}">${esc(p.label)}</button>`).join("") +
-      `<button class="chip-filter linked-toggle ${state.postsLinkedOnly ? "active" : ""}" id="postLinkedToggle">只看已关联技能</button>`;
-    if (!bar.dataset.delegated) {
-      bar.dataset.delegated = "1";
-      bar.addEventListener("click", (e) => {
-        const b = e.target.closest("button");
-        if (!b) return;
-        if (b.id === "postLinkedToggle") {
-          state.postsLinkedOnly = !state.postsLinkedOnly;
-        } else if (b.dataset.p !== undefined) {
-          state.postsPlatform = b.dataset.p;
-        } else return;
-        loadPosts(true);
-        syncUrl();
+    state.postsLoading = true;
+    $("postsEmptyState").classList.add("hidden");
+    const listEl = $("postList");
+    if (listEl && !listEl.dataset.delegated) {
+      listEl.dataset.delegated = "1";
+      listEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-pi-toggle]");
+        if (!btn) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const key = `${btn.dataset.piId}:${btn.dataset.piToggle}`;
+        if (state.postExpanded.has(key)) state.postExpanded.delete(key);
+        else state.postExpanded.add(key);
+        renderPostsGrid();
+      });
+      let rzTimer = null;
+      window.addEventListener("resize", () => {
+        clearTimeout(rzTimer);
+        rzTimer = setTimeout(() => { if ($("view-posts")?.classList.contains("active")) syncPostsColumns(); }, 120);
       });
     }
 
@@ -892,56 +1457,44 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     const params = new URLSearchParams({ limit: "24", offset: String(state.postsOffset) });
     if (state.postsPlatform) params.set("platform", state.postsPlatform);
     if (state.postsLinkedOnly) params.set("linked", "1");
+    if (state.postsSort !== "default") params.set("sort", state.postsSort);
+    if (state.postsTime) params.set("time", state.postsTime);
+    if (state.postsQuery) params.set("q", state.postsQuery);
+    const showSkeleton = reset && state.postsCache.length === 0;
+    if (showSkeleton) {
+      renderPostSkeletons();
+      $("postsMoreBtn").style.display = "none";
+      $("postsTotalLabel").textContent = "加载中…";
+    }
     try {
       const data = await api("/api/posts?" + params.toString(), { signal: ac.signal });
-      if (seq !== state.postsSeq) return;
-      state.postsCache = reset ? data.items : [...state.postsCache, ...data.items];
+      if (seq !== state.postsSeq || ac.signal.aborted) return;
+      const seen = new Set(reset ? [] : state.postsCache.map((x) => x.id));
+      const incoming = (data.items || []).filter((x) => !seen.has(x.id));
+      state.postsCache = reset ? incoming : [...state.postsCache, ...incoming];
       state.postsOffset += data.items.length;
+      state.postsTotal = data.total || 0;
+      state.postsLoading = false;
+      listEl.removeAttribute("aria-busy");
+      $("postsEmptyState").classList.toggle("hidden", state.postsCache.length > 0);
       $("postsTotalLabel").textContent = `共 ${data.total} 篇帖子 · 当前显示 ${state.postsCache.length}`;
-      $("postsInlineMetrics").innerHTML = `<span class="fm-item"><span class="fm-num">${data.total}</span> 篇已采集</span>`;
-      $("postsMoreBtn").style.display = state.postsCache.length >= data.total ? "none" : "";
-      $("postList").innerHTML = state.postsCache.map((p) => {
-        const pm = PLATFORM_META[p.platform] || { label: p.platform, short: p.platform, mark: "S" };
-        const chips = (p.skills || []).slice(0, 5).map((s) => `<button class="pi-skill-chip" data-open="${esc(s.id)}" title="${esc(s.note)}">${icon("package", 12)} ${esc(s.name)}</button>`).join("");
-        let cleanBody = (p.content || "").replace(/\n{3,}/g, "\n\n");
-        const normTitle = (p.title || "").replace(/\s+/g, "");
-        const normBody = cleanBody.replace(/\s+/g, "");
-        if (normTitle && normBody.startsWith(normTitle)) {
-          cleanBody = cleanBody.replace(/^\s*/, "");
-          let count = 0;
-          let i = 0;
-          while (i < cleanBody.length && count < normTitle.length) {
-            if (!/\s/.test(cleanBody[i])) count++;
-            i++;
-          }
-          cleanBody = cleanBody.slice(i).replace(/^[\s:：—-]+/, "").trim();
-        }
-        else {
-          const lines = cleanBody.split("\n");
-          if (lines.length > 1 && lines[0].trim() && lines[1].includes(lines[0].trim().slice(0, 24))) cleanBody = lines.slice(1).join("\n").trim();
-        }
-        cleanBody = cleanBody.replace(/^https?:\/\/t\.co\/\S+\s*/i, "").trim();
-        cleanBody = cleanBody.slice(0, 480);
-        const links = [...new Set(((p.content || "") + " " + (p.url || "")).match(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/g) || [])].slice(0, 4);
-        return `<article class="post-item">
-          <div class="pi-head">
-            <span class="platform-mark ${esc(p.platform)}">${esc(pm.mark)}</span>
-            <span>${esc(pm.short)}</span>
-            ${p.author ? `<span class="pi-author">@${esc(p.author)}</span>` : ""}
-            <span class="pi-time">${esc(fmtDate(p.createdAt))}</span>
-          </div>
-          <h3 class="pi-title"><a href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener noreferrer">${esc(p.title || p.url)}</a></h3>
-          <p class="pi-body">${esc(cleanBody)}</p>
-          ${links.length ? `<div class="pi-gh-links">${links.map((l) => `<a href="https://${esc(l)}" target="_blank" rel="noopener noreferrer" class="gh-pill">${icon("git-branch", 11)} ${esc(l)}</a>`).join("")}</div>` : ""}
-          ${chips ? `<div class="pi-skills">${chips}</div>` : ""}
-          <div class="pi-foot">
-            <span>${fmtNum(p.score)} 互动 · 提炼出 ${(p.skills || []).length} 个技能</span>
-            <a class="pi-link" href="${esc(safeUrl(p.url))}" target="_blank" rel="noopener noreferrer">查看原帖 ${icon("arrow-up-right", 12)}</a>
-          </div>
-        </article>`;
-      }).join("");
+      const metricLabel = postsFilterIsDefault() || (state.postsLinkedOnly && !state.postsPlatform && !state.postsTime && !state.postsQuery && state.postsSort === "default") ? "篇已关联帖子" : "篇符合条件";
+      $("postsInlineMetrics").innerHTML = `<span class="fm-item"><span class="fm-num">${data.total}</span> ${metricLabel}</span>`;
+      $("postsMoreBtn").style.display = !state.postsCache.length || state.postsCache.length >= data.total ? "none" : "";
+      syncPostsColumns();
+      renderPostsGrid();
     } catch (e) {
-      if (e.name === "AbortError") return;
+      if (e.name === "AbortError" || seq !== state.postsSeq) return;
+      state.postsLoading = false;
+      listEl.removeAttribute("aria-busy");
+      if (state.postsCache.length) {
+        renderPostsGrid();
+        listEl.insertAdjacentHTML("afterbegin", failBoxHtml(`${e.message}（已保留上次结果）`, "postsRetryBtn"));
+      } else {
+        listEl.innerHTML = failBoxHtml(e.message, "postsRetryBtn");
+      }
+      $("postsRetryBtn").onclick = () => loadPosts(true);
+      $("postsMoreBtn").style.display = state.postsCache.length && state.postsCache.length < state.postsTotal ? "" : "none";
       showToast("加载帖子失败：" + e.message);
     }
   }
@@ -949,10 +1502,123 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   function renderSourcesView() {
     const s = state.stats;
     const ov = state.sourceOverview;
-    const srcs = ov?.sources || [
+    const srcs = ov?.sources || srcPlaceholderSources();
+    if (!state.adminEnabled && $("sourceRunLabel")) $("sourceRunLabel").textContent = ov?.cron ? `定时任务 ${ov.cron} 自动更新` : "定时任务自动更新";
+    const runbar = document.querySelector(".source-runbar");
+    if (runbar) runbar.style.display = state.adminEnabled ? "" : "none";
+    fillSourcesSummary(srcs, s, ov);
+    renderSourcesPanels();
+  }
+
+  function paintCoverageStrip(b) {
+    const covEl = $("coverageStrip");
+    if (!covEl || !b) return;
+    const ov2 = b.sourceOverview || state.sourceOverview || {};
+    const isAdm = !!b.adminEnabled;
+    const bk = b.backlog || ov2.backlog || state.backlog || {};
+    const lr = b.lastRun;
+    const lStats = lr?.stats || {};
+    const covBits = [
+      `<span><b>调度</b> ${ov2.cron ? esc(ov2.cron) : "-"} · 下次 ${fmtDateTime(ov2.nextRunAt)}</span>`,
+      lr ? `<span><b>最近批次</b> ${lr.status === "ok" ? "已完成" : esc(lr.status)} · ${fmtDateTime(lr.finishedAt || lr.startedAt)}</span>` : "<span><b>最近批次</b> 暂无</span>",
+      `<span><b>数据更新</b> ${fmtDateTime(ov2.dataUpdatedAt)}</span>`,
+      ...(isAdm ? [
+        `<span title="退避中：仓库 ${bk.pendingRepoRetryWait || 0}，技能 ${bk.pendingSkillRetryWait || 0}"><b>覆盖 / 队列</b> ${lStats.partialCoverage ? "部分覆盖" : "完整"} · 待办 ${bk.totalBacklog || 0}</span>`,
+      ] : [
+        `<span><b>覆盖平台</b> ${(ov2.sources || []).filter((x) => x.totalPosts > 0).length}/${(ov2.sources || []).length || 7}</span>`,
+      ]),
+    ];
+    covEl.innerHTML = covBits.map((h) => `<div class="cov-item">${h}</div>`).join("");
+  }
+
+  function applyAdminSourceBoot(b) {
+    state.sourceOverview = b.sourceOverview || state.sourceOverview;
+    state.apiPerf = b.apiPerf || state.apiPerf || null;
+    state.lastRunPublic = b.lastRun || null;
+    state.adminBoot = b;
+    paintCoverageStrip(b);
+    const lowerEl = document.querySelector("#view-sources .sources-lower");
+    if (lowerEl) lowerEl.style.display = b.adminEnabled ? "" : "none";
+    if (!b.adminEnabled) return;
+    fillSourcesSummary(state.sourceOverview?.sources || srcPlaceholderSources(), state.stats, state.sourceOverview);
+    const runs = b.recentRuns || [];
+    if ($("runsTableBody")) {
+      $("runsTableBody").innerHTML = runs.map((r) => {
+        const sec = r.finishedAt ? Math.max(1, Math.round((new Date(r.finishedAt) - new Date(r.startedAt)) / 1000)) : null;
+        const dur = r.status === "ok" && sec != null ? (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec} 秒`) : (r.status === "running" ? "进行中" : "-");
+        const sm = RUN_STATUS_META[r.status] || { label: r.status, cls: "muted" };
+        const st = r.stats || {};
+        const covTxt = st.partialCoverage ? `<span title="剩余 ${st.backlogRemaining || 0} 项" style="color:#9a6b25">部分覆盖</span>` : (r.status === "ok" ? "完整" : "-");
+        return `<tr><td>#${r.id}</td><td>${new Date(r.startedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td><td>${dur}</td><td><span class="run-badge ${sm.cls}">${sm.label}</span></td><td>${covTxt}</td><td>${st.postsFetched ?? "-"}</td><td>${st.skillsAnalyzed ?? "-"}</td><td>${st.totalSkills || "-"}</td></tr>`;
+      }).join("") || `<tr><td colspan="8" style="color:var(--muted);padding:10px 12px">暂无已发布批次记录</td></tr>`;
+    }
+    syncRunsScrollHint();
+    const lastLogs = runs[0]?.log || [];
+    if ($("sourceLogBox") && !$("sourceLogBox").dataset.filled) {
+      $("sourceLogBox").dataset.filled = "1";
+      $("sourceLogBox").innerHTML = lastLogs.length
+        ? lastLogs.map((t) => `<div class="log-line">${esc(typeof t === "string" ? t : (t.text || ""))}</div>`).join("")
+        : `<div class="log-line" style="color:var(--muted)">最近批次暂无运行日志</div>`;
+    }
+  }
+
+  function publicDataForSources() {
+    return {
+      sources: state.sourceOverview?.sources || srcPlaceholderSources(),
+      stats: state.stats,
+      categories: state.categories,
+      schedule: state.schedule,
+      lastRun: state.lastRunPublic,
+    };
+  }
+
+  async function renderSourcesPanels() {
+    if (!state.adminEnabled) {
+      renderHealthAndQueue({
+        api, adminPost, adminEnabled: false, showToast,
+        onOpenSkill: (id) => openSkillDetail(id, { pushUrl: true }),
+        publicData: publicDataForSources(),
+      });
+      return;
+    }
+    if (state.sourcePanelsLoading) return state.sourcePanelsLoading;
+    state.sourcePanelsLoading = (async () => {
+      try {
+        await refreshBootstrap();
+        if (!state.adminEnabled) return;
+        const st = await api("/api/crawl/status");
+        const bk = state.backlog || {};
+        const queueText = bk.totalBacklog > 0 ? `队列待续跑 ${bk.totalBacklog} 项` : "";
+        const l = st.running ? (st.stageLabel || "正在抓取") : (st.stage === "done" ? "最近批次已完成" : (st.stageLabel || "定时任务自动执行"));
+        $("sourceRunLabel").textContent = queueText ? `${l} · ${queueText}` : l;
+        $("sourceRunBtn").textContent = st.running ? "正在抓取…" : "立即抓取";
+        $("sourceRunBtn").disabled = st.running;
+        const logHtml = (st.logs || []).map((lg) => `<div class="log-line"><span class="log-time">${String(lg.time || "").slice(11, 19)}</span>${esc(lg.text)}</div>`).join("");
+        if (logHtml) {
+          $("sourceLogBox").innerHTML = logHtml;
+          $("sourceLogBox").dataset.filled = "1";
+          $("sourceLogBox").scrollTop = st.running ? $("sourceLogBox").scrollHeight : 0;
+        }
+        renderHealthAndQueue({
+          api, adminPost, adminEnabled: true, showToast, apiPerf: state.apiPerf,
+          semanticStatus: state.semanticStatus, searchHistoryStats: state.searchHistoryStats,
+          onOpenSkill: (id) => openSkillDetail(id, { pushUrl: true }),
+        });
+      } catch {} finally {
+        state.sourcePanelsLoading = null;
+      }
+    })();
+    return state.sourcePanelsLoading;
+  }
+
+  function srcPlaceholderSources() {
+    return [
       { key: "x", label: "X (Twitter)" }, { key: "reddit", label: "Reddit" }, { key: "github", label: "GitHub" },
       { key: "hackernews", label: "Hacker News" }, { key: "devto", label: "dev.to" }, { key: "v2ex", label: "V2EX" }, { key: "juejin", label: "掘金" },
     ];
+  }
+
+  function fillSourcesSummary(srcs, s, ov) {
     const marks = { x: "X", reddit: "R/", github: "GH", hackernews: "Y", devto: "D", v2ex: "V2", juejin: "掘" };
     const bSkill = s.byPlatform || {};
     const shortName = (src) => src.key === "github" ? "GitHub" : (src.key === "x" ? "X (Twitter)" : src.label);
@@ -982,69 +1648,14 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     });
     while (cells.length % 4 !== 0) {
       cells.push(`<div class="src-cell src-cell-note">
-        <div class="src-cell-top"><div class="src-name">已核验技能</div><span class="src-state ok">去重后</span></div>
+        <div class="src-cell-top"><div class="src-name">收录技能</div><span class="src-state ok">去重后</span></div>
         <div class="src-nums"><span>共 <b>${s.skills || 0}</b></span><span>推荐关系 <b>${s.mentions || 0}</b></span></div>
         <div class="src-detail-line">每次跑批完成后原子发布</div>
       </div>`);
     }
     $("sourceSummaryGrid").innerHTML = cells.join("");
     $("sourceInlineMetrics").innerHTML = `<span class="fm-item"><span class="fm-num">${s.posts || 0}</span> 原始帖</span><span class="fm-item"><span class="fm-num">${s.skills || 0}</span> 技能</span><span class="fm-item"><span class="fm-num">${s.mentions || 0}</span> 推荐关系</span>`;
-
-    api("/api/crawl/status").then((st) => {
-      const bk = ov?.backlog || state.backlog || {};
-      const queueText = bk.totalBacklog > 0
-        ? `队列待续跑 ${bk.totalBacklog} 项`
-        : "";
-      const l = st.running ? (st.stageLabel || "正在抓取") : (st.stage === "done" ? "最近批次已完成" : (st.stageLabel || "定时任务自动执行"));
-      $("sourceRunLabel").textContent = queueText ? `${l} · ${queueText}` : l;
-      $("sourceRunBtn").textContent = st.running ? "正在抓取…" : "立即抓取";
-      $("sourceRunBtn").disabled = st.running;
-      const logs = st.logs || [];
-      const logHtml = logs.map((l) => `<div class="log-line"><span class="log-time">${String(l.time || "").slice(11, 19)}</span>${esc(l.text)}</div>`).join("");
-      if (logHtml) $("sourceLogBox").innerHTML = logHtml;
-      else if (!$("sourceLogBox").dataset.filled) $("sourceLogBox").innerHTML = `<div class="log-line" style="color:#71717a">暂无运行日志，点击「立即抓取」启动流水线</div>`;
-      $("sourceLogBox").scrollTop = st.running ? $("sourceLogBox").scrollHeight : 0;
-    }).catch(() => {});
-    api("/api/bootstrap").then((b) => {
-      state.sourceOverview = b.sourceOverview || state.sourceOverview;
-      const covEl = $("coverageStrip");
-      if (covEl) {
-        const ov2 = b.sourceOverview || {};
-        const bk = b.backlog || ov2.backlog || state.backlog || {};
-        state.backlog = bk;
-        const lr = b.lastRun;
-        const lStats = lr?.stats || {};
-        const dataTs = ov2.dataUpdatedAt ? new Date(ov2.dataUpdatedAt).getTime() : 0;
-        const staleHours = dataTs ? Math.floor((Date.now() - dataTs) / 3600000) : null;
-        const covBits = [
-          `<span><b>调度</b> ${ov2.cron ? esc(ov2.cron) : "-"} · 下次 ${fmtDateTime(ov2.nextRunAt)}</span>`,
-          lr ? `<span><b>最近批次</b> #${b.recentRuns[0]?.id || "-"} ${lr.status === "ok" ? "已完成" : esc(lr.status)}</span>` : "<span><b>最近批次</b> 暂无</span>",
-          `<span title="${lStats.partialCoverage ? "部分覆盖，待下轮续跑 " + (lStats.backlogRemaining || 0) + " 项" : "已触发上限的任务均落入持久队列续跑"}"><b>覆盖</b> ${lStats.partialCoverage ? "部分覆盖" : "完整"}</span>`,
-          `<span title="退避中：仓库 ${bk.pendingRepoRetryWait || 0}，技能 ${bk.pendingSkillRetryWait || 0}${bk.parkedTasks ? "；停放 " + bk.parkedTasks : ""}"><b>队列</b> 帖 ${bk.unprocessedPosts || 0} · 仓 ${bk.pendingRepoTasks || 0} · 技 ${bk.pendingSkillTasks || 0}${bk.parkedTasks ? " · 停 " + bk.parkedTasks : ""}</span>`,
-        ];
-        covEl.innerHTML = covBits.map((h) => `<div class="cov-item">${h}</div>`).join("");
-      }
-      const runs = b.recentRuns || [];
-      if ($("runsTableBody")) {
-        $("runsTableBody").innerHTML = runs.length ? runs.map((r) => {
-          const sec = r.finishedAt ? Math.max(1, Math.round((new Date(r.finishedAt) - new Date(r.startedAt)) / 1000)) : null;
-          const dur = r.status === "ok" && sec != null ? (sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec} 秒`) : (r.status === "running" ? "进行中" : "-");
-          const sm = RUN_STATUS_META[r.status] || { label: r.status, cls: "muted" };
-          const st = r.stats || {};
-          const covTxt = st.partialCoverage ? `<span title="剩余 ${st.backlogRemaining || 0} 项" style="color:#9a6b25">部分覆盖</span>` : (r.status === "ok" ? "完整" : "-");
-          return `<tr><td>#${r.id}</td><td>${new Date(r.startedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}</td><td>${dur}</td><td><span class="run-badge ${sm.cls}">${sm.label}</span></td><td>${covTxt}</td><td>${st.postsFetched ?? "-"}</td><td>${st.skillsAnalyzed ?? "-"}</td><td>${st.totalSkills || "-"}</td></tr>`;
-        }).join("") : `<tr><td colspan="8" style="color:var(--muted)">暂无批次记录</td></tr>`;
-      }
-      const lastLogs = runs[0] && runs[0].log ? runs[0].log : [];
-      if (lastLogs.length) {
-        const lb = $("sourceLogBox");
-        if (lb.textContent.includes("暂无运行日志")) {
-          lb.dataset.filled = "1";
-          lb.innerHTML = lastLogs.map((t) => `<div class="log-line">${esc(typeof t === "string" ? t : (t.text || ""))}</div>`).join("");
-          lb.scrollTop = 0;
-        }
-      }
-    }).catch(() => {});
+    paintCoverageStrip(state.adminBoot || { adminEnabled: state.adminEnabled, sourceOverview: ov });
   }
 
   function openCrawlModal() {
@@ -1060,6 +1671,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   async function pollCrawlModal() {
+    if (!state.adminEnabled && $("crawlModalBackdrop").classList.contains("hidden")) return;
     try {
       const st = await api("/api/crawl/status");
       const doneStages = { idle: 0, crawling: 15, extracting: 35, code_search: 52, resolving: 64, analyzing: 80, dedup: 94, done: 100, error: 100 };
@@ -1084,7 +1696,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       $("cmStage").innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center">
           <span style="font-weight:700">${esc(label)}</span>
-          <span style="font-family:var(--mono);font-size:12px;color:var(--muted)">${pct}%</span>
+          <span style="font-family:var(--mono);font-size:14.4px;color:var(--muted)">${pct}%</span>
         </div>
         <div class="cm-bar"><i style="width:${pct}%"></i></div>`;
       const srcs = st.sources || [];
@@ -1136,6 +1748,7 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
         const token = window.prompt("需要管理口令（ADMIN_TOKEN）才能执行抓取操作，请输入：");
         if (!token) throw e;
         sessionStorage.setItem("sc_admin_token", token.trim());
+        await refreshBootstrap().catch(() => {});
         return adminPost(url, body);
       }
       throw e;
@@ -1154,35 +1767,115 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
   }
 
   async function refreshBootstrap() {
-    const b = await api("/api/bootstrap");
+    if (state.refreshBootInflight) return state.refreshBootInflight;
+    state.refreshBootInflight = (async () => {
+      const b = await api("/api/bootstrap");
+      applyBootstrap(b);
+      return b;
+    })().finally(() => { state.refreshBootInflight = null; });
+    return state.refreshBootInflight;
+  }
+
+  function applyBootstrap(b) {
     state.categories = b.categories;
     state.stats = b.stats;
     state.modelConfigured = b.modelConfigured;
     state.schedule = b.schedule || null;
     state.sourceOverview = b.sourceOverview || null;
-    state.adminEnabled = b.adminEnabled !== false;
+    state.adminEnabled = !!b.adminEnabled;
     state.llmBudget = b.llmBudget || null;
     state.backlog = b.backlog || b.sourceOverview?.backlog || null;
-    for (const id of ["cmRunBtn", "cmStopBtn", "sideCrawlBtn"]) {
+    state.apiPerf = b.apiPerf || null;
+    state.semanticStatus = b.semanticStatus || null;
+    state.searchHistoryStats = b.searchHistoryStats || null;
+    state.lastRunPublic = b.lastRun || null;
+    state.adminBoot = b;
+    if (state.view === "sources" && $("view-sources").classList.contains("active")) {
+      applyAdminSourceBoot(b);
+    }
+    for (const id of ["cmRunBtn", "cmStopBtn", "sideCrawlBtn", "sourceRunBtn"]) {
       const el = $(id);
-      if (el && !state.adminEnabled) el.style.display = "none";
+      if (el) el.style.display = state.adminEnabled ? "" : "none";
+    }
+    const cmRun = $("cmRunBtn");
+    if (cmRun) cmRun.style.display = state.adminEnabled ? "" : "none";
+    if (!state.adminEnabled) {
+      const openCrawl = $("openCrawlBtn");
+      if (openCrawl) openCrawl.style.display = "none";
     }
     renderInlineMetrics();
     renderSidebar();
   }
 
+  let reportModal = null;
+
   async function init() {
     readUrlState();
     bindCardEvents();
+    $("reportModalCloseBtn").innerHTML = icon("close", 16);
+    reportModal = createReportModal({
+      api,
+      showToast,
+      track: trackEvent,
+      onSubmitted: (skillId) => {
+        state.detailCache.delete(skillId);
+        if (state.detailId && state.detailData?.skill?.id) {
+          api("/api/skills/" + encodeURIComponent(state.detailId)).then((d) => {
+            state.detailCache.set(state.detailId, { data: d, at: Date.now() });
+            if (state.detailId) paintDetailData(d);
+          }).catch(() => {});
+        }
+      },
+    });
     $("navToggleBtn").innerHTML = icon("menu", 18);
     $("brandIcon").innerHTML = icon("compass", 18);
     $("tsIcon").innerHTML = icon("search", 16);
     $("mobileFilterBtn").innerHTML = `${icon("filter", 13)}<span>筛选</span>`;
     $("mobileFilterBtn").onclick = () => {
       const open = !$("sidebarListWrap").classList.contains("mobile-open");
-      $("sidebarListWrap").classList.toggle("mobile-open", open);
-      $("mobileFilterBtn").setAttribute("aria-expanded", String(open));
+      setMobileFiltersOpen(open);
     };
+    $("mobileFilterDoneBtn").onclick = () => {
+      setMobileFiltersOpen(false);
+      $("mobileFilterBtn")?.focus({ preventScroll: true });
+    };
+    $("mobileFilterBackdrop").onclick = () => setMobileFiltersOpen(false);
+    window.addEventListener("resize", () => syncRunsScrollHint());
+    $("categoryStrip").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-strip-cat]");
+      if (!b) return;
+      state.category = state.category === b.dataset.stripCat ? "" : b.dataset.stripCat;
+      renderSidebar();
+      renderActiveFilterBar();
+      loadSkills();
+      syncUrl();
+    });
+    const applyDrawerFilterChange = () => {
+      renderSidebar();
+      renderActiveFilterBar();
+      if (state.searchMode) renderSearchResults(); else loadSkills();
+      syncUrl();
+    };
+    $("sideVerifiedCheck").addEventListener("change", (e) => {
+      state.listVerifiedOnly = e.target.checked;
+      syncVerifiedBtn();
+      applyDrawerFilterChange();
+    });
+    $("sideMinStars").addEventListener("change", (e) => {
+      state.minStars = Number(e.target.value) || 0;
+      applyDrawerFilterChange();
+    });
+    $("sideResetBtn").addEventListener("click", () => {
+      resetSearchFilters();
+      if (state.searchMode) renderSearchResults(); else loadSkills();
+      syncUrl();
+    });
+    const topbarEl = document.querySelector(".topbar");
+    if (topbarEl && window.ResizeObserver) {
+      const applyTopbarH = () => document.documentElement.style.setProperty("--topbar-h", `${Math.round(topbarEl.getBoundingClientRect().height)}px`);
+      new ResizeObserver(applyTopbarH).observe(topbarEl);
+      applyTopbarH();
+    }
     $("ghLinkBtn").innerHTML = icon("git-branch", 16);
     $("crawlBtnIcon").innerHTML = icon("clock", 14);
     $("cmIcon").innerHTML = icon("compass", 17);
@@ -1192,6 +1885,12 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
     renderHotNeeds();
 
     $("brandHome").onclick = () => {
+      if (state.detailId) {
+        closeDetailView({ pushUrl: false, targetUrl: "/" }).then(() => {
+          history.pushState({}, "", "/");
+          readUrlState();
+        });
+      }
       state.category = "";
       state.platform = "";
       state.runtime = "";
@@ -1203,25 +1902,45 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       loadSkills();
     };
     document.querySelectorAll("#mainNav .seg-btn").forEach((b) => {
-      b.onclick = () => switchView(b.dataset.view);
+      b.onclick = () => {
+        if (state.detailId) {
+          const target = b.dataset.view === "skills" ? (state.listReturnUrl || "/") : `/?view=${b.dataset.view}`;
+          closeDetailView({ pushUrl: true, targetUrl: target });
+          return;
+        }
+        switchView(b.dataset.view);
+      };
     });
     $("navToggleBtn").onclick = () => {
       const open = $("navMenuPop").classList.contains("hidden");
-      $("navMenuPop").classList.toggle("hidden", !open);
-      $("navToggleBtn").setAttribute("aria-expanded", String(open));
+      setNavMenuOpen(open);
     };
     $("navMenuPop").addEventListener("click", (e) => {
       const item = e.target.closest("[data-mview]");
       if (!item) return;
+      setNavMenuOpen(false);
+      if (state.detailId) {
+        closeDetailView({ pushUrl: true, targetUrl: item.dataset.mview === "skills" ? (state.listReturnUrl || "/") : `/?view=${item.dataset.mview}` });
+        return;
+      }
       switchView(item.dataset.mview);
     });
     document.addEventListener("click", (e) => {
-      if (!$("navMenuPop").contains(e.target) && e.target !== $("navToggleBtn") && !$("navToggleBtn").contains(e.target)) {
-        $("navMenuPop").classList.add("hidden");
-        $("navToggleBtn").setAttribute("aria-expanded", "false");
+      const path = e.composedPath?.() || [];
+      const insidePath = (el) => el && (path.includes(el) || (e.target instanceof Node && el.contains(e.target)));
+      if (!insidePath($("navMenuPop")) && !insidePath($("navToggleBtn"))) {
+        setNavMenuOpen(false);
+      }
+      const side = $("sidebarListWrap");
+      if (side?.classList.contains("mobile-open") && !insidePath(side) && !insidePath($("mobileFilterBtn"))) {
+        setMobileFiltersOpen(false);
       }
     });
     $("sbAiRerankBtn").onclick = () => {
+      if (state.searchQuery) runNaturalSearch(state.searchQuery, { ai: true, keepFilters: true });
+    };
+    if ($("sideAiRerankBtn")) $("sideAiRerankBtn").onclick = () => {
+      setMobileFiltersOpen(false);
       if (state.searchQuery) runNaturalSearch(state.searchQuery, { ai: true, keepFilters: true });
     };
     $("skillsMoreBtn").onclick = () => loadSkills({ append: true });
@@ -1248,30 +1967,59 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       if (v) runNaturalSearch(v);
       else $("topSearchInput").focus();
     };
-    $("tsKbd").onclick = () => $("topSearchInput").focus();
+    $("resultSearchGo").onclick = () => {
+      const v = $("resultSearchInput").value.trim();
+      if (v) runNaturalSearch(v, { keepFilters: true });
+    };
+    $("resultSearchInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const v = $("resultSearchInput").value.trim();
+        if (v) runNaturalSearch(v, { keepFilters: true });
+      } else if (e.key === "Escape") {
+        $("resultSearchInput").value = state.searchQuery;
+        $("resultSearchInput").blur();
+      }
+    });
+    $("tsKbd")?.addEventListener("click", () => $("topSearchInput").focus());
 
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        $("topSearchInput").focus();
-        $("topSearchInput").select();
+        if (state.searchMode) {
+          $("resultSearchInput").focus();
+          $("resultSearchInput").select();
+        } else {
+          $("topSearchInput").focus();
+          $("topSearchInput").select();
+        }
       }
       if (e.key === "Escape") {
-        if (!$("crawlModalBackdrop").classList.contains("hidden")) closeCrawlModal();
-        else if (!$("skillDrawer").classList.contains("hidden")) closeDrawer();
+        if (reportModal?.handleKeydown(e)) return;
+        if ($("sidebarListWrap")?.classList.contains("mobile-open")) {
+          e.preventDefault();
+          setMobileFiltersOpen(false);
+          $("mobileFilterBtn")?.focus({ preventScroll: true });
+        } else if (!$("navMenuPop").classList.contains("hidden")) {
+          e.preventDefault();
+          setNavMenuOpen(false);
+          $("navToggleBtn")?.focus({ preventScroll: true });
+        } else if (!$("crawlModalBackdrop").classList.contains("hidden")) closeCrawlModal();
+        else if (state.detailId) closeDetailView();
       }
-      if (e.key === "Tab" && !$("skillDrawer").classList.contains("hidden")) {
-        const nodes = [...$("skillDrawer").querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
-        if (!nodes.length) { e.preventDefault(); $("skillDrawer").focus(); return; }
-        const first = nodes[0], last = nodes[nodes.length - 1];
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === $("skillDrawer"))) {
-          e.preventDefault(); last.focus();
-        } else if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault(); first.focus();
-        }
+      if (e.key === "Tab" && reportModal?.isOpen()) {
+        reportModal.handleKeydown(e);
       }
     });
     window.addEventListener("popstate", () => {
+      const nextDetailId = location.pathname.match(/^\/skill\/([A-Za-z0-9_-]{1,80})\/?$/)?.[1] || null;
+      if (nextDetailId) {
+        openSkillDetail(decodeURIComponent(nextDetailId), { pushUrl: false });
+        return;
+      }
+      if (state.detailId) {
+        closeDetailView({ pushUrl: false });
+        return;
+      }
       readUrlState();
       renderSidebar();
       renderActiveFilterBar();
@@ -1312,9 +2060,17 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       } else $("brandHome").click();
     };
 
-    $("drawerBackdrop").onclick = closeDrawer;
+    $("verifiedOnlyToggleBtn").onclick = () => {
+      if (state.detailId) return;
+      state.listVerifiedOnly = !state.listVerifiedOnly;
+      syncVerifiedBtn();
+      if (state.searchMode) {
+        renderSearchResults();
+      } else loadSkills();
+      syncUrl();
+    };
     $("openCrawlBtn").onclick = openCrawlModal;
-    $("sideCrawlBtn").onclick = triggerCrawl;
+    if ($("sideCrawlBtn")) $("sideCrawlBtn").onclick = triggerCrawl;
     $("cmCloseBtn").onclick = closeCrawlModal;
     $("crawlModalBackdrop").onclick = (e) => { if (e.target === $("crawlModalBackdrop")) closeCrawlModal(); };
     $("cmRunBtn").onclick = triggerCrawl;
@@ -1329,14 +2085,45 @@ const skillCardHtml = (skill, idx, isSearch) => renderCardHtml(skill, idx, isSea
       loadSkills();
     };
     $("postsMoreBtn").onclick = () => loadPosts(false);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushTrackEvents(true);
+    });
+    window.addEventListener("pagehide", () => flushTrackEvents(true));
+
+    const isDetailStart = !!state.detailId;
+    if ($("ssrDetail")?.dataset?.ssrMissing === "1" && isDetailStart) {
+      switchView("detail", { skipUrl: true });
+      renderDetailError($("detailPageRoot"), "该 Skill 不存在、已合并到其他主条目或已被下架。", { missing: true });
+      $("ssrDetail")?.remove();
+      try { await refreshBootstrap(); } catch {}
+      return;
+    }
+    $("ssrDetail")?.remove();
 
     try {
-      await refreshBootstrap();
+      if (isDetailStart) {
+        const startId = state.detailId;
+        state.detailId = null;
+        await Promise.all([
+          refreshBootstrap().catch(() => {}),
+          openSkillDetail(startId, { pushUrl: false }),
+        ]);
+        state.detailId = startId;
+        loadSkills().catch(() => {});
+      } else {
+        await refreshBootstrap();
+        renderSidebar();
+        syncSortTabs();
+        switchView(state.view, { skipUrl: false });
+        if (state.searchMode && state.searchQuery) await runNaturalSearch(state.searchQuery, { keepFilters: true });
+        else if (state.view === "skills") await loadSkills();
+      }
+      if (state.detailId) {
+        switchView("detail", { skipUrl: true });
+        if (!$("detailPageRoot").querySelector(".detail-wrap")) await openSkillDetail(state.detailId, { pushUrl: false });
+      }
       renderSidebar();
       syncSortTabs();
-      switchView(state.view);
-      if (state.searchMode && state.searchQuery) await runNaturalSearch(state.searchQuery);
-      else if (state.view === "skills") await loadSkills();
       pollCrawlModal();
       setInterval(() => pollCrawlModal(), 8000);
     } catch (e) {

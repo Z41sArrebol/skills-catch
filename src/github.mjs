@@ -4,9 +4,16 @@ import { getRepoCache, setRepoCache } from "./db.mjs";
 
 let cachedToken = null;
 let lastCodeSearchAt = 0;
+let githubApiCallsTotal = 0;
+let githubRateLimitedTotal = 0;
+
+export function getGithubUsageStats() {
+  return { apiCalls: githubApiCallsTotal, rateLimited: githubRateLimitedTotal };
+}
 
 export function getGithubToken() {
   if (config.githubToken) return config.githubToken;
+  if (!config.allowGitCredential) return "";
   if (cachedToken !== null) return cachedToken;
   try {
     const r = spawnSync("git", ["credential", "fill"], {
@@ -92,7 +99,8 @@ export function extractGithubUrls(text) {
   return [...byRepo.values()];
 }
 
-async function ghFetch(endpoint, raw = false, signal) {
+export async function ghFetch(endpoint, raw = false, signal) {
+  githubApiCallsTotal++;
   const token = getGithubToken();
   const headers = {
     accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json",
@@ -108,6 +116,7 @@ async function ghFetch(endpoint, raw = false, signal) {
     res = await httpRequest(`https://api.github.com${endpoint}`, { proxy: true, headers, timeoutMs: 18000, signal });
   }
   const text = await res.text();
+  if (res.status === 429 || (res.status === 403 && /rate limit/i.test(text.slice(0, 500)))) githubRateLimitedTotal++;
   return { status: res.status, text, headers: res.headers };
 }
 
@@ -217,6 +226,78 @@ export async function fetchSkillMd(repo, branch, filePath, options = {}) {
   const res = await ghFetch(`/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`, true, options.signal);
   if (res.status !== 200) return "";
   return res.text.slice(0, 60000);
+}
+
+export async function fetchRepoBundleExtended(repoFullName, options = {}) {
+  const signal = options.signal;
+  const metaRes = await ghFetch(`/repos/${repoFullName}`, false, signal);
+  if (metaRes.status === 404) return { status: 404, reachable: false };
+  if (metaRes.status !== 200) return { status: metaRes.status, reachable: false, error: `HTTP ${metaRes.status}` };
+  const raw = JSON.parse(metaRes.text);
+  const defaultBranch = raw.default_branch || "main";
+
+  const [branchRes, treeRes, licenseRes] = await Promise.all([
+    ghFetch(`/repos/${repoFullName}/branches/${encodeURIComponent(defaultBranch)}`, false, signal),
+    ghFetch(`/repos/${repoFullName}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`, false, signal),
+    ghFetch(`/repos/${repoFullName}/license`, false, signal),
+  ]);
+  const commitSha = branchRes.status === 200 ? (JSON.parse(branchRes.text)?.commit?.sha || null) : null;
+  const commitDate = branchRes.status === 200 ? (JSON.parse(branchRes.text)?.commit?.commit?.committer?.date || null) : null;
+
+  let treePaths = [];
+  let treeTruncated = false;
+  if (treeRes.status === 200) {
+    const t = JSON.parse(treeRes.text);
+    treePaths = (t.tree || []).filter((x) => x.type === "blob").map((x) => ({ path: x.path, size: x.size || 0 }));
+    treeTruncated = !!t.truncated;
+  }
+  const skillPaths = treePaths.filter((t) => isCandidateSkillPath(t.path)).map((t) => t.path);
+  skillPaths.sort((a, b) => (a === "SKILL.md" ? -1 : b === "SKILL.md" ? 1 : a.localeCompare(b)));
+
+  let licenseSpdx = raw.license?.spdx_id && raw.license.spdx_id !== "NOASSERTION" ? raw.license.spdx_id : "";
+  let licenseUrl = raw.license?.url || null;
+  let licensePath = "";
+  if (!licenseSpdx && licenseRes.status === 200) {
+    try {
+      const lj = JSON.parse(licenseRes.text);
+      licenseSpdx = lj.license?.spdx_id && lj.license.spdx_id !== "NOASSERTION" ? lj.license.spdx_id : (lj.name || "");
+      licensePath = lj.path || "";
+      licenseUrl = lj.html_url || licenseUrl;
+    } catch {}
+  }
+  if (!licensePath) {
+    const cand = treePaths.find((t) => /^(?:LICENSE|LICENCE|COPYING)(?:\.(?:md|txt|rst))?$/i.test(t.path));
+    if (cand) licensePath = cand.path;
+  }
+
+  const meta = {
+    fullName: raw.full_name || repoFullName,
+    description: raw.description || "",
+    stars: raw.stargazers_count || 0,
+    defaultBranch,
+    pushedAt: raw.pushed_at || null,
+    createdAt: raw.created_at || null,
+    language: raw.language || "",
+    archived: !!raw.archived,
+    fork: !!raw.fork,
+    owner: raw.owner?.login || String(repoFullName).split("/")[0],
+    htmlUrl: raw.html_url || `https://github.com/${repoFullName}`,
+    licenseSpdx,
+    licensePath,
+    licenseUrl,
+    commitSha,
+    commitDate,
+    treeTruncated,
+  };
+  return {
+    status: 200, reachable: true, meta, skillPaths, treePaths,
+    fetchFileText: async (filePath) => {
+      if (!filePath) return "";
+      const encoded = filePath.split("/").map(encodeURIComponent).join("/");
+      const r = await ghFetch(`/repos/${repoFullName}/contents/${encoded}?ref=${encodeURIComponent(commitSha || defaultBranch)}`, true, signal);
+      return r.status === 200 ? r.text.slice(0, 120000) : "";
+    },
+  };
 }
 
 export async function searchSkillCode(filenameQuery = "filename:SKILL.md", perPage = 60, options = {}) {

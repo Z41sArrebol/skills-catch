@@ -3,7 +3,9 @@ import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./env.mjs";
-import { consumeDailyQuota, consumeRateLimitBucket, DATA_DIR } from "./db.mjs";
+import db, { consumeDailyQuota, releaseDailyQuota, consumeRateLimitBucket, applyRateLimitBucketDelta, DATA_DIR } from "./db.mjs";
+
+export { consumeDailyQuota, releaseDailyQuota };
 
 const keyDir = DATA_DIR;
 fs.mkdirSync(keyDir, { recursive: true });
@@ -120,9 +122,97 @@ export function hashIpStable(ip) {
   return crypto.createHmac("sha256", saltSecret).update(ip).digest("hex");
 }
 
+export function hashIpMonthly(ip) {
+  const month = new Date().toISOString().slice(0, 7);
+  const hmac = crypto.createHmac("sha256", saltSecret).update(`${month}:monthly:${ip}`).digest("hex");
+  return crypto.createHash("sha256").update(`monthly:${month}:${hmac}`).digest("hex").slice(0, 32);
+}
+
+export function hashIpMonthlyPrev(ip) {
+  const d = new Date();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() - 1);
+  const month = d.toISOString().slice(0, 7);
+  const hmac = crypto.createHmac("sha256", saltSecret).update(`${month}:monthly:${ip}`).digest("hex");
+  return crypto.createHash("sha256").update(`monthly:${month}:${hmac}`).digest("hex").slice(0, 32);
+}
+
+// IPv6 end hosts can rotate arbitrary interface addresses inside one /64 prefix.
+// Bind event tokens and rate-limit buckets to /64 so rotating suffixes inside a
+// single allocation cannot multiply per-IP quotas. IPv4 stays exact so unrelated
+// users behind a shared carrier/NAT /24 do not share one quota bucket.
+export function clientIpGroup(rawIp) {
+  const parsed = parseIpBigInt(rawIp);
+  if (!parsed) return String(rawIp || "0.0.0.0");
+  if (parsed.family === 4) return `v4:${parsed.value.toString(16)}`;
+  return `v6:${(parsed.value >> 64n).toString(16)}::/64`;
+}
+
+const EVENT_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+export function issueEventToken(ip, skillId, scope = "detail") {
+  const exp = Date.now() + EVENT_TOKEN_TTL_MS;
+  const bind = crypto.createHmac("sha256", saltSecret).update(`evbind:${clientIpGroup(ip)}`).digest("hex").slice(0, 24);
+  const body = `${exp}.${bind}.${scope}.${String(skillId || "").slice(0, 80)}`;
+  const sig = crypto.createHmac("sha256", saltSecret).update(`ev:${body}`).digest("base64url");
+  return Buffer.from(`${exp}.${scope}`, "utf8").toString("base64url") + "." + sig;
+}
+
+export function verifyEventToken(token, ip, skillId, scope = "detail") {
+  const parts = String(token || "").split(".");
+  if (parts.length !== 2) return false;
+  let meta = "";
+  try { meta = Buffer.from(parts[0], "base64url").toString("utf8"); } catch { return false; }
+  const [expStr, scopeGot] = meta.split(".");
+  const exp = Number(expStr);
+  if (scopeGot !== scope || !Number.isFinite(exp) || exp < Date.now() || exp > Date.now() + EVENT_TOKEN_TTL_MS + 5000) return false;
+  const bind = crypto.createHmac("sha256", saltSecret).update(`evbind:${clientIpGroup(ip)}`).digest("hex").slice(0, 24);
+  const body = `${exp}.${bind}.${scope}.${String(skillId || "").slice(0, 80)}`;
+  const expectedSig = crypto.createHmac("sha256", saltSecret).update(`ev:${body}`).digest("base64url");
+  const a = Buffer.from(parts[1]), b = Buffer.from(expectedSig);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// In-memory fast path avoids SQLite writes for normal browsing and blocks rotating-IP
+// floods before they can create unbounded rate_limit_buckets rows. Buckets are still
+// synced to SQLite during bursts so limits survive process restarts.
+const memBuckets = new Map();
+const MEM_BUCKETS_MAX = 50000;
+
 export function rateLimit(ip, scope, { capacity, refillPerSec }) {
-  const ipHash = crypto.createHmac("sha256", saltSecret).update(String(ip)).digest("hex").slice(0, 32);
-  return consumeRateLimitBucket(`${scope}:${ipHash}`, capacity, refillPerSec);
+  const key = `${scope}:${crypto.createHmac("sha256", saltSecret).update(clientIpGroup(ip)).digest("hex").slice(0, 32)}`;
+  const now = Date.now();
+  let entry = memBuckets.get(key);
+  if (!entry) {
+    if (memBuckets.size >= MEM_BUCKETS_MAX) {
+      let toDrop = Math.floor(MEM_BUCKETS_MAX / 4);
+      for (const [k, v] of memBuckets) {
+        if (v.unsynced > 0) continue;
+        memBuckets.delete(k);
+        if (--toDrop <= 0) break;
+      }
+    }
+    const first = consumeRateLimitBucket(key, capacity, refillPerSec, now);
+    entry = { tokens: first.ok ? first.remaining : 0, updatedAt: now, unsynced: 0, lastSync: now };
+    memBuckets.set(key, entry);
+    if (!first.ok) return first;
+    return { ok: true, remaining: first.remaining };
+  }
+  entry.tokens = Math.min(capacity, entry.tokens + ((now - entry.updatedAt) / 1000) * refillPerSec);
+  entry.updatedAt = now;
+  if (entry.tokens < 1) {
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((1 - entry.tokens) / refillPerSec)) };
+  }
+  entry.tokens -= 1;
+  entry.unsynced += 1;
+  if (entry.tokens < capacity * 0.5 || entry.unsynced >= 16 || now - entry.lastSync > 60_000) {
+    const delta = entry.unsynced;
+    entry.unsynced = 0;
+    entry.lastSync = now;
+    const res = applyRateLimitBucketDelta(key, delta, capacity, refillPerSec, now);
+    if (res) entry.tokens = Math.min(entry.tokens, res.remaining);
+  }
+  return { ok: true, remaining: Math.floor(entry.tokens) };
 }
 
 export function checkDailySearchQuota(ipHash) {
@@ -147,15 +237,68 @@ function parseHostPort(rawHost, defaultProto = "http:") {
 export function isAllowedHostHeader(req) {
   const parsed = parseHostPort(req.headers.host);
   if (!parsed) return false;
-  if (parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1") return true;
-  const extra = String(process.env.ALLOWED_HOSTS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const allowed = allowedCanonicalHosts();
+  // Always allow direct loopback probes (local uptime monitors / health checks);
+  // canonical URLs and sitemap still use PUBLIC_ORIGIN exclusively.
+  if (parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1") {
+    return true;
+  }
+  if (config.publicOrigin) {
+    return allowed.has(`${parsed.hostname}:${parsed.port}`);
+  }
   const bindHost = String(config.host || "127.0.0.1").toLowerCase();
-  return parsed.hostname === bindHost || extra.includes(parsed.hostname);
+  return parsed.hostname === bindHost || allowed.has(parsed.hostname) || allowed.has(`${parsed.hostname}:${parsed.port}`);
+}
+
+function allowedCanonicalHosts() {
+  const set = new Set();
+  if (config.publicOrigin) {
+    try {
+      const u = new URL(config.publicOrigin);
+      set.add(u.hostname.toLowerCase());
+      set.add(`${u.hostname.toLowerCase()}:${u.port || (u.protocol === "https:" ? "443" : "80")}`);
+    } catch {}
+  }
+  for (const s of String(process.env.ALLOWED_HOSTS || "").split(",")) {
+    const v = s.trim().toLowerCase();
+    if (!v) continue;
+    set.add(v);
+    if (!v.includes(":")) set.add(`${v}:443`);
+  }
+  return set;
+}
+
+export function resolveRequestProtocol(req) {
+  if (config.publicOrigin) {
+    try { return new URL(config.publicOrigin).protocol; } catch {}
+  }
+  const remote = String(req.socket?.remoteAddress || "").replace(/^::ffff:/i, "");
+  if (isTrustedProxyIp(remote)) {
+    const fwd = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+    if (fwd === "https" || fwd === "http") return `${fwd}:`;
+  }
+  return "http:";
+}
+
+export function resolvePublicOrigin(req) {
+  if (config.publicOrigin) return config.publicOrigin;
+  const host = String(req.headers.host || `127.0.0.1:${config.port}`).replace(/[^A-Za-z0-9.:[\]-]/g, "");
+  return `${resolveRequestProtocol(req)}//${host}`;
 }
 
 export function isSameOrigin(req) {
-  const target = parseHostPort(req.headers.host);
+  const proto = resolveRequestProtocol(req);
+  const target = parseHostPort(req.headers.host, proto);
   if (!target) return false;
+  if (config.publicOrigin) {
+    try {
+      const pub = new URL(config.publicOrigin);
+      if (target.hostname !== pub.hostname.toLowerCase() || target.port !== (pub.port || (pub.protocol === "https:" ? "443" : "80"))) {
+        const isLoopbackTarget = isLoopback(target.hostname) && !config.isProduction;
+        if (!isLoopbackTarget) return false;
+      }
+    } catch {}
+  }
   for (const h of [req.headers.origin, req.headers.referer]) {
     if (!h) continue;
     try {
@@ -179,7 +322,14 @@ export function isAuthorizedAdmin(req, ip) {
     const b = Buffer.from(config.adminToken);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
-  return config.allowLocalAdmin && isLoopback(ip);
+  // Without ADMIN_TOKEN, local admin is only for direct loopback connections in
+  // non-production with no proxy configuration and no forwarding headers at all.
+  if (!config.allowLocalAdmin || config.trustProxy) return false;
+  const remote = String(req.socket?.remoteAddress || "");
+  const proxyHeaders = ["x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host", "x-forwarded-proto"];
+  const hasProxyHeader = proxyHeaders.some((h) => req.headers[h] !== undefined);
+  const directLoopback = isLoopback(remote) && !hasProxyHeader;
+  return config.allowLocalAdmin && directLoopback && isLoopback(ip);
 }
 
 export function cleanUntrustedText(value, maxLen = 200) {

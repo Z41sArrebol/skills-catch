@@ -1,7 +1,17 @@
 import "./schema.mjs";
 import { db, inTransaction } from "./connection.mjs";
 import { computeQualityScore, computeTrustScore, computeSocialScore, computeMaintainScore } from "../scoring.mjs";
-import { extractCapabilities, redactPersonalInfo, redactDeep, CAPABILITIES_VERSION } from "../capabilities.mjs";
+import { extractCapabilities, extractReferencedAssets, redactPersonalInfo, redactDeep, CAPABILITIES_VERSION } from "../capabilities.mjs";
+import {
+  computeVerificationState, buildFieldEvidence, extractIoExample,
+  buildCanonicalInstallCmd, extractOriginalInstallCommand, VERIFICATION_STATES,
+} from "../trust-model.mjs";
+import { summarizeRiskScan, normalizeStoredRiskScan, RISK_LEVEL_META, RISK_SCAN_VERSION } from "../risk-scan.mjs";
+import { tweetCreatedAt } from "../crawlers/common.mjs";
+
+function safeJson(str, fallback) {
+  try { return JSON.parse(str || "") ?? fallback; } catch { return fallback; }
+}
 
 export function safeParseArr(v) {
   if (Array.isArray(v)) return v;
@@ -31,31 +41,58 @@ export function bumpIndexEpoch() {
   `).run();
 }
 
-export function upsertPost(p) {
+export function bumpHistoryEpoch() {
   db.prepare(`
-    INSERT INTO posts (id, platform, title, url, author, content, score, created_at, fetched_at, processed)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO meta_kv (key, value) VALUES ('history_epoch', '1')
+    ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+  `).run();
+}
+
+export function upsertPost(p) {
+  const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
+  db.prepare(`
+    INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
       content = excluded.content,
       score = excluded.score,
+      stars = COALESCE(excluded.stars, posts.stars),
+      likes = COALESCE(excluded.likes, posts.likes),
+      comments = COALESCE(excluded.comments, posts.comments),
+      created_at = COALESCE(excluded.created_at, posts.created_at),
       fetched_at = excluded.fetched_at
-  `).run(p.id, p.platform, p.title || "", p.url, p.author || "", (p.content || "").slice(0, 30000), p.score || 0, p.created_at || null, new Date().toISOString());
+  `).run(
+    p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
+    String(p.content || "").slice(0, 4000), p.score || 0,
+    p.stars ?? null, p.likes ?? null, p.comments ?? null,
+    createdAt, new Date().toISOString(),
+  );
 }
 
 export function upsertPostToTable(table, runId, p) {
   const now = new Date().toISOString();
+  const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
   db.prepare(`
-    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, created_at, fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(run_id, id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
       content = excluded.content,
       score = excluded.score,
+      stars = COALESCE(excluded.stars, ${table}.stars),
+      likes = COALESCE(excluded.likes, ${table}.likes),
+      comments = COALESCE(excluded.comments, ${table}.comments),
+      created_at = COALESCE(excluded.created_at, ${table}.created_at),
       fetched_at = excluded.fetched_at
-  `).run(runId, p.id, p.platform, p.title || "", p.url, p.author || "", (p.content || "").slice(0, 30000), p.score || 0, p.created_at || null, now);
+  `).run(
+    runId, p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
+    String(p.content || "").slice(0, 4000), p.score || 0,
+    p.stars ?? null, p.likes ?? null, p.comments ?? null,
+    createdAt, now,
+  );
 }
 
 export function getUnprocessedPosts(limit = 500) {
@@ -97,17 +134,90 @@ export function upsertSkill(s) {
   upsertSkillRow("skills", s);
 }
 
+export function computeInitialTrustFields(s, caps) {
+  const skillMd = s.skill_md || "";
+  const repo = String(s.repo || "").toLowerCase();
+  const installCmd = s.install_cmd || extractOriginalInstallCommand(skillMd, repo)?.cmd || buildCanonicalInstallCmd(repo, s.path, skillMd);
+  const riskObj = normalizeStoredRiskScan(s.risk_json ? safeJson(s.risk_json, null) : null);
+  const risk = riskObj?.v === RISK_SCAN_VERSION
+    ? riskObj
+    : summarizeRiskScan({
+        skillMd,
+        skillPath: s.path || "SKILL.md",
+        externalPackages: caps?.externalPackages || extractReferencedAssets(skillMd).externalPackages,
+        repoReachable: s.availability !== "repo_missing" && s.availability !== "deleted",
+      });
+  const rowForState = {
+    ...s, repo, install_cmd: installCmd,
+    deps: Array.isArray(s.deps) ? JSON.stringify(s.deps) : (s.deps || "[]"),
+    tags: Array.isArray(s.tags) ? JSON.stringify(s.tags) : (s.tags || "[]"),
+    clients: Array.isArray(s.clients) ? JSON.stringify(s.clients) : (s.clients || "[]"),
+  };
+  const stateInfo = computeVerificationState(rowForState, { openCounts: s.open_counts || { invalid: 0, risk: 0 } });
+  return {
+    install_cmd: installCmd,
+    install_origin: s.install_origin || stateInfo.installOrigin,
+    verification_state: s.verification_state && s.verification_state !== "discovered" ? s.verification_state : stateInfo.state,
+    risk_level: risk.level,
+    risk_json: JSON.stringify(risk),
+    field_evidence_json: s.field_evidence_json || JSON.stringify(buildFieldEvidence({ ...s, skill_md: skillMd })),
+    io_example_json: s.io_example_json || JSON.stringify(extractIoExample({ ...s, skill_md: skillMd, name: s.name || "" }, caps)),
+  };
+}
+
+export function backfillInitialTrustFields({ forceRisk = false } = {}) {
+  const rows = forceRisk
+    ? db.prepare("SELECT * FROM skills").all()
+    : db.prepare("SELECT * FROM skills WHERE risk_json = '' OR CAST(COALESCE(json_extract(risk_json, '$.v'), 0) AS INTEGER) != ? OR io_example_json = '' OR field_evidence_json = '' OR verification_state = '' OR verification_state = 'discovered' OR install_origin = ''").all(RISK_SCAN_VERSION);
+  const upd = db.prepare(`
+    UPDATE skills SET
+      risk_level = @risk_level, risk_json = @risk_json,
+      verification_state = @verification_state, install_origin = @install_origin,
+      field_evidence_json = @field_evidence_json, io_example_json = @io_example_json
+    WHERE id = @id
+  `);
+  let updated = 0;
+  inTransaction(() => {
+    for (const row of rows) {
+      let caps = null;
+      try { caps = row.capabilities_json ? JSON.parse(row.capabilities_json) : null; } catch {}
+      const rawRisk = safeJson(row.risk_json, null);
+      const needsRisk = forceRisk || !rawRisk || rawRisk.v !== RISK_SCAN_VERSION || row.risk_level === "unaudited";
+      const needsOther = !row.verification_state || row.verification_state === "discovered" || !row.risk_json || !row.io_example_json;
+      if (!needsRisk && !needsOther) continue;
+      const trust = computeInitialTrustFields({ ...row, risk_json: needsRisk ? "" : row.risk_json, verification_state: "" }, caps || {});
+      upd.run({
+        id: row.id,
+        risk_level: trust.risk_level,
+        risk_json: trust.risk_json,
+        verification_state: trust.verification_state,
+        install_origin: trust.install_origin,
+        field_evidence_json: row.field_evidence_json || trust.field_evidence_json,
+        io_example_json: row.io_example_json || trust.io_example_json,
+      });
+      updated++;
+    }
+  });
+  if (updated) {
+    bumpDataEpoch();
+    invalidateSkillCaches();
+  }
+  return { updated };
+}
+
 export function upsertSkillRow(table, s) {
   const now = new Date().toISOString();
   const toArr = (v) => Array.isArray(v) ? v : safeParseArr(v);
   const caps = s.capabilities_json || JSON.stringify(extractCapabilities(s.skill_md, toArr(s.deps), s.security));
+  const parsedCaps = safeJson(caps, {});
   const mdQuality = s.md_quality || computeQualityScore({ ...s, tags: JSON.stringify(toArr(s.tags)), needs: JSON.stringify(toArr(s.needs)), deps: JSON.stringify(toArr(s.deps)), skill_md: s.skill_md || "" });
   const availability = s.availability || "active";
   const lastVerifiedAt = s.last_verified_at || now;
   const targetTable = table === "skills_stage" ? "skills_stage" : "skills";
+  const trust = computeInitialTrustFields(s, parsedCaps);
   db.prepare(`
-    INSERT INTO ${targetTable} (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, duplicate_of, updated_at, capabilities_json, md_quality, availability, last_verified_at${table === "skills_stage" ? ", run_id" : ""})
-    VALUES (@id, @repo, @path, @name, @summary, @category, @tags, @needs, @install_cmd, @clients, @deps, @security, @runtime, @skill_md, @stars, @repo_desc, @pushed_at, @discovery, @duplicate_of, @updated_at, @capabilities_json, @md_quality, @availability, @last_verified_at${table === "skills_stage" ? ", @run_id" : ""})
+    INSERT INTO ${targetTable} (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, duplicate_of, updated_at, capabilities_json, md_quality, availability, last_verified_at, verification_state, repo_verified_at, install_verified_at, install_last_status, install_last_message, install_verify_json, install_origin, risk_level, risk_json, field_evidence_json, io_example_json, author_name, license_spdx, license_url, commit_sha, repo_fork, repo_archived, claim_status, takedown_status${table === "skills_stage" ? ", run_id" : ""})
+    VALUES (@id, @repo, @path, @name, @summary, @category, @tags, @needs, @install_cmd, @clients, @deps, @security, @runtime, @skill_md, @stars, @repo_desc, @pushed_at, @discovery, @duplicate_of, @updated_at, @capabilities_json, @md_quality, @availability, @last_verified_at, @verification_state, @repo_verified_at, @install_verified_at, @install_last_status, @install_last_message, @install_verify_json, @install_origin, @risk_level, @risk_json, @field_evidence_json, @io_example_json, @author_name, @license_spdx, @license_url, @commit_sha, @repo_fork, @repo_archived, @claim_status, @takedown_status${table === "skills_stage" ? ", @run_id" : ""})
     ON CONFLICT(${table === "skills_stage" ? "run_id, id" : "id"}) DO UPDATE SET
       summary = excluded.summary, category = excluded.category, tags = excluded.tags, needs = excluded.needs,
       install_cmd = excluded.install_cmd, clients = excluded.clients, deps = excluded.deps,
@@ -115,7 +225,20 @@ export function upsertSkillRow(table, s) {
       stars = excluded.stars, repo_desc = excluded.repo_desc, pushed_at = excluded.pushed_at,
       duplicate_of = excluded.duplicate_of, updated_at = excluded.updated_at,
       capabilities_json = excluded.capabilities_json, md_quality = excluded.md_quality,
-      availability = excluded.availability, last_verified_at = excluded.last_verified_at
+      availability = excluded.availability, last_verified_at = excluded.last_verified_at,
+      verification_state = excluded.verification_state,
+      install_origin = excluded.install_origin,
+      risk_level = CASE WHEN COALESCE(json_extract(${targetTable}.risk_json, '$.scriptScan.repoFilesScanned'), 0) > 0 AND COALESCE(json_extract(excluded.risk_json, '$.scriptScan.repoFilesScanned'), 0) = 0 THEN ${targetTable}.risk_level ELSE excluded.risk_level END,
+      risk_json = CASE WHEN COALESCE(json_extract(${targetTable}.risk_json, '$.scriptScan.repoFilesScanned'), 0) > 0 AND COALESCE(json_extract(excluded.risk_json, '$.scriptScan.repoFilesScanned'), 0) = 0 THEN ${targetTable}.risk_json WHEN excluded.risk_json != '' THEN excluded.risk_json ELSE ${targetTable}.risk_json END,
+      field_evidence_json = CASE WHEN excluded.field_evidence_json != '' THEN excluded.field_evidence_json ELSE ${targetTable}.field_evidence_json END,
+      io_example_json = CASE WHEN excluded.io_example_json != '' THEN excluded.io_example_json ELSE ${targetTable}.io_example_json END,
+      author_name = CASE WHEN excluded.author_name != '' THEN excluded.author_name ELSE ${targetTable}.author_name END,
+      license_spdx = CASE WHEN excluded.license_spdx != '' THEN excluded.license_spdx ELSE ${targetTable}.license_spdx END,
+      license_url = CASE WHEN excluded.license_url != '' THEN excluded.license_url ELSE ${targetTable}.license_url END,
+      commit_sha = CASE WHEN excluded.commit_sha != '' THEN excluded.commit_sha ELSE ${targetTable}.commit_sha END,
+      repo_verified_at = COALESCE(${targetTable}.repo_verified_at, excluded.repo_verified_at),
+      install_verified_at = COALESCE(${targetTable}.install_verified_at, excluded.install_verified_at),
+      install_verify_json = CASE WHEN ${targetTable}.install_verify_json != '' THEN ${targetTable}.install_verify_json ELSE excluded.install_verify_json END
   `).run({
     ...(table === "skills_stage" ? { run_id: s.run_id || 0 } : {}),
     id: s.id, repo: String(s.repo || "").toLowerCase(), path: s.path, name: s.name || "",
@@ -133,6 +256,25 @@ export function upsertSkillRow(table, s) {
     md_quality: mdQuality,
     availability,
     last_verified_at: lastVerifiedAt,
+    verification_state: trust.verification_state,
+    repo_verified_at: s.repo_verified_at || null,
+    install_verified_at: s.install_verified_at || null,
+    install_last_status: s.install_last_status || "",
+    install_last_message: s.install_last_message || "",
+    install_verify_json: s.install_verify_json || "",
+    install_origin: trust.install_origin || "",
+    risk_level: trust.risk_level,
+    risk_json: trust.risk_json,
+    field_evidence_json: trust.field_evidence_json,
+    io_example_json: trust.io_example_json,
+    author_name: s.author_name || "",
+    license_spdx: s.license_spdx || "",
+    license_url: s.license_url || "",
+    commit_sha: s.commit_sha || "",
+    repo_fork: s.repo_fork ? 1 : 0,
+    repo_archived: s.repo_archived ? 1 : 0,
+    claim_status: s.claim_status || "unclaimed",
+    takedown_status: s.takedown_status || "none",
   });
   if (table !== "skills_stage") {
     bumpDataEpoch();
@@ -182,17 +324,29 @@ export function getVotesMap() {
 }
 
 export function toggleVote(skillId, kind, ipHash) {
-  const exists = db.prepare("SELECT 1 AS x FROM vote_records WHERE ip_hash = ? AND skill_id = ? AND kind = ?").get(ipHash, skillId, kind);
+  const hashes = (Array.isArray(ipHash) ? ipHash : [ipHash]).filter(Boolean);
+  const placeholders = hashes.map(() => "?").join(",");
+  const exists = hashes.length
+    ? db.prepare("SELECT 1 AS x FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ? LIMIT 1").get(...hashes, skillId, kind)
+    : null;
   const delta = exists ? -1 : 1;
-  if (exists) db.prepare("DELETE FROM vote_records WHERE ip_hash = ? AND skill_id = ? AND kind = ?").run(ipHash, skillId, kind);
-  else db.prepare("INSERT INTO vote_records (ip_hash, skill_id, kind, created_at) VALUES (?, ?, ?, ?)").run(ipHash, skillId, kind, new Date().toISOString());
+  const now = new Date().toISOString();
+  if (exists) {
+    db.prepare("DELETE FROM vote_records WHERE ip_hash IN (" + placeholders + ") AND skill_id = ? AND kind = ?").run(...hashes, skillId, kind);
+  } else if (hashes.length) {
+    db.prepare("INSERT OR IGNORE INTO vote_records (ip_hash, skill_id, kind, created_at) VALUES (?, ?, ?, ?)").run(hashes[0], skillId, kind, now);
+  }
   const count = addVote(skillId, kind, delta);
+  bumpIndexEpoch();
   return { active: !exists, count };
 }
 
 export function getUserVotes(ipHash) {
   const map = {};
-  for (const r of db.prepare("SELECT skill_id, kind FROM vote_records WHERE ip_hash = ?").all(ipHash)) {
+  const hashes = (Array.isArray(ipHash) ? ipHash : [ipHash]).filter(Boolean);
+  if (!hashes.length) return map;
+  const rows = db.prepare("SELECT skill_id, kind FROM vote_records WHERE ip_hash IN (" + hashes.map(() => "?").join(",") + ")").all(...hashes);
+  for (const r of rows) {
     map[r.skill_id] = map[r.skill_id] || { up: 0, save: 0 };
     map[r.skill_id][r.kind] = 1;
   }
@@ -232,31 +386,129 @@ export function invalidateSkillCaches() {
   listCache = { key: "", at: 0, payload: null };
 }
 
-const SKILL_LIST_COLUMNS = "id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, stars, repo_desc, pushed_at, discovery, updated_at, capabilities_json, md_quality, availability, last_verified_at";
+const SKILL_LIST_COLUMNS = "id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, updated_at, capabilities_json, md_quality, availability, last_verified_at, verification_state, repo_verified_at, install_verified_at, install_last_status, install_last_message, install_origin, risk_level, risk_json, license_spdx, repo_archived, takedown_status, claim_status";
+
+export function getOpenReportCountsMap() {
+  const map = new Map();
+  for (const r of db.prepare("SELECT skill_id, kind, COUNT(*) + 2 * SUM(CASE WHEN status = 'triaged' THEN 1 ELSE 0 END) AS c FROM skill_reports WHERE status IN ('open', 'triaged') GROUP BY skill_id, kind").all()) {
+    if (!map.has(r.skill_id)) map.set(r.skill_id, { invalid: 0, risk: 0 });
+    const entry = map.get(r.skill_id);
+    if (r.kind === "broken") entry.invalid += r.c;
+    if (r.kind === "risk") entry.risk += r.c;
+  }
+  return map;
+}
+
+export function getOpenReportCountsForSkill(skillId) {
+  const out = { invalid: 0, risk: 0 };
+  for (const r of db.prepare("SELECT kind, COUNT(*) + 2 * SUM(CASE WHEN status = 'triaged' THEN 1 ELSE 0 END) AS c FROM skill_reports WHERE skill_id = ? AND status IN ('open', 'triaged') GROUP BY kind").all(skillId)) {
+    if (r.kind === "broken") out.invalid = r.c;
+    if (r.kind === "risk") out.risk = r.c;
+  }
+  return out;
+}
+
+export function refreshSkillVerificationState(id, { persist = true } = {}) {
+  const row = db.prepare("SELECT * FROM skills WHERE id = ?").get(id);
+  if (!row) return null;
+  const openCounts = persist ? getOpenReportCountsForSkill(id) : (getOpenReportCountsMap().get(id) || { invalid: 0, risk: 0 });
+  const info = computeVerificationState(row, { openCounts });
+  if (persist && (row.verification_state !== info.state || row.install_origin !== info.installOrigin)) {
+    db.prepare("UPDATE skills SET verification_state = ?, install_origin = ? WHERE id = ?").run(info.state, info.installOrigin, id);
+    // Only bump the search index epoch when search-visible trust flags change.
+    const affectsSearch = row.verification_state !== info.state;
+    bumpDataEpoch();
+    if (affectsSearch) bumpIndexEpoch();
+    invalidateSkillCaches();
+  }
+  return info;
+}
+
+export function refreshAllVerificationStates() {
+  const openMap = getOpenReportCountsMap();
+  const rows = db.prepare("SELECT * FROM skills").all();
+  const upd = db.prepare("UPDATE skills SET verification_state = ?, install_origin = ? WHERE id = ?");
+  let changed = 0;
+  inTransaction(() => {
+    for (const r of rows) {
+      const info = computeVerificationState(r, { openCounts: openMap.get(r.id) || { invalid: 0, risk: 0 } });
+      if (info.state !== r.verification_state || info.installOrigin !== r.install_origin) {
+        upd.run(info.state, info.installOrigin, r.id);
+        changed++;
+      }
+    }
+  });
+  if (changed) {
+    bumpDataEpoch();
+    bumpIndexEpoch();
+    invalidateSkillCaches();
+  }
+  return { checked: rows.length, changed };
+}
+
+export function recordAdminAudit({ requestId = "", actor = "", action = "", target = "", detail = {}, ipHash = "", result = "ok" }) {
+  const safeDetail = JSON.parse(JSON.stringify(detail || {}, (k, v) => {
+    if (/key|token|secret|authorization|password/i.test(k)) return "[redacted]";
+    return typeof v === "string" ? v.slice(0, 500) : v;
+  }));
+  const info = db.prepare(`
+    INSERT INTO admin_audit (request_id, actor, action, target, detail_json, ip_hash, result, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    String(requestId).slice(0, 64), String(actor).slice(0, 32), String(action).slice(0, 64),
+    String(target).slice(0, 120), JSON.stringify(safeDetail).slice(0, 2000),
+    String(ipHash).slice(0, 64), String(result).slice(0, 32), new Date().toISOString(),
+  );
+  return Number(info.lastInsertRowid);
+}
+
+export function lightTrustFields(row, openCounts) {
+  const v = computeVerificationState(row, openCounts ? { openCounts } : {});
+  const rMeta = RISK_LEVEL_META[row.risk_level] || RISK_LEVEL_META.unaudited;
+  return {
+    verification: { state: v.state, label: v.label, short: v.short, tone: v.tone, desc: v.desc },
+    installVerified: v.state === "install_verified",
+    installChecked: v.installChecked?.ok || false,
+    installOrigin: v.installOrigin,
+    installOriginLabel: v.installOriginLabel,
+    riskLevel: row.risk_level || "unaudited",
+    riskLabel: rMeta.label,
+    riskTone: rMeta.tone,
+    license: row.license_spdx || "",
+  };
+}
 
 export function querySkillList(params = {}) {
   const category = String(params.category || "");
   const platform = String(params.platform || "");
   const runtime = String(params.runtime || "");
   const discovery = String(params.discovery || "");
+  const verification = String(params.verification || "");
+  const risk = String(params.risk || "");
   const sort = String(params.sort || "hot");
   const q = String(params.q || "").trim().toLowerCase().slice(0, 80);
   const minStars = Math.max(0, parseInt(params.minStars || "0", 10) || 0);
-  const offset = Math.max(0, parseInt(params.offset || "0", 10) || 0);
+  const maxOffset = Math.max(500, Number(process.env.SEARCH_MAX_OFFSET || 5000));
+  const offset = Math.min(maxOffset, Math.max(0, parseInt(params.offset || "0", 10) || 0));
   const limit = Math.min(60, Math.max(1, parseInt(params.limit || "30", 10) || 30));
 
-  const cacheKey = JSON.stringify({ category, platform, runtime, discovery, sort, q, minStars, offset, limit, epoch: getDataEpoch() });
+  const cacheKey = JSON.stringify({ category, platform, runtime, discovery, verification, risk, sort, q, minStars, offset, limit, epoch: getDataEpoch() });
   if (listCache.key === cacheKey && Date.now() - listCache.at < 15_000) {
     return { ...listCache.payload, fromCache: true };
   }
 
   const social = getSkillSocialMetrics();
   const votes = getVotesMap();
-  const sqlConds = ["s.duplicate_of IS NULL", "s.availability != 'deleted'"];
+  const sqlConds = ["s.duplicate_of IS NULL", "s.availability NOT IN ('deleted', 'repo_missing')", "s.takedown_status != 'removed'"];
   const sqlArgs = [];
   if (category) { sqlConds.push("s.category = ?"); sqlArgs.push(category); }
   if (runtime) { sqlConds.push("s.runtime = ?"); sqlArgs.push(runtime); }
   if (discovery) { sqlConds.push("s.discovery = ?"); sqlArgs.push(discovery); }
+  if (risk && RISK_LEVEL_META[risk]) { sqlConds.push("s.risk_level = ?"); sqlArgs.push(risk); }
+  if (verification === "install_verified") sqlConds.push("s.install_verified_at IS NOT NULL AND s.install_last_status != 'failed'");
+  else if (verification === "install_checked") sqlConds.push("s.verification_state = 'install_checked'");
+  else if (verification === "verified_only") sqlConds.push("s.verification_state NOT IN ('needs_review', 'stale', 'deleted', 'discovered')");
+  else if (verification === "needs_review") sqlConds.push("s.verification_state IN ('needs_review', 'stale')");
   if (minStars) { sqlConds.push("s.stars >= ?"); sqlArgs.push(minStars); }
   if (platform) {
     sqlConds.push("EXISTS (SELECT 1 FROM mentions m JOIN posts p ON p.id = m.post_id WHERE m.skill_id = s.id AND p.platform = ?)");
@@ -273,10 +525,11 @@ export function querySkillList(params = {}) {
   const whereSql = sqlConds.join(" AND ");
   const total = db.prepare(`SELECT COUNT(*) AS c FROM skills s WHERE ${whereSql}`).get(...sqlArgs).c;
 
-  const needsComputedSort = sort === "hot" || sort === "mentions" || sort === "top";
-  const sqlOrder = sort === "stars"
+  const needsComputedSort = sort === "hot" || sort === "mentions" || sort === "top" || sort === "verified";
+  const riskTierSql = "CASE WHEN s.risk_level = 'high' OR s.verification_state IN ('needs_review', 'deleted') THEN 1 ELSE 0 END";
+  const sqlOrder = `${riskTierSql} ASC, ` + (sort === "stars"
     ? "s.stars DESC, s.id"
-    : (sort === "recent" ? "COALESCE(s.pushed_at, '') DESC, s.id" : "s.stars DESC, s.id");
+    : (sort === "recent" ? "COALESCE(s.pushed_at, '') DESC, s.id" : "s.stars DESC, s.id"));
   const poolLimit = needsComputedSort ? Math.min(2000, Math.max(800, offset + limit * 4)) : Math.min(2000, offset + limit + 80);
   const rows = db.prepare(`
     SELECT ${SKILL_LIST_COLUMNS} FROM skills s
@@ -306,11 +559,14 @@ export function querySkillList(params = {}) {
   });
 
   const voteUp = (s) => s.votes?.up || 0;
-  if (sort === "stars") items.sort((a, b) => b.stars - a.stars || b.mentionsCount - a.mentionsCount);
+  if (sort === "verified") items.sort((a, b) => (b.installVerified ? 1 : 0) - (a.installVerified ? 1 : 0) || b.baseScore - a.baseScore || b.stars - a.stars);
+  else if (sort === "stars") items.sort((a, b) => b.stars - a.stars || b.mentionsCount - a.mentionsCount);
   else if (sort === "mentions") items.sort((a, b) => b.mentionsCount - a.mentionsCount || voteUp(b) - voteUp(a) || b.stars - a.stars);
   else if (sort === "recent") items.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
   else if (sort === "top") items.sort((a, b) => voteUp(b) - voteUp(a) || b.stars - a.stars);
   else items.sort((a, b) => b.baseScore - a.baseScore || b.mentionsCount - a.mentionsCount || b.stars - a.stars);
+  const trustTierOf = (s) => (s.riskLevel === "high" || ["needs_review", "deleted"].includes(s.verification?.state) ? 1 : 0);
+  items.sort((a, b) => trustTierOf(a) - trustTierOf(b));
   if (sort === "hot") {
     const out = [], deferred = [], counts = new Map();
     for (const item of items) {
@@ -332,7 +588,7 @@ export function querySkillList(params = {}) {
 }
 
 export function listSkillsForSearch() {
-  return db.prepare("SELECT * FROM skills WHERE duplicate_of IS NULL AND availability != 'deleted'").all();
+  return db.prepare("SELECT * FROM skills WHERE duplicate_of IS NULL AND availability NOT IN ('deleted', 'repo_missing') AND (takedown_status IS NULL OR takedown_status != 'removed')").all();
 }
 
 function rebuildSkillSocialMetrics() {
@@ -426,6 +682,7 @@ export function rowToSkill(row, extra = {}) {
     updatedAt: row.updated_at,
     availability: row.availability || "active",
     lastVerifiedAt: row.last_verified_at || null,
+    ...(row.skill_md || row.verification_state ? lightTrustFields(row) : {}),
     capabilities: parseCapabilitiesField(row),
     githubUrl: `https://github.com/${row.repo}${row.path !== "SKILL.md" ? "/tree/HEAD/" + row.path.replace(/\/SKILL\.md$/i, "") : ""}`,
     ...extra,

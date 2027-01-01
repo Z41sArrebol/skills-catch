@@ -7,17 +7,19 @@ import { SCHEMA_VERSION } from "./db/schema.mjs";
 export { db, DATA_DIR, inTransaction, SCHEMA_VERSION };
 
 export {
-  bumpDataEpoch, getDataEpoch, getIndexEpoch, bumpIndexEpoch,
+  bumpDataEpoch, getDataEpoch, getIndexEpoch, bumpIndexEpoch, bumpHistoryEpoch,
   upsertPost, getUnprocessedPosts, getAllPosts, markPostsProcessed,
   getRepoCache, setRepoCache, getSkillByRepoPath, getSkillById, upsertSkill,
   updateDuplicateOf, linkMention, getMentionsForSkill,
   addVote, getVotesMap, toggleVote, getUserVotes,
   getStats, getSkillSocialMetrics, invalidateSkillCaches, querySkillList, listSkillsForSearch,
   getCachedSearch, setCachedSearch, loadSkillIndexCache, saveSkillIndexCache, rowToSkill,
+  computeInitialTrustFields, backfillInitialTrustFields, getOpenReportCountsMap, getOpenReportCountsForSkill,
+  refreshSkillVerificationState, refreshAllVerificationStates, recordAdminAudit, lightTrustFields,
 } from "./db/skills.mjs";
 
 export {
-  consumeLlmBudget, consumeDailyQuota, consumeRateLimitBucket,
+  consumeLlmBudget, reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, consumeDailyQuota, releaseDailyQuota, consumeRateLimitBucket, applyRateLimitBucketDelta,
   markStaleReceipts, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput,
 } from "./db/receipts.mjs";
 
@@ -36,7 +38,7 @@ export {
 
 export {
   reconcileRuns, recordSourceResult, getSourceHealth, markSkillAvailability, markSkillsMissingPaths,
-  pruneOldData, createRun, appendRunLog, getActiveExternalRun, finishRun, getLastRun,
+  pruneOldData, createRun, appendRunLog, getActiveExternalRun, finishRun, getLastRun, backfillSourceHealthFromHistory,
 } from "./db/ops.mjs";
 
 export default db;

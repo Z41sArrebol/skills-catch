@@ -214,11 +214,17 @@ export function getTaskBacklogStats(now = Date.now()) {
 export function getLlmBudgetSnapshot(searchLimit, crawlLimit) {
   const day = new Date().toISOString().slice(0, 10);
   const read = (lane) => db.prepare("SELECT COALESCE(calls, 0) AS c FROM llm_usage WHERE day = ?").get(`${day}:${lane}`)?.c || 0;
+  const globalRow = db.prepare("SELECT COALESCE(calls, 0) AS c, COALESCE(tokens, 0) AS t FROM llm_usage WHERE day = ?").get(`${day}:global`) || { c: 0, t: 0 };
   return {
-    unit: "http_attempts",
+    unit: "http_attempts_and_tokens",
     searchLimit,
-    crawlLimit,
+    crawlLimit: crawlLimit ?? Number(process.env.CRAWL_LLM_DAILY_BUDGET || 6000),
     searchUsed: read("search"),
     crawlUsed: read("crawl"),
+    globalLimit: Number(process.env.LLM_GLOBAL_DAILY_HTTP_BUDGET || 1500),
+    globalUsed: globalRow.c,
+    tokenLimit: Number(process.env.LLM_GLOBAL_DAILY_TOKEN_BUDGET || 8000000),
+    tokensUsed: globalRow.t,
+    searchTokensUsed: db.prepare("SELECT COALESCE(tokens, 0) AS t FROM llm_usage WHERE day = ?").get(`${day}:search`)?.t || 0,
   };
 }

@@ -8,3 +8,6 @@ shots/
 *.log
 .DS_Store
 Thumbs.db
+
+.sbom/
+.tmp-*

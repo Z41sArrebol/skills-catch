@@ -1,17 +1,16 @@
 import { esc } from "./common.mjs";
 
 export function pickCoverTheme(skill, hash) {
-  const hay = ((skill.name || "") + " " + (skill.tags || []).join(" ") + " " + (skill.summary || "")).toLowerCase();
   const rules = [
+    { key: "pdf", re: /\bpdfs?\b|docx|ocr|文档|pdf/i },
+    { key: "excel", re: /\bexcel\b|xlsx|电子表格|spreadsheet/i },
+    { key: "ppt", re: /\bpptx?\b|幻灯片|演示文稿|slides?\b/i },
+    { key: "video", re: /\bvideo\b|视频|剪辑|remotion|动画|字幕|motion/i },
+    { key: "audio", re: /\baudio\b|音频|tts|语音|配音|音乐/i },
     { key: "git", re: /git|commit|branch|worktree/ },
     { key: "test", re: /test|测试|qa\b|tdd|playwright|cypress|e2e|unit/ },
     { key: "api", re: /api|mcp|接口|sdk|rest|webhook|graphql/ },
     { key: "browser", re: /browser|浏览器|网页|web 抓取|crawl|scrape|爬虫/ },
-    { key: "pdf", re: /pdf|word|docx|ocr|文档/ },
-    { key: "excel", re: /excel|xlsx|表格|spreadsheet|csv/ },
-    { key: "ppt", re: /ppt|pptx|幻灯片|演示|slide/ },
-    { key: "video", re: /video|视频|剪辑|remotion|动画|motion|film|reel/ },
-    { key: "audio", re: /audio|音频|tts|语音|配音|字幕|transcri|音乐|sound/ },
     { key: "image", re: /image|图片|海报|插画|绘图|logo|ui\b|界面|视觉|封面/ },
     { key: "data", re: /sql|database|数据|db\b|analytics|chart|可视化|统计|金融|量化/ },
     { key: "search", re: /search|检索|搜索|论文|paper|research|文献|调研|研究/ },
@@ -20,7 +19,14 @@ export function pickCoverTheme(skill, hash) {
     { key: "write", re: /writ|写作|文案|文章|博客|翻译|translate|小说|润色|邮件/ },
     { key: "agent", re: /agent|智能体|prompt|提示词|skill|workflow|工作流|brainstorm|plan|规划/ },
   ];
-  for (const r of rules) if (r.re.test(hay)) return r.key;
+  // Match by name first, then tags, then summary so stray words in long summaries
+  // (e.g. a PDF skill mentioning "database" or "test") never override the core format.
+  const nameHay = String(skill.name || "").toLowerCase();
+  const tagHay = (skill.tags || []).join(" ").toLowerCase();
+  const sumHay = String(skill.summary || "").toLowerCase();
+  for (const hay of [nameHay, tagHay, sumHay]) {
+    for (const r of rules) if (r.re.test(hay)) return r.key;
+  }
   const byCat = {
     dev: ["code", "api", "git", "test", "agent"],
     office: ["pdf", "excel", "ppt", "write"],
@@ -60,16 +66,15 @@ export function renderCoverArt(skill, cat) {
 
   const badge = (label, x, y, fillC, textC) => `<rect x="${x}" y="${y}" width="${Math.max(30, label.length * 6.4 + 14)}" height="18" rx="5" fill="${fillC}" stroke="${textC}" stroke-opacity=".25"/><text x="${x + Math.max(30, label.length * 6.4 + 14) / 2}" y="${y + 12.5}" text-anchor="middle" font-family="Georgia,serif" font-size="10" font-weight="700" fill="${textC}">${label}</text>`;
   const fitTag = (txt) => {
-    const charW = (ch) => (/[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? 9.5 : 5.8);
+    const charW = (ch) => (/[\u2e80-\u9fff\uff00-\uffef]/.test(ch) ? 8.5 : 5.2);
     let out = "";
     for (const ch of String(txt)) {
       const next = out + ch;
-      const w = [...next].reduce((sum, c) => sum + charW(c), 0) + 14;
-      if (w > 184) break;
+      const w = [...next].reduce((sum, c) => sum + charW(c), 0);
+      if (w > 264) break;
       out = next;
     }
-    const w = Math.max(30, Math.ceil([...out].reduce((sum, c) => sum + charW(c), 0) + 14));
-      return `<rect x="12" y="86" width="${w}" height="17" rx="4" fill="#fcfaf6" stroke="${line}"/><text x="${12 + w / 2}" y="97.5" text-anchor="middle" font-family="'Cormorant Garamond', Georgia, 'Noto Serif SC', serif" font-size="9.5" font-weight="600" fill="${color}">${esc(out)}</text>`;
+    return `<rect x="0" y="93" width="320" height="23" fill="${bg}" fill-opacity="0.96"/><line x1="0" y1="93" x2="320" y2="93" stroke="${line}" stroke-opacity="0.75"/><text x="26" y="107.5" font-family="'Cormorant Garamond', Georgia, 'Noto Serif SC', serif" font-size="9.5" font-weight="600" letter-spacing="0.4" fill="${color}">${esc(out)}</text>`;
   };
 
   let art = "";

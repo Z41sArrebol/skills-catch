@@ -99,8 +99,30 @@ if (!externalUrl) {
       created_at: now,
     });
   }
+  db.upsertPost({
+    id: "post-dup-md",
+    platform: "x",
+    title: "实测这个 PDF 解析 Skill",
+    url: "https://example.com/post/dup-md",
+    author: "dupcheck",
+    content: "https://t.co/abc123\n**实测这个 PDF 解析 Skill** —— 支持扫描件表格提取与批量导出，实测识别率很高。",
+    score: 88,
+    created_at: now,
+  });
+  db.upsertPost({
+    id: "post-title-only",
+    platform: "reddit",
+    title: "纯标题推荐技能合集",
+    url: "https://example.com/post/title-only",
+    author: "dupcheck2",
+    content: "## 纯标题推荐技能合集",
+    score: 42,
+    created_at: now,
+  });
   db.linkMention("sec-audit-demo", "post-1", "适合代码安全审查");
   db.linkMention("pdf-excel-demo", "post-2", "PDF 转 Excel");
+  db.linkMention("pdf-excel-demo", "post-dup-md", "PDF 解析推荐");
+  db.linkMention("pdf-excel-demo", "post-title-only", "合集提及");
   db.bumpIndexEpoch();
 
   server = createAppServer();
@@ -158,6 +180,10 @@ try {
   await page.waitForSelector("#cardGrid .skill-card");
   const initialCount = await page.locator("#cardGrid .skill-card").count();
   check(initialCount === 30, `首页默认分页加载 30 张卡片（实际 ${initialCount}）`);
+  const unnamedHomeBtns = await page.evaluate(() => [...document.querySelectorAll("#cardGrid button")]
+    .filter((b) => !(b.getAttribute("aria-label") || b.textContent || "").trim()).length);
+  check(unnamedHomeBtns === 0, "首页卡片所有按钮均有可访问名称");
+  check(await page.locator("#toast").getAttribute("role") === "status", "Toast 具备 role=status 播报属性");
   check(await page.locator("#skillsMoreBtn").isVisible(), "存在更多结果时展示加载更多按钮");
   await expectNoEmojiAndOverflow(page, "桌面首页");
 
@@ -172,10 +198,66 @@ try {
     check(!(await page.locator("#skillsMoreBtn").isVisible()), "全部加载后隐藏加载更多按钮");
   }
 
-  await page.locator('#categoryList .side-item[data-cat="office"]').click();
+  await page.locator('#categoryStrip [data-strip-cat="office"]').click();
   await page.waitForFunction(() => new URLSearchParams(location.search).get("cat") === "office");
   await page.waitForFunction(() => [...document.querySelectorAll("#cardGrid .card-foot")].every((el) => el.textContent.includes("文档办公")));
-  check(true, "侧边栏分类筛选生效并同步到 URL");
+  check(await page.locator('#categoryStrip [data-strip-cat="office"]').evaluate((el) => el.classList.contains("active")), "顶部横向分类条筛选生效、高亮并同步到 URL");
+
+  await page.locator("#mobileFilterBtn").click();
+  check(await page.locator("#sidebarListWrap").isVisible() && !(await page.locator("#mobileFilterBackdrop").isHidden()), "桌面点击筛选按钮打开筛选抽屉与遮罩");
+  await page.keyboard.press("Escape");
+  check(!(await page.locator("#sidebarListWrap").isVisible()), "Escape 关闭桌面筛选抽屉");
+
+  {
+    const warmCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const warmPage = await warmCtx.newPage();
+    const staleErrors = [];
+    warmPage.on("pageerror", (e) => staleErrors.push(e.message));
+    await warmPage.route("**/*", (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname === "/") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          headers: { "cache-control": "no-cache" },
+          body: `<!doctype html><html><head><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/fonts.css"></head><body><header class="topbar"><div class="brand">old</div></header><aside class="sidebar" id="sidebarListWrap"></aside><main class="main"><div id="cardGrid"></div></main><script src="/icons-data.js"></script><script type="module" src="/app.js"></script></body></html>`,
+        });
+      }
+      if (u.pathname === "/style.css") {
+        return route.fulfill({
+          status: 200,
+          contentType: "text/css",
+          headers: { "cache-control": "public, max-age=3600" },
+          body: ".sidebar { position: sticky !important; display: flex !important; } .card-grid { display: block !important; }",
+        });
+      }
+      if (u.pathname === "/app.js") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/javascript",
+          headers: { "cache-control": "public, max-age=3600" },
+          body: "document.getElementById('nonexistentLegacyNode').onclick = () => {};",
+        });
+      }
+      return route.continue();
+    });
+    await warmPage.goto(baseUrl, { waitUntil: "networkidle" });
+    check(staleErrors.length === 1, "缓存升级回归：已注入会报错的旧版 app.js 与旧版 CSS 缓存");
+    await warmPage.unroute("**/*");
+    await warmPage.goto(baseUrl, { waitUntil: "networkidle" });
+    await warmPage.waitForSelector("#cardGrid .skill-card");
+    const afterUpgrade = await warmPage.evaluate(() => ({
+      cards: document.querySelectorAll("#cardGrid .skill-card").length,
+      sidebarHidden: getComputedStyle(document.getElementById("sidebarListWrap")).display === "none",
+      catPills: document.querySelectorAll("#categoryStrip [data-strip-cat]").length,
+      sideCats: document.querySelectorAll("#categoryList .side-item").length,
+      synced: document.getElementById("sideLastSync").textContent !== "尚未同步",
+    }));
+    check(afterUpgrade.cards === 30 && afterUpgrade.sidebarHidden && afterUpgrade.catPills >= 4 && afterUpgrade.sideCats >= 4 && afterUpgrade.synced,
+      `浏览器存有旧版 1 小时缓存时普通刷新即可完整加载新版页面（卡片 ${afterUpgrade.cards}，侧栏收起=${afterUpgrade.sidebarHidden}，分类胶囊 ${afterUpgrade.catPills}，同步文案=${afterUpgrade.synced}）`);
+    check(staleErrors.length === 1, `普通刷新后不再触发旧版 JS 报错（异常数 ${staleErrors.length}）`);
+    await warmCtx.close();
+  }
 
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await page.waitForSelector("#cardGrid .skill-card");
@@ -196,53 +278,137 @@ try {
   check(searchJson.mode === "local" && searchJson.aiRequested === false, "后端返回本地检索模式且未请求模型");
   check(new URL(page.url()).searchParams.get("q") === searchQuery, "搜索词同步到 URL 参数 q");
   check(await page.locator("#sbAiRerankBtn").isVisible(), "搜索栏提供显式「AI 深度精排」按钮而非自动扣费");
-  check(await page.locator("#cardGrid .skill-card .mt-tag, #cardGrid .matched-row, #cardGrid .skill-card").count() > 0, "搜索结果正常渲染");
+  const searchCardCount = await page.locator("#cardGrid .skill-card").count();
+  const searchDomState = searchCardCount > 0 ? "" : JSON.stringify({
+    total: searchJson.total,
+    items: searchJson.items?.length,
+    tiers: searchJson.facets?.tiers,
+    body: searchReqBody,
+    empty: await page.locator("#emptyState").isVisible(),
+    notice: await page.locator("#searchTierNotice").innerText(),
+  });
+  check(searchCardCount > 0, `搜索结果正常渲染${searchDomState ? "（现场 " + searchDomState + "）" : ""}`);
   await expectNoEmojiAndOverflow(page, "本地搜索");
 
   await page.reload({ waitUntil: "networkidle" });
   await page.waitForSelector("#searchBanner:not(.hidden)");
   await page.waitForFunction(() => document.querySelectorAll("#cardGrid .skill-card").length > 0 && document.getElementById("sbModeBadge").textContent.includes("零 Token"));
   check(true, "刷新页面后从 URL 恢复搜索结果");
+  check(await page.locator("#resultSearchInput").inputValue() === searchQuery, "结果页内联搜索框同步当前需求词");
 
   await page.locator("#sbClearBtn").click();
   await page.waitForSelector("#searchBanner.hidden", { state: "attached" });
   await page.waitForSelector("#cardGrid .skill-card");
 
-  const firstTitle = page.locator("#cardGrid .card-title").first();
+  const firstTitle = page.locator("#cardGrid .card-title a").first();
   await firstTitle.focus();
   await page.keyboard.press("Enter");
-  await page.waitForSelector("#skillDrawer:not(.hidden)");
-  await page.waitForSelector("#skillDrawer .cap-list");
-  const drawerState = await page.evaluate(() => ({
-    role: document.getElementById("skillDrawer").getAttribute("role"),
-    ariaModal: document.getElementById("skillDrawer").getAttribute("aria-modal"),
-    inertBg: document.querySelector(".shell").hasAttribute("inert"),
-    focusInside: document.getElementById("skillDrawer").contains(document.activeElement),
-    hasCapStatus: document.querySelectorAll("#skillDrawer .cap-status").length >= 5,
+  await page.waitForSelector("#view-detail.active #detailPageRoot .detail-wrap");
+  await page.waitForSelector("#detailPageRoot .hero-install-card");
+  await page.waitForFunction(() => location.pathname.startsWith("/skill/"));
+  const detailState = await page.evaluate(() => ({
+    inDetailMode: document.body.classList.contains("detail-mode"),
+    canonicalHasSkill: document.getElementById("canonicalLink")?.href.includes("/skill/"),
+    hasInstallSection: !!document.querySelector('#detailPageRoot [data-section="install"]'),
+    hasEvidenceStatus: document.querySelectorAll("#detailPageRoot .ev-src, #detailPageRoot .io-row, #detailPageRoot .dl-step").length >= 3,
+    h1FontSize: parseFloat(getComputedStyle(document.querySelector("#detailPageRoot .detail-hero h1")).fontSize),
+    h1FontWeight: Number(getComputedStyle(document.querySelector("#detailPageRoot .detail-hero h1")).fontWeight),
   }));
-  check(drawerState.role === "dialog" && drawerState.ariaModal === "true" && drawerState.inertBg, "抽屉具备 dialog/aria-modal 语义且背景 inert");
-  check(drawerState.focusInside, "打开抽屉后焦点移入抽屉内");
-  check(drawerState.hasCapStatus, "详情展示能力证据状态列表");
+  check(detailState.inDetailMode && detailState.canonicalHasSkill, "详情页独立路由打开并更新 canonical");
+  check(detailState.hasInstallSection && detailState.hasEvidenceStatus, "详情页展示安装与可信证据区块");
+  check(detailState.h1FontSize >= 32 && detailState.h1FontWeight >= 700, `详情页主标题层级突出（${detailState.h1FontSize}px / ${detailState.h1FontWeight}）`);
+  const desktopHeroCopyTop = await page.locator("#detailHeroCopyBtn").evaluate((el) => el.getBoundingClientRect().top);
+  check(desktopHeroCopyTop < 500, `桌面详情首屏即可复制安装命令（按钮顶部 ${Math.round(desktopHeroCopyTop)}px）`);
+  check(await page.locator('#detailPageRoot [data-save]').getAttribute("aria-pressed") === "false", "详情收藏按钮具备 aria-pressed");
+  await expectNoEmojiAndOverflow(page, "桌面详情页");
 
-  for (let i = 0; i < 18; i++) {
-    await page.keyboard.press("Tab");
-    const inside = await page.evaluate(() => document.getElementById("skillDrawer").contains(document.activeElement));
-    if (!inside) { check(false, `第 ${i + 1} 次 Tab 焦点保持在抽屉内`); break; }
-  }
-  check(true, "连续 Tab 18 次焦点未逃逸到背景页面");
+  const ssrResp = await page.evaluate(async () => {
+    const r = await fetch(location.pathname);
+    return { status: r.status, text: await r.text() };
+  });
+  check(ssrResp.status === 200 && ssrResp.text.includes('rel="canonical"') && ssrResp.text.includes("application/ld+json"), "详情页 SSR 返回 canonical 与 JSON-LD");
+
   await page.keyboard.press("Escape");
-  await page.waitForFunction(() => document.getElementById("skillDrawer").classList.contains("hidden"));
-  const restored = await page.evaluate(() => document.activeElement?.classList.contains("card-title"));
-  check(restored, "Escape 关闭抽屉并恢复触发元素焦点");
-  check(await page.evaluate(() => !document.querySelector(".shell").hasAttribute("inert")), "关闭抽屉后背景解除 inert");
+  await page.waitForSelector("#view-skills.active");
+  check(await page.evaluate(() => !document.body.classList.contains("detail-mode")), "Escape 关闭独立详情页返回列表");
+
+  const cardCopyCheck = await page.evaluate(() => {
+    const card = document.querySelector("#cardGrid .skill-card");
+    const installBtn = card?.querySelector(".card-copy-btn");
+    const linkBtn = card?.querySelector(".card-link-btn");
+    return {
+      installText: installBtn?.textContent.trim() || "",
+      installCmd: installBtn?.dataset.copy || "",
+      linkText: linkBtn?.textContent.trim() || "",
+      linkHref: linkBtn?.dataset.copy || "",
+      titleFontWeight: Number(getComputedStyle(card.querySelector(".card-title a")).fontWeight),
+      compatText: card?.querySelector(".card-compat")?.textContent.trim() || "",
+    };
+  });
+  check(cardCopyCheck.installText.includes("安装命令") && cardCopyCheck.installCmd.startsWith("npx "), `卡片按钮明确标注安装命令（${cardCopyCheck.installText}）`);
+  check(cardCopyCheck.linkText.includes("链接") && cardCopyCheck.linkHref.includes("/skill/"), `卡片提供独立的 Skill 链接复制（${cardCopyCheck.linkText}）`);
+  check(cardCopyCheck.titleFontWeight >= 700 && cardCopyCheck.compatText.includes("适用"), `卡片标题粗体（${cardCopyCheck.titleFontWeight}）且标注适用客户端`);
+  await page.locator("#cardGrid .skill-card .card-copy-btn").first().click();
+  await page.waitForFunction(() => document.body.innerText.includes("已复制安装命令"), { timeout: 5000 });
+  check(true, "点击卡片「安装命令」后提示明确说明已复制安装命令");
+
+  const pubBoot = await page.evaluate(() => fetch("/api/bootstrap").then((r) => r.json()));
+  check(pubBoot.adminEnabled === false && !pubBoot.recentRuns && !pubBoot.llmBudget, "匿名访客 bootstrap 不返回内部日志与预算字段");
+  const pubHealth = await page.evaluate(() => fetch("/api/health").then((r) => r.json()));
+  check(pubHealth.status === "live" && !pubHealth.checks, "匿名访客 /api/health 只返回轻量存活状态");
+  const anonAdminApi = await page.evaluate(() => fetch("/api/admin/reports").then((r) => r.status));
+  check(anonAdminApi === 403, "匿名访客访问管理队列被拒绝");
+
+  await page.evaluate((t) => sessionStorage.setItem("sc_admin_token", t), process.env.ADMIN_TOKEN || "smoke-only-admin-token");
+  await page.goto(`${baseUrl}?view=sources`, { waitUntil: "networkidle" });
+  await page.waitForSelector("#view-sources.active .src-cell");
+  await page.waitForSelector("#hpVerifyBtn");
+  await page.waitForFunction(() => document.querySelectorAll("#runsTableBody tr").length >= 1);
+  check(true, "管理员输入口令后可看到完整健康自检与批次历史");
+  await expectNoEmojiAndOverflow(page, "管理员数据源页");
+  await page.evaluate(() => sessionStorage.removeItem("sc_admin_token"));
 
   await page.locator('#mainNav .seg-btn[data-view="posts"]').click();
   await page.waitForSelector("#view-posts.active .post-item");
   check(await page.locator("#view-posts.active .post-item").count() > 0, "推荐帖子流正常加载");
+  if (!externalUrl) {
+    const dupInfo = await page.evaluate(() => {
+      const items = [...document.querySelectorAll("#postList .post-item")];
+      const mdItem = items.find((el) => el.querySelector(".pi-title")?.textContent.includes("实测这个 PDF 解析 Skill"));
+      const onlyItem = items.find((el) => el.querySelector(".pi-title")?.textContent.includes("纯标题推荐技能合集"));
+      const slots = [".pi-head", ".pi-title", ".pi-body-slot", ".pi-links-slot", ".pi-skills-slot", ".pi-foot"];
+      const firstTop = items[0].getBoundingClientRect().top;
+      const firstRow = items.filter((el) => Math.abs(el.getBoundingClientRect().top - firstTop) < 2);
+      const aligned = firstRow.length > 1 && firstRow.every((el) => slots.every((s) =>
+        Math.abs(el.querySelector(s).getBoundingClientRect().top - firstRow[0].querySelector(s).getBoundingClientRect().top) < 1.5
+      ));
+      const footTexts = firstRow.map((el) => el.querySelector(".pi-metrics")?.textContent || "");
+      return {
+        mdBody: mdItem?.querySelector(".pi-body")?.textContent.trim() || "",
+        hasOnlyBody: !!onlyItem?.querySelector(".pi-body"),
+        aligned,
+        noFooterHudong: !footTexts.some((t) => t.includes("互动")),
+        footTexts,
+      };
+    });
+    check(dupInfo.mdBody && !/实测这个/.test(dupInfo.mdBody.slice(0, 8)) && !/[*#]/.test(dupInfo.mdBody.slice(0, 2)), `Markdown/链接/标点差异标题去重生效（正文开头：${dupInfo.mdBody.slice(0, 14)}）`);
+    check(!dupInfo.hasOnlyBody, "正文仅为标题时不输出空的重复正文段落");
+    check(dupInfo.aligned, "帖子流同行卡片所有槽位水平平齐");
+    check(dupInfo.noFooterHudong, `帖子底栏使用原生指标（${dupInfo.footTexts.slice(0, 3).join(" / ")}）`);
+  }
 
+  let sourcesBootRequests = 0;
+  const countBoot = (req) => { if (req.url().endsWith("/api/bootstrap")) sourcesBootRequests++; };
+  page.on("request", countBoot);
   await page.goto(`${baseUrl}?view=sources`, { waitUntil: "networkidle" });
   await page.waitForSelector("#view-sources.active .src-cell");
+  await page.waitForSelector("#healthPanel .pub-cat-table");
+  await page.waitForTimeout(1200);
+  page.off("request", countBoot);
   check(await page.locator("#sourceSummaryGrid .src-cell").count() === 8, "URL 直开数据源页正确激活视图且格子完整补齐");
+  check(sourcesBootRequests <= 3, `匿名数据源页无循环请求（bootstrap 请求 ${sourcesBootRequests} 次）`);
+  await page.waitForFunction(() => document.querySelectorAll("#view-sources .sources-lower").length === 0 || getComputedStyle(document.querySelector("#view-sources .sources-lower")).display === "none");
+  check(true, "匿名数据源页隐藏内部日志与空批次表格容器");
   await expectNoEmojiAndOverflow(page, "桌面数据源页");
 
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -260,21 +426,201 @@ try {
 
   await mobile.locator("#mobileFilterBtn").click();
   check(await mobile.locator("#sidebarListWrap").isVisible(), "点击筛选按钮展开移动端筛选面板");
+  const doneVisible = await mobile.locator("#mobileFilterDoneBtn").isVisible();
+  const doneInViewport = await mobile.locator("#mobileFilterDoneBtn").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= window.innerHeight;
+  });
+  check(doneVisible && doneInViewport, "移动筛选抽屉顶部「完成」按钮首屏内可见");
   await mobile.locator('#categoryList .side-item[data-cat="security"]').click();
   await mobile.waitForFunction(() => new URLSearchParams(location.search).get("cat") === "security");
-  check(!(await mobile.locator("#sidebarListWrap").isVisible()), "选择分类后自动收起移动端筛选面板");
+  check(await mobile.locator("#sidebarListWrap.mobile-open").isVisible(), "抽屉内选择条件后可继续多选（保持抽屉打开）");
+  await mobile.keyboard.press("Escape");
+  check(!(await mobile.locator("#sidebarListWrap").isVisible()), "Escape 关闭移动端筛选抽屉");
   await mobile.waitForFunction(() => document.getElementById("feedInlineTitle").textContent.includes("安全测试"));
   check(true, "移动端分类切换正常更新列表");
+
+  await mobile.locator("#mobileFilterBtn").click();
+  await mobile.locator("#mobileFilterBackdrop").click({ position: { x: 20, y: 20 } });
+  check(!(await mobile.locator("#sidebarListWrap").isVisible()), "点击遮罩关闭移动端筛选抽屉");
+  await mobile.locator("#mobileFilterBtn").click();
+  await mobile.locator("#mobileFilterDoneBtn").click();
+  check(!(await mobile.locator("#sidebarListWrap").isVisible()), "点击「完成」关闭移动端筛选抽屉");
+
+  await mobile.locator("#navToggleBtn").click();
+  check(await mobile.locator("#navMenuPop").isVisible(), "移动导航菜单可展开");
+  await mobile.keyboard.press("Escape");
+  check(!(await mobile.locator("#navMenuPop").isVisible()) && await mobile.locator("#navToggleBtn").getAttribute("aria-expanded") === "false", "Escape 关闭移动导航菜单并同步 aria-expanded");
 
   await mobile.locator("#navToggleBtn").click();
   await mobile.locator('#navMenuPop [data-mview="posts"]').click();
   await mobile.waitForSelector("#view-posts.active");
   check(new URL(mobile.url()).searchParams.get("view") === "posts", "窄屏菜单可进入推荐帖子流并同步 URL");
+  check(!(await mobile.locator("#navMenuPop").isVisible()), "选择移动导航项后菜单收起");
 
   await mobile.locator("#navToggleBtn").click();
   await mobile.locator('#navMenuPop [data-mview="sources"]').click();
   await mobile.waitForSelector("#view-sources.active .src-cell");
   await expectNoEmojiAndOverflow(mobile, "手机数据源页");
+
+  // --- Regression checks for narrow topbar, races, failures, filter sync, weak tiers, detail install ---
+  for (const w of [320, 360]) {
+    const narrow = await browser.newPage({ viewport: { width: w, height: 800 } });
+    narrow.on("pageerror", (e) => pageErrors.push(e.message));
+    await narrow.goto(baseUrl, { waitUntil: "networkidle" });
+    await narrow.waitForSelector("#cardGrid .skill-card");
+    const box = await narrow.evaluate(() => ({
+      inputW: document.getElementById("topSearchInput").getBoundingClientRect().width,
+      overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+      topbarH: document.querySelector(".topbar").getBoundingClientRect().height,
+      varH: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--topbar-h")),
+    }));
+    check(box.inputW > 150 && !box.overflowX, `${w}px 顶栏搜索输入框可用宽度充足（${Math.round(box.inputW)}px）且无横向溢出`);
+    check(Math.abs(box.topbarH - box.varH) <= 2, `${w}px --topbar-h 与实际顶栏高度一致`);
+    await expectNoEmojiAndOverflow(narrow, `${w}px 首页`);
+    if (!externalUrl) {
+      await narrow.goto(`${baseUrl}/skill/pdf-excel-demo`, { waitUntil: "networkidle" });
+      await narrow.waitForSelector("#detailHeroCopyBtn");
+      const expOverflow = await narrow.locator("#detailExportClientBtn").evaluate((el) => el.scrollWidth > el.clientWidth + 2);
+      const narrowCopyTop = await narrow.locator("#detailHeroCopyBtn").evaluate((el) => el.getBoundingClientRect().top);
+      check(!expOverflow, `${w}px 导出配置按钮文案不截断`);
+      check(narrowCopyTop < 560, `${w}px 详情首屏操作区靠前（复制按钮顶部 ${Math.round(narrowCopyTop)}px）`);
+      await expectNoEmojiAndOverflow(narrow, `${w}px 详情页`);
+    }
+    await narrow.close();
+  }
+
+  if (!externalUrl) {
+    await mobile.goto(baseUrl, { waitUntil: "networkidle" });
+    await mobile.waitForSelector("#cardGrid .skill-card");
+    await mobile.locator("#topSearchInput").fill("PDF");
+    await mobile.locator("#aiSearchBtn").click();
+    await mobile.waitForFunction(() => document.getElementById("feedInlineTitle").textContent.includes("需求检索结果"));
+    const mSearchInfo = await mobile.evaluate(() => {
+      const panel = document.getElementById("searchFilterPanel");
+      const adv = panel.querySelector(".sf-adv");
+      const firstCard = document.querySelector("#cardGrid .skill-card");
+      return {
+        advHidden: adv ? getComputedStyle(adv).display === "none" : true,
+        cardTop: firstCard ? firstCard.getBoundingClientRect().top : 9999,
+      };
+    });
+    check(mSearchInfo.advHidden && mSearchInfo.cardTop < 500, `移动端搜索默认折叠高级筛选，首卡靠前（顶部 ${Math.round(mSearchInfo.cardTop)}px）`);
+    await mobile.locator("#sfMobileToggleBtn").click();
+    check(await mobile.locator("#searchFilterPanel .sf-adv").first().isVisible(), "点击「更多筛选」可展开高级筛选");
+    await mobile.locator("#sfMobileToggleBtn").click();
+    await mobile.locator("#resultSearchInput").fill("代码审查");
+    await mobile.locator("#resultSearchGo").click();
+    await mobile.waitForFunction(() => new URLSearchParams(location.search).get("q") === "代码审查" && document.querySelectorAll("#cardGrid .skill-card").length > 0 && !document.querySelector("#cardGrid .skeleton-card") && document.getElementById("sbModeBadge").textContent.includes("零 Token"));
+    check(await mobile.locator("#topSearchInput").isHidden(), "搜索态收起首屏大搜索框，仅保留结果内联改词框");
+    const unnamedSearchBtns = await mobile.evaluate(() => [...document.querySelectorAll("#cardGrid button")]
+      .filter((b) => !(b.getAttribute("aria-label") || b.textContent || "").trim()).length);
+    check(unnamedSearchBtns === 0, "搜索结果卡片按钮均具备可访问名称");
+
+    const racePage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    racePage.on("pageerror", (e) => pageErrors.push(e.message));
+    let releaseStale = null;
+    const staleGate = new Promise((resolve) => { releaseStale = resolve; });
+    let markStaleRequested = null;
+    const staleRequested = new Promise((resolve) => { markStaleRequested = resolve; });
+    let staleServed = false;
+    await racePage.route("**/api/skills?**", async (route) => {
+      if (!staleServed) {
+        staleServed = true;
+        markStaleRequested();
+        await staleGate;
+      }
+      await route.continue();
+    });
+    await racePage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await Promise.race([staleRequested, racePage.waitForTimeout(3000)]);
+    check(staleServed, "竞态测试：已拦截并挂起首次普通列表请求");
+    await racePage.locator("#topSearchInput").fill("PDF");
+    await racePage.locator("#aiSearchBtn").click();
+    await racePage.waitForFunction(() => document.querySelectorAll("#cardGrid .skill-card").length > 0 && document.getElementById("feedInlineTitle").textContent.includes("需求检索结果"), { timeout: 15000 });
+    releaseStale();
+    await racePage.waitForTimeout(700);
+    const afterRace = await racePage.evaluate(() => ({
+      title: document.getElementById("feedInlineTitle").textContent,
+      bannerHidden: document.getElementById("searchBanner").classList.contains("hidden"),
+    }));
+    check(afterRace.title.includes("需求检索结果") && !afterRace.bannerHidden, "延迟的旧普通列表响应不会覆盖已完成的搜索结果");
+    await racePage.close();
+
+    const failPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+    failPage.on("pageerror", (e) => pageErrors.push(e.message));
+    await failPage.goto(baseUrl, { waitUntil: "networkidle" });
+    await failPage.waitForSelector("#cardGrid .skill-card");
+    let failSkills = false;
+    await failPage.route("**/api/skills?**", async (route) => {
+      if (failSkills) await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "模拟列表服务异常" }) });
+      else await route.continue();
+    });
+    failSkills = true;
+    await failPage.locator('#categoryStrip [data-strip-cat="office"]').click();
+    await failPage.waitForSelector("#listRetryBtn");
+    check(await failPage.locator("#cardGrid .skill-card").count() === 30 && !(await failPage.locator("#emptyState").isVisible()), "普通列表失败时保留上次结果并展示重试按钮");
+    failSkills = false;
+    await failPage.locator("#listRetryBtn").click();
+    await failPage.waitForFunction(() => !document.getElementById("listRetryBtn"));
+    check(true, "普通列表点击重试后恢复正常加载");
+
+    await failPage.route("**/api/search", async (route) => {
+      if (route.request().method() === "POST") {
+        await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "模拟检索服务异常" }) });
+      } else await route.continue();
+    });
+    await failPage.locator("#topSearchInput").fill("代码审查");
+    await failPage.locator("#aiSearchBtn").click();
+    await failPage.waitForFunction(() => document.getElementById("feedInlineTitle").textContent === "检索未完成");
+    check(await failPage.locator("#searchRetryInlineBtn").isVisible() && !(await failPage.locator("#emptyState").isVisible()), "搜索失败显示「检索未完成」与重试，不混入空结果提示");
+    await failPage.unroute("**/api/search");
+    await failPage.locator("#searchRetryInlineBtn").click();
+    await failPage.waitForFunction(() => document.getElementById("feedInlineTitle").textContent.includes("需求检索结果"));
+    check(true, "搜索失败后点击重试恢复检索结果");
+
+    await failPage.route("**/api/search", async (route) => {
+      if (route.request().method() === "POST") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            mode: "local", aiRequested: false, cacheKey: "a".repeat(40), searchedCount: 38, total: 2,
+            items: [
+              { id: "dev-skill-1", name: "weak-1", summary: "弱相关参考一", category: "dev", platforms: ["github"], stars: 100, tags: [], matchTier: "reference", scores: { total: 20, relevance: 10 } },
+              { id: "dev-skill-2", name: "weak-2", summary: "弱相关参考二", category: "dev", platforms: ["github"], stars: 100, tags: [], matchTier: "reference", scores: { total: 19, relevance: 9 } },
+            ],
+            facets: { categories: { dev: 2 }, platforms: { github: 2 }, tiers: { direct: 0, partial: 0, reference: 2 } },
+            queryInfo: { keywords: ["依赖"] },
+          }),
+        });
+      } else await route.continue();
+    });
+    await failPage.locator("#resultSearchInput").fill("pip install 依赖环境配置");
+    await failPage.locator("#resultSearchGo").click();
+    await failPage.waitForSelector("#searchTierNotice:not(.hidden)");
+    check(await failPage.locator("#cardGrid .skill-card").count() === 0 && (await failPage.locator("#searchTierNotice").textContent()).includes("没有直接解决方案"), "无直接/部分匹配时默认收起弱相关参考并提示「没有直接解决方案」");
+    await failPage.locator("#revealRefsBtn").click();
+    check(await failPage.locator("#cardGrid .skill-card").count() === 2, "点击「查看相关参考」后才展开弱相关卡片");
+    await failPage.unroute("**/api/search");
+
+    await failPage.goto(`${baseUrl}?vonly=1&q=pdf`, { waitUntil: "networkidle" });
+    await failPage.waitForFunction(() => document.getElementById("sbModeBadge").textContent.includes("零 Token"));
+    check(await failPage.locator("#verifiedOnlyToggleBtn").evaluate((el) => el.classList.contains("active") && el.getAttribute("aria-pressed") === "true"), "带 ?vonly=1&q=... 进站时复制实测按钮同步激活状态");
+    await failPage.locator("#sfResetBtn").click();
+    await failPage.waitForFunction(() => !new URLSearchParams(location.search).get("vonly"));
+    check(await failPage.locator("#verifiedOnlyToggleBtn").evaluate((el) => !el.classList.contains("active") && el.getAttribute("aria-pressed") === "false"), "重置筛选清除复制实测状态、active 样式和 URL 参数");
+
+    const mAdmin = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    mAdmin.on("pageerror", (e) => pageErrors.push(e.message));
+    await mAdmin.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    await mAdmin.evaluate((t) => sessionStorage.setItem("sc_admin_token", t), "smoke-only-admin-token");
+    await mAdmin.goto(`${baseUrl}?view=sources`, { waitUntil: "networkidle" });
+    await mAdmin.waitForFunction(() => document.getElementById("runsTableWrap")?.scrollWidth > document.getElementById("runsTableWrap")?.clientWidth + 4);
+    check(await mAdmin.locator("#runsScrollHint").isVisible(), "手机端运行历史表横向溢出时显示左右滑动提示");
+    await mAdmin.close();
+    await failPage.close();
+  }
 
   check(pageErrors.length === 0, `全流程无未捕获 JS 异常（${pageErrors.length ? pageErrors.join("; ") : "0"}）`);
 } finally {

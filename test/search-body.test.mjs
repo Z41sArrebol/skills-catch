@@ -38,6 +38,20 @@ test("extractBodySections classifies long tail sections and negated format lines
   assert.equal(p.formats.pdf || 0, 0, "negated '不支持 PDF' must not count toward PDF format");
 });
 
+test("mixed input/output sentence and hyphenated skill name preserve source format constraints", () => {
+  const row = {
+    id: "pdf-excel-demo", repo: "example/pdf-excel-demo", path: "skills/pdf-excel-demo/SKILL.md", name: "pdf-table-extract",
+    summary: "从 PDF 中提取表格并导出为 Excel 文件", category: "office", tags: '["PDF","Excel"]', needs: '["PDF 表格提取"]',
+    deps: "[]", runtime: "prompt+script",
+    skill_md: "# pdf-table-extract\n\nExtract tables from PDF and write Excel.\n",
+  };
+  const p = buildSkillProfile(row);
+  assert.ok(p.inputFormats.includes("pdf"), "same-sentence Excel output must not erase PDF input capability");
+  assert.ok(p.outputFormats.includes("excel"), "Chinese '导出为 Excel' recognized as output format");
+  assert.ok(p.convPairs.includes("pdf->excel"));
+  assert.ok(p.formats.pdf > 0 && p.inputFormats.includes("pdf"), "pdf-table-extract keeps PDF input format evidence");
+});
+
 test("runLocalSearchCore recalls skills by raw body section evidence when summary omits it and returns bodyMatch", () => {
   const targetMd = [
     "---", "name: doc-helper", "description: document helper", "---",

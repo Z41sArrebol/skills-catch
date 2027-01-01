@@ -1,70 +1,193 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { config, ROOT } from "./env.mjs";
-import db, { getStats, rowToSkill, getMentionsForSkill, getVotesMap, getUserVotes, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData, getTaskBacklogStats, getLlmBudgetSnapshot, listSkillsForSearch } from "./db.mjs";
+import db, { getStats, rowToSkill, getVotesMap, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData, getTaskBacklogStats, getLlmBudgetSnapshot, listSkillsForSearch, backfillSourceHealthFromHistory, backfillInitialTrustFields, refreshAllVerificationStates, recordAdminAudit, DATA_DIR } from "./db.mjs";
+import {
+  handleTrustApi, buildFullSkillDetailPayload, renderSkillPageHtml, renderSitemapXml,
+  getCachedHealthReport, recordEvent, issueEventTokensForSkills,
+} from "./api-trust.mjs";
+import { getGithubUsageStats } from "./github.mjs";
+import { logEvent } from "./logger.mjs";
+import { createOnlineBackup, maybeRunScheduledBackup } from "./db-backup.mjs";
 import { CATEGORIES } from "./categories.mjs";
-import { naturalSearch, applySearchQuery, queryFullSearchResults, getSearchIndex } from "./search.mjs";
+import { naturalSearch, applySearchQuery, queryFullSearchResults, getSearchIndex, warmSemanticSearch, getSignalsFromResult, runLocalViewSearch } from "./search.mjs";
+import { recordSearchHistory, pruneSearchHistory, getSearchHistoryStats, ensureSeedHistorySeeded } from "./search-history.mjs";
+import { getSemanticStatus } from "./semantic-search.mjs";
 import { runPipeline, crawlState, cancelPipeline } from "./pipeline.mjs";
 import { nextCronOccurrence } from "./cron.mjs";
+import { renderVersionedIndexHtml, readVersionedPublicFile } from "./static-assets.mjs";
 import {
-  getClientIp, hashIp, hashIpStable, rateLimit, checkDailySearchQuota, checkDailyVoteQuota,
+  getClientIp, hashIp, hashIpMonthly, hashIpMonthlyPrev, rateLimit, checkDailyVoteQuota,
   isSameOrigin, isAuthorizedAdmin, cleanUntrustedText,
-  isAllowedHostHeader,
+  isAllowedHostHeader, resolvePublicOrigin,
 } from "./security.mjs";
 import { computeTrustScore, computeSocialScore, computeMaintainScore, computeQualityScore, computeBaseScore, diversifyRepoWindow } from "./scoring.mjs";
 
 const publicDir = path.join(ROOT, "public");
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-};
 
 function sendJson(res, status, data, extraHeaders = {}) {
-  res.writeHead(status, {
+  let bodyBuf = Buffer.from(JSON.stringify(data), "utf8");
+  const headers = {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "referrer-policy": "strict-origin-when-cross-origin",
     ...extraHeaders,
-  });
-  res.end(JSON.stringify(data));
+  };
+  if (bodyBuf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
+    bodyBuf = zlib.gzipSync(bodyBuf, { level: 6 });
+    headers["content-encoding"] = "gzip";
+    headers["vary"] = "Accept-Encoding";
+  }
+  headers["content-length"] = String(bodyBuf.length);
+  res.writeHead(status, headers);
+  res.end(bodyBuf);
 }
 
-function readBody(req, maxBytes = 16384) {
+function sendHtml(res, status, html, cspHash = "") {
+  let bodyBuf = Buffer.from(html, "utf8");
+  const scriptSrc = `'self'${cspHash ? " " + cspHash : ""}`;
+  const headers = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-cache",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "strict-origin-when-cross-origin",
+    "content-security-policy": `default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src ${scriptSrc}; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`,
+  };
+  if (bodyBuf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
+    bodyBuf = zlib.gzipSync(bodyBuf, { level: 6 });
+    headers["content-encoding"] = "gzip";
+    headers["vary"] = "Accept-Encoding";
+  }
+  headers["content-length"] = String(bodyBuf.length);
+  res.writeHead(status, headers);
+  res.end(bodyBuf);
+}
+
+const apiTimings = [];
+function recordApiTiming(ms) {
+  apiTimings.push(ms);
+  if (apiTimings.length > 300) apiTimings.shift();
+}
+
+function sendBufferText(res, status, contentType, text) {
+  let buf = Buffer.from(text, "utf8");
+  const headers = { "content-type": contentType, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" };
+  if (buf.length >= 1024 && /\bgzip\b/.test(String(res.req?.headers?.["accept-encoding"] || ""))) {
+    buf = zlib.gzipSync(buf, { level: 6 });
+    headers["content-encoding"] = "gzip";
+    headers["vary"] = "Accept-Encoding";
+  }
+  headers["content-length"] = String(buf.length);
+  res.writeHead(status, headers);
+  res.end(buf);
+}
+
+function readBody(req, maxBytes = 16384, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
-    let data = "";
-    let tooLarge = false;
-    req.on("data", (chunk) => {
-      if (tooLarge) return;
-      data += chunk;
-      if (Buffer.byteLength(data, "utf8") > maxBytes) {
-        tooLarge = true;
-        data = "";
-        reject(Object.assign(new Error("请求体过大"), { status: 413 }));
+    const contentLength = Number(req.headers["content-length"] || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      req.pause();
+      reject(Object.assign(new Error("请求体过大"), { status: 413, closeConnection: true }));
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const timer = setTimeout(() => finish(Object.assign(new Error("请求体读取超时"), { status: 408 })), timeoutMs);
+    timer.unref?.();
+    function cleanup() {
+      clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
+      req.off("error", onError);
+    }
+    function finish(err, value) {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (err) {
+        err.closeConnection = true;
+        req.pause();
+        reject(err);
+      } else {
+        resolve(value);
       }
-    });
-    req.on("end", () => {
-      if (tooLarge) return;
-      if (!data) return resolve({});
+    }
+    function onData(chunk) {
+      size += chunk.length;
+      if (size > maxBytes) {
+        finish(Object.assign(new Error("请求体过大"), { status: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    }
+    function onEnd() {
+      const buf = Buffer.concat(chunks, size);
+      if (!buf.length) return finish(null, {});
       try {
-        resolve(JSON.parse(data));
-      } catch (e) {
-        reject(Object.assign(new Error("请求 JSON 格式错误"), { status: 400 }));
+        finish(null, JSON.parse(buf.toString("utf8")));
+      } catch {
+        finish(Object.assign(new Error("请求 JSON 格式错误"), { status: 400 }));
       }
-    });
-    req.on("error", () => reject(Object.assign(new Error("读取请求失败"), { status: 400 })));
+    }
+    function onAborted() { finish(Object.assign(new Error("客户端中止上传"), { status: 400 })); }
+    function onClose() { if (!req.complete) onAborted(); }
+    function onError() { finish(Object.assign(new Error("读取请求失败"), { status: 400 })); }
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
+    req.on("error", onError);
   });
+}
+
+const opsAlerts = [];
+const http5xxWindow = [];
+let lastGhRateLimited = 0;
+function pushOpsAlert(code, message) {
+  const last = opsAlerts[opsAlerts.length - 1];
+  if (last && last.code === code && Date.now() - last.at < 10 * 60_000) return;
+  opsAlerts.push({ code, message, at: Date.now(), time: new Date().toISOString() });
+  if (opsAlerts.length > 40) opsAlerts.shift();
+  logEvent("ops_alert", { code, message });
+}
+
+function runMaintenanceSweep() {
+  try { pruneOldData(); } catch (e) { logEvent("prune_failed", { error: e.message }); }
+  try { refreshAllVerificationStates(); } catch {}
+  try { getCachedHealthReport(1000, { force: true }); } catch {}
+  try { pruneSearchHistory(); } catch {}
+  try {
+    const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+    if (rssMb > config.alertMemoryRssMb) pushOpsAlert("memory_high", `进程内存 RSS ${rssMb}MB 超过阈值 ${config.alertMemoryRssMb}MB`);
+    const st = fs.statfsSync(DATA_DIR);
+    const freeMb = Math.floor((st.bavail * st.bsize) / 1048576);
+    if (freeMb < config.alertDiskFreeMb) pushOpsAlert("disk_low", `数据目录磁盘可用空间 ${freeMb}MB 低于阈值 ${config.alertDiskFreeMb}MB`);
+    const budget = getLlmBudgetSnapshot(config.searchLlmDailyBudget, config.crawlLlmDailyBudget);
+    if (budget && budget.globalLimit > 0 && budget.globalUsed / budget.globalLimit >= 0.9) pushOpsAlert("kimi_budget_high", "Kimi 全局每日调用预算使用率超过 90%");
+    const gh = getGithubUsageStats();
+    if (gh.rateLimited > lastGhRateLimited) {
+      pushOpsAlert("github_rate_limited", `GitHub API 新增 ${gh.rateLimited - lastGhRateLimited} 次限流（累计 ${gh.rateLimited}）`);
+      lastGhRateLimited = gh.rateLimited;
+    }
+    for (const h of getSourceHealth()) {
+      if ((h.consecutive_failures || 0) >= 3) pushOpsAlert("source_failing:" + h.source, `数据源 ${h.source} 连续失败 ${h.consecutive_failures} 次`);
+    }
+    const backlog = getTaskBacklogStats();
+    if ((backlog.totalBacklog || 0) > config.alertBacklogTasks) pushOpsAlert("backlog_high", `任务积压 ${backlog.totalBacklog} 超过阈值 ${config.alertBacklogTasks}`);
+    maybeRunScheduledBackup().catch((e) => pushOpsAlert("backup_failed", e.message));
+  } catch (e) {
+    logEvent("maintenance_sweep_failed", { error: e.message });
+  }
 }
 
 function decorateSkills(rows) {
@@ -147,14 +270,14 @@ function getSourceOverview() {
 function getCategoryCounts() {
   const counts = {};
   for (const c of CATEGORIES) counts[c.key] = 0;
-  for (const r of db.prepare("SELECT category, COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL GROUP BY category").all()) {
+  for (const r of db.prepare("SELECT category, COUNT(*) AS c FROM skills WHERE duplicate_of IS NULL AND takedown_status != 'removed' GROUP BY category").all()) {
     counts[r.category] = r.c;
   }
   return counts;
 }
 
-function getCrawlStatus() {
-  reconcileRuns();
+function getCrawlStatus({ includeLogs = true, includeInternal = true } = {}) {
+  if (includeInternal) reconcileRuns();
   if (!crawlState.running) {
     const ext = getActiveExternalRun();
     if (ext) {
@@ -171,7 +294,7 @@ function getCrawlStatus() {
         error: null,
       };
     }
-    if (!crawlState.logs.length) {
+    if (!crawlState.logs.length && includeLogs) {
       const last = getLastRun();
       if (last && last.log) {
         const parsed = JSON.parse(last.log || "[]");
@@ -197,79 +320,110 @@ function getCrawlStatus() {
     startedAt: crawlState.startedAt,
     finishedAt: crawlState.finishedAt,
     sources: crawlState.sources,
-    logs: crawlState.logs.slice(-80),
+    logs: includeLogs ? crawlState.logs.slice(-80) : [],
     stats: crawlState.stats,
-    error: crawlState.error,
+    error: includeLogs ? crawlState.error : null,
   };
+}
+
+function buildPublicSourceOverview(ov, isAdmin) {
+  return {
+    cron: ov.cron,
+    nextRunAt: ov.nextRunAt,
+    dataUpdatedAt: ov.dataUpdatedAt,
+    sources: ov.sources.map((s) => ({
+      key: s.key, label: s.label,
+      lastSuccessAt: s.lastSuccessAt, lastPostAt: s.lastPostAt,
+      totalPosts: s.totalPosts,
+      consecutiveFailures: s.consecutiveFailures,
+      nextRetryAt: s.nextRetryAt,
+      nextRunAt: s.nextRunAt || ov.nextRunAt,
+      ...(isAdmin ? { lastAttemptAt: s.lastAttemptAt, lastCount: s.lastCount, failCount: s.failCount, lastError: s.lastError } : {}),
+    })),
+    ...(isAdmin ? { backlog: ov.backlog } : {}),
+  };
+}
+
+function getApiPerfStats() {
+  const arr = [...apiTimings].sort((a, b) => a - b);
+  const pct = (q) => (arr.length ? Math.round(arr[Math.min(arr.length - 1, Math.floor(arr.length * q))]) : 0);
+  return { samples: arr.length, p50Ms: pct(0.5), p95Ms: pct(0.95) };
 }
 
 async function handleApi(req, res, url, ctx) {
   const p = url.pathname;
-  const { ip, ipHash, stableIpHash, searchAbortController } = ctx;
+  const { ip, ipHash, monthlyIpHash, monthlyPrevIpHash, requestId, searchAbortController } = ctx;
+  const adminOk = isAuthorizedAdmin(req, ip);
+
+  if (
+    p === "/api/events" || p === "/api/reports" || p === "/api/reports/status" ||
+    p === "/api/health" || p === "/api/admin/reports" || p === "/api/admin/verify" || p === "/api/admin/audit" ||
+    /^\/api\/skills\/[^/]+\/(download\/skill-md|download\/bundle|export)$/.test(p)
+  ) {
+    const handled = await handleTrustApi(req, res, url, ctx, { sendJson, readBody });
+    if (handled) return;
+  }
 
   if (req.method === "GET" && p === "/api/bootstrap") {
-    reconcileRuns();
     const lastRun = getLastRun();
     const catCounts = getCategoryCounts();
-    return sendJson(res, 200, {
+    const rawOverview = getSourceOverview();
+    const publicPayload = {
       categories: CATEGORIES.map((c) => ({ ...c, count: catCounts[c.key] || 0 })),
       stats: getStats(),
-      recentRuns: db.prepare("SELECT * FROM runs ORDER BY id DESC LIMIT 8").all().map((r) => ({
-        id: r.id, startedAt: r.started_at, finishedAt: r.finished_at, status: r.status, stats: JSON.parse(r.stats || "{}"), log: JSON.parse(r.log || "[]").slice(-30).map((e) => (typeof e === "string" ? e : e.text)),
-      })),
-      lastRun: lastRun ? { startedAt: lastRun.started_at, finishedAt: lastRun.finished_at, status: lastRun.status, stats: JSON.parse(lastRun.stats || "{}") } : null,
-      crawl: getCrawlStatus(),
+      lastRun: lastRun ? { startedAt: lastRun.started_at, finishedAt: lastRun.finished_at, status: lastRun.status } : null,
+      crawl: { running: crawlState.running, stage: crawlState.stage, stageLabel: crawlState.stageLabel },
       schedule: getScheduleInfo(),
-      sourceOverview: getSourceOverview(),
-      llmBudget: getLlmBudgetSnapshot(config.searchLlmDailyBudget, Number(process.env.CRAWL_LLM_DAILY_BUDGET || 20000)),
-      backlog: getTaskBacklogStats(),
-      modelConfigured: !!config.kimiApiKey,
-      adminEnabled: isAuthorizedAdmin(req, ip),
-    });
+      sourceOverview: buildPublicSourceOverview(rawOverview, adminOk),
+      modelConfigured: !!(config.kimiSearchApiKey || config.kimiApiKey),
+      adminEnabled: adminOk,
+    };
+    if (adminOk) {
+      const h = getCachedHealthReport(30_000);
+      publicPayload.recentRuns = db.prepare("SELECT * FROM runs ORDER BY id DESC LIMIT 8").all().map((r) => ({
+        id: r.id, startedAt: r.started_at, finishedAt: r.finished_at, status: r.status, stats: JSON.parse(r.stats || "{}"), log: JSON.parse(r.log || "[]").slice(-30).map((e) => (typeof e === "string" ? e : e.text)),
+      }));
+      publicPayload.llmBudget = getLlmBudgetSnapshot(config.searchLlmDailyBudget, config.crawlLlmDailyBudget);
+      publicPayload.backlog = rawOverview.backlog;
+      publicPayload.health = { ok: h.ok, checks: h.checks, funnel: h.funnel, riskDistribution: h.riskDistribution, byVerificationState: h.byVerificationState, installVerifiedCount: h.installVerifiedCount, licenseIdentifiedCount: h.licenseIdentifiedCount, noRepoDescCount: h.noRepoDescCount, verifyRuntime: h.verifyRuntime };
+      publicPayload.apiPerf = getApiPerfStats();
+      publicPayload.semanticStatus = getSemanticStatus();
+      publicPayload.searchHistoryStats = getSearchHistoryStats();
+    }
+    return sendJson(res, 200, publicPayload);
   }
 
   if (req.method === "GET" && p === "/api/sources") {
-    return sendJson(res, 200, getSourceOverview());
+    return sendJson(res, 200, buildPublicSourceOverview(getSourceOverview(), adminOk));
   }
 
   if (req.method === "GET" && p === "/api/skills") {
     const rl = rateLimit(ip, "skills", { capacity: 60, refillPerSec: 2 });
     if (!rl.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(rl.retryAfter) });
-    return sendJson(res, 200, listSkills(url.searchParams));
+    const out = listSkills(url.searchParams);
+    return sendJson(res, 200, { ...out, eventTokens: issueEventTokensForSkills(out.items, ip) });
   }
 
   if (req.method === "GET" && p.startsWith("/api/skills/")) {
     const rl = rateLimit(ip, "detail", { capacity: 60, refillPerSec: 3 });
     if (!rl.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(rl.retryAfter) });
     const id = decodeURIComponent(p.slice("/api/skills/".length));
-    let row = db.prepare("SELECT * FROM skills WHERE id = ? OR (repo = ? AND path = 'SKILL.md') LIMIT 1").get(id, id);
-    if (!row) return sendJson(res, 404, { error: "Skill not found" });
-    const visited = new Set([row.id]);
-    while (row.duplicate_of && !visited.has(row.duplicate_of)) {
-      visited.add(row.duplicate_of);
-      const next = db.prepare("SELECT * FROM skills WHERE id = ?").get(row.duplicate_of);
-      if (!next) break;
-      row = next;
-    }
-    const [decorated] = decorateSkills([row]);
-    const mentions = getMentionsForSkill(row.id).map((m) => ({ ...m, snippet: (m.content || "").slice(0, 700) }));
-    const relatedRows = db.prepare("SELECT * FROM skills WHERE category = ? AND id != ? AND duplicate_of IS NULL ORDER BY stars DESC LIMIT 6").all(row.category, row.id);
-    const uv = getUserVotes(stableIpHash)[row.id] || { up: 0, save: 0 };
-    return sendJson(res, 200, {
-      skill: { ...decorated, skillMd: row.skill_md, capabilities: decorated.capabilities, myVotes: uv },
-      mentions,
-      related: decorateSkills(relatedRows),
-    });
+    const row = resolveSkillDetailRow(id);
+    if (!row || row.takedown_status === "removed") return sendJson(res, 404, { error: "Skill not found" });
+    const detailPayload = buildFullSkillDetailPayload(row, { monthlyIpHash, monthlyPrevIpHash, ip, decorateSkills });
+    return sendJson(res, 200, { ...detailPayload, eventTokens: { [row.id]: detailPayload.eventTokens } });
   }
 
   if (req.method === "GET" && p === "/api/search/results") {
+    const rl = rateLimit(ip, "search_page", { capacity: 60, refillPerSec: 2 });
+    if (!rl.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(rl.retryAfter) });
     const cacheKey = url.searchParams.get("key") || "";
     if (!/^[a-f0-9]{40}$/.test(cacheKey)) return sendJson(res, 400, { error: "无效的查询标识" });
     const result = getCachedSearch(cacheKey);
-    if (!result) return sendJson(res, 404, { error: "缓存已过期，请重新检索" });
+    if (!result || !result._query) return sendJson(res, 404, { error: "缓存已过期，请重新检索" });
     const params = Object.fromEntries(url.searchParams.entries());
     const view = result._query
-      ? queryFullSearchResults(result._query, params, { sharedResult: result })
+      ? queryFullSearchResults(result._query, { ...params, _signals: getSignalsFromResult(result) }, { sharedResult: result })
       : applySearchQuery(result, params);
     return sendJson(res, 200, {
       ...view,
@@ -282,6 +436,7 @@ async function handleApi(req, res, url, ctx) {
       stages: result.stages || null,
       notes: result.notes || [],
       fromCache: true,
+      eventTokens: issueEventTokensForSkills([...(view.items || []), ...(view.bridgeItems || [])], ip),
     });
   }
 
@@ -293,9 +448,8 @@ async function handleApi(req, res, url, ctx) {
     const wantsAi = body.ai === true;
     const rl = rateLimit(ip, "search", { capacity: 8, refillPerSec: 0.12 });
     if (!rl.ok) return sendJson(res, 429, { error: `检索请求过于频繁，请约 ${rl.retryAfter} 秒后重试`, retryAfter: rl.retryAfter }, { "retry-after": String(rl.retryAfter) });
-    if (wantsAi && !checkDailySearchQuota(ipHash)) {
-      return sendJson(res, 429, { error: "你今日的 AI 深度检索次数已达上限，可直接使用零 Token 本地检索或明日再来", quotaExceeded: true });
-    }
+    // Per-IP AI quota is checked inside naturalSearch immediately before an actual
+    // model dispatch (cache hits and injection-blocked prompts are never billed).
 
     const timeoutMs = 36000;
     const timer = setTimeout(() => {
@@ -305,17 +459,46 @@ async function handleApi(req, res, url, ctx) {
       if (!res.writableEnded) searchAbortController.abort();
     });
 
-    let result;
-    try {
-      result = await naturalSearch(query, { forceRerank: wantsAi, filters: body.filters || {}, signal: searchAbortController.signal });
-    } catch (e) {
-      result = await naturalSearch(query, { forceRerank: false, filters: body.filters || {}, skipCache: true, signal: searchAbortController.signal });
-      result.fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded" : "error";
-    } finally {
-      clearTimeout(timer);
-    }
     const f = body.filters || {};
-    const view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0 }, { sharedResult: result });
+    let result, view;
+    if (!wantsAi) {
+      try {
+        view = await runLocalViewSearch(query, { ...f, filters: f }, { limit: 30 });
+        result = view;
+      } catch (e) {
+        result = await naturalSearch(query, { forceRerank: false, filters: f, skipCache: true, signal: searchAbortController.signal });
+        result.fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded" : "error";
+        view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0, _signals: getSignalsFromResult(result) }, { sharedResult: result });
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      try {
+        result = await naturalSearch(query, { forceRerank: true, filters: f, signal: searchAbortController.signal, quotaIdentity: ipHash });
+        view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0, _signals: getSignalsFromResult(result) }, { sharedResult: result });
+      } catch (e) {
+        result = await runLocalViewSearch(query, { ...f, filters: f }, { skipCache: true, limit: 30 }).catch(() => null);
+        if (!result) {
+          result = await naturalSearch(query, { forceRerank: false, filters: f, skipCache: true, signal: searchAbortController.signal });
+          view = queryFullSearchResults(query, { ...f, limit: 30, offset: 0, _signals: getSignalsFromResult(result) }, { sharedResult: result });
+        } else {
+          view = result;
+        }
+        result.fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded" : (result.fallbackReason || "error");
+        view.fallbackReason = result.fallbackReason;
+        view.mode = "local";
+        view.llmApplied = false;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const dev = String(req.headers["user-agent"] || "").includes("Mobile") ? "mobile" : "desktop";
+    recordEvent({ event: "search", page: "search", device: dev, query });
+    if ((view.total || 0) === 0) recordEvent({ event: "search_zero", page: "search", device: dev, query });
+    if (!wantsAi) {
+      const toRecord = (view.items || []).slice(0, 16);
+      void recordSearchHistory(query, toRecord, { ipHash, structure: result?.queryInfo?.structure || null }).catch(() => {});
+    }
     const votes = getVotesMap();
     const cacheKey = result.cacheKey;
     return sendJson(res, 200, {
@@ -324,6 +507,7 @@ async function handleApi(req, res, url, ctx) {
       llmApplied: result.llmApplied,
       fallbackReason: result.fallbackReason || null,
       aiRequested: wantsAi,
+      ...(result.quotaExceeded ? { quotaExceeded: true } : {}),
       fromCache: !!result.fromCache,
       queryInfo: result.queryInfo,
       searchedCount: result.searchedCount,
@@ -331,6 +515,7 @@ async function handleApi(req, res, url, ctx) {
       notes: result.notes || [],
       stages: result.stages || null,
       items: view.items.map((s) => ({ ...s, votes: votes[s.id] || s.votes || { up: 0, save: 0 } })),
+      eventTokens: issueEventTokensForSkills([...(view.items || []), ...(view.bridgeItems || [])], ip),
     });
   }
 
@@ -340,40 +525,67 @@ async function handleApi(req, res, url, ctx) {
     const body = await readBody(req);
     const { id, kind } = body;
     if (!id || !["up", "save"].includes(kind)) return sendJson(res, 400, { error: "Invalid feedback" });
-    if (!checkDailyVoteQuota(stableIpHash)) return sendJson(res, 429, { error: "今日投票次数已达上限" });
+    if (!checkDailyVoteQuota(monthlyIpHash)) return sendJson(res, 429, { error: "今日投票次数已达上限" });
     const exists = db.prepare("SELECT 1 AS x FROM skills WHERE id = ?").get(String(id));
     if (!exists) return sendJson(res, 404, { error: "Skill not found" });
-    const r = toggleVote(String(id), kind, stableIpHash);
+    const r = toggleVote(String(id), kind, [monthlyIpHash, monthlyPrevIpHash]);
+    if (r.active) recordEvent({ event: kind === "up" ? "vote_up" : "vote_save", skillId: String(id), page: "list", ipHash: monthlyIpHash, verified: 1 });
     return sendJson(res, 200, { id, kind, count: r.count, active: r.active });
   }
 
   if (req.method === "POST" && p === "/api/crawl") {
-    if (!isAuthorizedAdmin(req, ip)) return sendJson(res, 403, { error: "无权限触发抓取：需要管理口令或本机访问" });
+    if (!adminOk) {
+      recordAdminAudit({ requestId, actor: "anon", action: "crawl_start_denied", target: "crawl", ipHash: monthlyIpHash, result: "denied" });
+      return sendJson(res, 403, { error: "无权限触发抓取：需要管理口令或本机访问" });
+    }
     reconcileRuns();
     if (crawlState.running || getActiveExternalRun()) return sendJson(res, 409, { error: "Already running", crawl: getCrawlStatus() });
-    runPipeline().catch((e) => console.error("Background pipeline error:", e.message));
+    recordAdminAudit({ requestId, actor: config.adminToken ? "token-admin" : "local-admin", action: "crawl_start", target: "crawl", ipHash: monthlyIpHash, result: "started" });
+    runPipeline().catch((e) => {
+      logEvent("crawl_failed", { error: e.message, requestId });
+      recordAdminAudit({ requestId, actor: "system", action: "crawl_error", target: "crawl", detail: { message: e.message }, ipHash: monthlyIpHash, result: "error" });
+    });
     return sendJson(res, 202, { started: true, crawl: getCrawlStatus() });
   }
 
   if (req.method === "POST" && p === "/api/crawl/stop") {
-    if (!isAuthorizedAdmin(req, ip)) return sendJson(res, 403, { error: "无权限中止抓取：需要管理口令或本机访问" });
+    if (!adminOk) {
+      recordAdminAudit({ requestId, actor: "anon", action: "crawl_stop_denied", target: "crawl", ipHash: monthlyIpHash, result: "denied" });
+      return sendJson(res, 403, { error: "无权限中止抓取：需要管理口令或本机访问" });
+    }
     const ext = getActiveExternalRun();
     if (!crawlState.running && ext && ext.pid) {
       try { process.kill(ext.pid, "SIGTERM"); } catch {}
     }
     cancelPipeline();
+    recordAdminAudit({ requestId, actor: config.adminToken ? "token-admin" : "local-admin", action: "crawl_stop", target: "crawl", ipHash: monthlyIpHash, result: "ok" });
     return sendJson(res, 200, { cancelled: true });
   }
 
   if (req.method === "GET" && p === "/api/crawl/status") {
-    return sendJson(res, 200, getCrawlStatus());
+    if (!adminOk) {
+      return sendJson(res, 200, {
+        running: crawlState.running || !!getActiveExternalRun(),
+        stage: crawlState.running ? crawlState.stage : "idle",
+        stageLabel: crawlState.running ? "后台定时更新运行中" : "定时任务自动更新",
+      });
+    }
+    return sendJson(res, 200, getCrawlStatus({ includeLogs: true, includeInternal: true }));
   }
 
   if (req.method === "GET" && p === "/api/posts") {
     const platform = url.searchParams.get("platform") || "";
     const linkedOnly = url.searchParams.get("linked") === "1";
     const limit = Math.min(80, Math.max(1, parseInt(url.searchParams.get("limit") || "30", 10) || 30));
-    const offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+    let offset = Math.max(0, parseInt(url.searchParams.get("offset") || "0", 10) || 0);
+    const cursorRaw = String(url.searchParams.get("cursor") || "");
+    if (cursorRaw) {
+      const cur = parseInt(cursorRaw, 10);
+      if (!Number.isFinite(cur) || cur < 0) return sendJson(res, 400, { error: "无效的 cursor" });
+      offset = Math.min(config.postMaxOffset, cur);
+    } else {
+      offset = Math.min(config.postMaxOffset, offset);
+    }
     let where = "1=1";
     const args = [];
     if (platform) {
@@ -381,16 +593,35 @@ async function handleApi(req, res, url, ctx) {
       args.push(platform);
     }
     if (linkedOnly) where += " AND EXISTS (SELECT 1 FROM mentions m WHERE m.post_id = p.id)";
+    const q = String(url.searchParams.get("q") || "").trim().slice(0, 60);
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, "\\$&")}%`;
+      where += " AND (p.title LIKE ? ESCAPE '\\' OR p.content LIKE ? ESCAPE '\\' OR p.author LIKE ? ESCAPE '\\')";
+      args.push(like, like, like);
+    }
+    const time = url.searchParams.get("time") || "";
+    if (time === "7d" || time === "30d") {
+      where += " AND COALESCE(p.created_at, p.fetched_at) >= datetime('now', ?)";
+      args.push(time === "7d" ? "-7 days" : "-30 days");
+    }
+    const orderSql = {
+      default: `linked_count DESC,
+        CASE WHEN p.platform IN ('x','reddit') THEN 0 WHEN p.platform IN ('hackernews','v2ex') THEN 1 ELSE 2 END,
+        p.score DESC, p.fetched_at DESC`,
+      hot: `CASE p.platform WHEN 'github' THEN COALESCE(p.stars, p.likes, p.score, 0)
+                                  ELSE COALESCE(NULLIF(p.likes, -1), p.stars, p.score, 0) END DESC,
+            linked_count DESC, COALESCE(p.created_at, p.fetched_at) DESC`,
+      comments: `COALESCE(p.comments, 0) DESC, linked_count DESC, COALESCE(p.created_at, p.fetched_at) DESC`,
+      recent: `COALESCE(p.created_at, p.fetched_at) DESC, linked_count DESC`,
+      skills: `linked_count DESC, p.score DESC, COALESCE(p.created_at, p.fetched_at) DESC`,
+    }[url.searchParams.get("sort") || "default"] || null;
+    if (!orderSql) return sendJson(res, 400, { error: "不支持的排序方式" });
     const total = db.prepare(`SELECT COUNT(*) AS c FROM posts p WHERE ${where}`).get(...args).c;
     const posts = db.prepare(`
       SELECT p.*,
         (SELECT COUNT(*) FROM mentions m WHERE m.post_id = p.id) AS linked_count
       FROM posts p WHERE ${where}
-      ORDER BY
-        (CASE WHEN (SELECT COUNT(*) FROM mentions m WHERE m.post_id = p.id) > 0 THEN 1 ELSE 0 END) DESC,
-        CASE WHEN p.platform IN ('x','reddit') THEN 0 WHEN p.platform IN ('hackernews','v2ex') THEN 1 ELSE 2 END,
-        p.score DESC,
-        p.fetched_at DESC
+      ORDER BY ${orderSql}
       LIMIT ? OFFSET ?
     `).all(...args, limit, offset);
     const skillStmt = db.prepare(`
@@ -398,9 +629,7 @@ async function handleApi(req, res, url, ctx) {
       WHERE m.post_id = ? AND s.duplicate_of IS NULL
     `);
     const noteStmt = db.prepare("SELECT skill_id, note FROM mentions WHERE post_id = ?");
-    return sendJson(res, 200, {
-      total,
-      items: posts.map((post) => {
+    const pageItems = posts.map((post) => {
         const noteMap = new Map(noteStmt.all(post.id).map((n) => [n.skill_id, n.note]));
         return {
           id: post.id,
@@ -409,74 +638,183 @@ async function handleApi(req, res, url, ctx) {
           url: post.url,
           author: post.author,
           score: post.score,
+          stars: post.stars ?? null,
+          likes: post.likes ?? null,
+          comments: post.comments ?? null,
           content: (post.content || "").slice(0, 2400),
           createdAt: post.created_at,
           skills: skillStmt.all(post.id).map((s) => ({ ...s, note: noteMap.get(s.id) || "" })),
         };
-      }),
+    });
+    const nextOffset = offset + limit;
+    return sendJson(res, 200, {
+      total,
+      items: pageItems,
+      nextCursor: nextOffset < Math.min(total, config.postMaxOffset) ? String(nextOffset) : null,
     });
   }
 
   return sendJson(res, 404, { error: "Not found" });
 }
 
+function resolveSkillDetailRow(id) {
+  let row = db.prepare("SELECT * FROM skills WHERE id = ? OR (repo = ? AND path = 'SKILL.md') LIMIT 1").get(id, id);
+  if (!row) return null;
+  const visited = new Set([row.id]);
+  while (row.duplicate_of && !visited.has(row.duplicate_of)) {
+    visited.add(row.duplicate_of);
+    const next = db.prepare("SELECT * FROM skills WHERE id = ?").get(row.duplicate_of);
+    if (!next) break;
+    row = next;
+  }
+  return row;
+}
+
 export function createAppServer() {
   const server = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    if (url.pathname.startsWith("/api/")) {
+    const reqStart = Date.now();
+    const requestId = crypto.randomUUID();
+    res.setHeader("x-request-id", requestId);
+    let routeLabel = "other";
+    let rateLimitedHit = false;
+    const origWriteHead = res.writeHead.bind(res);
+    res.writeHead = (status, ...args) => {
+      if (status === 429) rateLimitedHit = true;
+      return origWriteHead(status, ...args);
+    };
+    const logRequest = () => {
+      const ms = Date.now() - reqStart;
+      if (urlSafePathname(req)) recordApiTiming(ms);
+      if (rateLimitedHit || res.statusCode >= 500 || urlSafePathname(req).startsWith("/api/")) {
+        logEvent("http_request", {
+          requestId,
+          route: routeLabel,
+          method: String(req.method || "").slice(0, 10),
+          status: res.statusCode,
+          durationMs: ms,
+          rateLimited: rateLimitedHit,
+          queueBacklog: crawlState.running ? 1 : 0,
+        });
+      }
+      if (res.statusCode >= 500) {
+        const nowMs = Date.now();
+        http5xxWindow.push(nowMs);
+        while (http5xxWindow.length && nowMs - http5xxWindow[0] > 15 * 60_000) http5xxWindow.shift();
+        if (http5xxWindow.length >= 20) pushOpsAlert("http_5xx_spike", `近 15 分钟 5xx 响应达到 ${http5xxWindow.length} 次`);
+      }
+    };
+    res.on("finish", logRequest);
+    try {
+      const url = new URL(req.url, "http://" + (req.headers.host || "localhost"));
+      routeLabel = url.pathname.startsWith("/api/") ? url.pathname.replace(/[A-Za-z0-9_-]{16,}/g, ":id").slice(0, 80) : (url.pathname.startsWith("/skill/") ? "/skill/:id" : url.pathname.slice(0, 60));
       if (!isAllowedHostHeader(req)) return sendJson(res, 403, { error: "非法的 Host 请求头" });
       const ip = getClientIp(req);
-      if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE") {
-        if (!isSameOrigin(req)) return sendJson(res, 403, { error: "跨站请求被拒绝" });
-        const ct = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-        if (ct !== "application/json") return sendJson(res, 415, { error: "Content-Type 必须为 application/json" });
-        const apiLimit = rateLimit(ip, "api_post", { capacity: 30, refillPerSec: 1 });
-        if (!apiLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(apiLimit.retryAfter) });
-      } else {
-        const getLimit = rateLimit(ip, "api_get", { capacity: 240, refillPerSec: 8 });
-        if (!getLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(getLimit.retryAfter) });
+      if (url.pathname.startsWith("/api/")) {
+        if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE") {
+          if (!isSameOrigin(req)) return sendJson(res, 403, { error: "跨站请求被拒绝" });
+          const ct = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+          if (ct !== "application/json") return sendJson(res, 415, { error: "Content-Type 必须为 application/json" });
+          const apiLimit = rateLimit(ip, "api_post", { capacity: 30, refillPerSec: 1 });
+          if (!apiLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(apiLimit.retryAfter) });
+        } else {
+          const getLimit = rateLimit(ip, "api_get", { capacity: 240, refillPerSec: 8 });
+          if (!getLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(getLimit.retryAfter) });
+        }
+        const ctx = {
+          requestId,
+          ip,
+          ipHash: hashIp(ip),
+          monthlyIpHash: hashIpMonthly(ip),
+          monthlyPrevIpHash: hashIpMonthlyPrev(ip),
+          searchAbortController: new AbortController(),
+          getOpsAlerts: () => [...opsAlerts],
+        };
+        return await handleApi(req, res, url, ctx);
       }
-      const ctx = {
-        ip,
-        ipHash: hashIp(ip),
-        stableIpHash: hashIpStable(ip),
-        searchAbortController: new AbortController(),
-      };
-      return await handleApi(req, res, url, ctx);
-    }
 
-    let relPath = decodeURIComponent(url.pathname);
-    if (relPath === "/") relPath = "/index.html";
-    const filePath = path.resolve(publicDir, "." + relPath);
-    if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
-      res.writeHead(403);
-      return res.end("Forbidden");
+      const isStaticAsset = /^\/(?:fonts\/|js\/)/.test(url.pathname)
+        || /\.(?:woff2?|css|m?js|json|svg|png|jpe?g|webp|ico)$/i.test(url.pathname);
+      if (!isStaticAsset) {
+        const pageLimit = rateLimit(ip, "page_get", { capacity: 150, refillPerSec: 5 });
+        if (!pageLimit.ok) return sendJson(res, 429, { error: "请求过于频繁，请稍后再试" }, { "retry-after": String(pageLimit.retryAfter) });
+      }
+
+      if (req.method === "GET" && url.pathname === "/sitemap.xml") {
+        return sendBufferText(res, 200, "application/xml; charset=utf-8", renderSitemapXml(req));
+      }
+      if (req.method === "GET" && url.pathname === "/robots.txt") {
+        const origin = resolvePublicOrigin(req);
+        return sendBufferText(res, 200, "text/plain; charset=utf-8", `User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: ${origin}/sitemap.xml
+`);
+      }
+      const skillPageMatch = url.pathname.match(/^\/skill\/([^/]+)$/);
+      if (req.method === "GET" && skillPageMatch) {
+        const out = renderSkillPageHtml(req, decodeURIComponent(skillPageMatch[1]));
+        return sendHtml(res, out.status, out.html, out.cspHash);
+      }
+      if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+        return sendHtml(res, 200, renderVersionedIndexHtml());
+      }
+
+      let relPath = decodeURIComponent(url.pathname);
+      const filePath = path.resolve(publicDir, "." + relPath);
+      if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) {
+        res.writeHead(403);
+        return res.end("Forbidden");
+      }
+      const fileOut = readVersionedPublicFile(filePath, url, req.headers);
+      if (fileOut) {
+        const { body, headers, ext } = fileOut;
+        if (fileOut.notModified) {
+          res.writeHead(304, headers);
+          return res.end();
+        }
+        if ([".html", ".css", ".js", ".mjs", ".json"].includes(ext) && body.length >= 1024 && /\bgzip\b/.test(String(req.headers["accept-encoding"] || ""))) {
+          const gz = zlib.gzipSync(body, { level: 6 });
+          headers["content-encoding"] = "gzip";
+          headers["vary"] = "Accept-Encoding";
+          headers["content-length"] = String(gz.length);
+          res.writeHead(200, headers);
+          return res.end(gz);
+        }
+        headers["content-length"] = String(body.length);
+        res.writeHead(200, headers);
+        return res.end(body);
+      }
+      res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+    } catch (e) {
+      if (!res.writableEnded) {
+        const extra = e.closeConnection ? { connection: "close" } : {};
+        sendJson(res, e.status || 500, { error: e.status && e.status < 500 ? e.message : "服务暂时繁忙，请稍后再试", requestId }, extra);
+        if (e.closeConnection) {
+          res.on("finish", () => res.socket?.destroySoon?.() || res.socket?.destroy());
+        }
+      }
+      if (!e.status || e.status >= 500) {
+        logEvent("http_error", { requestId, route: routeLabel, code: e.code || e.name || "Error", status: e.status || 500, message: e.message });
+      }
     }
-    if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      const ext = path.extname(filePath).toLowerCase();
-      const headers = {
-        "content-type": MIME[ext] || "application/octet-stream",
-        "x-content-type-options": "nosniff",
-        "x-frame-options": "DENY",
-        "referrer-policy": "strict-origin-when-cross-origin",
-        "content-security-policy": "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-      };
-      if (ext === ".woff2" || ext === ".woff") headers["cache-control"] = "public, max-age=604800";
-      res.writeHead(200, headers);
-      return fs.createReadStream(filePath).pipe(res);
-    }
-    res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-    res.end("Not found");
-  } catch (e) {
-    if (!res.writableEnded) {
-      sendJson(res, e.status || 500, { error: e.status && e.status < 500 ? e.message : "服务暂时繁忙，请稍后再试" });
-    }
-    if (!e.status || e.status >= 500) console.error("Server error:", e.code || e.name || "Error", e.message);
-  }
   });
 
+  server.requestTimeout = config.serverRequestTimeoutMs;
+  server.headersTimeout = Math.min(config.serverHeadersTimeoutMs, Math.max(1000, config.serverRequestTimeoutMs - 1000));
+  server.keepAliveTimeout = config.serverKeepAliveTimeoutMs;
+  server.keepAliveTimeoutBuffer = Math.min(2000, Math.max(500, Math.floor(config.serverKeepAliveTimeoutMs * 0.3)));
+  server.maxRequestsPerSocket = 200;
+  server.maxConnections = config.serverMaxConnections;
+  server.setTimeout(60_000);
   return server;
+}
+
+function urlSafePathname(req) {
+  const raw = String(req.url || "/");
+  const q = raw.indexOf("?");
+  return (q === -1 ? raw : raw.slice(0, q)).slice(0, 80);
 }
 
 export function scheduleCrawl() {
@@ -491,7 +829,13 @@ export function scheduleCrawl() {
       try {
         await runPipeline();
       } catch (e) {
-        console.error("Scheduled crawl error:", e.message);
+        logEvent("scheduled_crawl_failed", { error: e.message });
+      }
+      try {
+        const { refreshPostMetrics } = await import("./post-metrics.mjs");
+        await refreshPostMetrics({ limit: 400 });
+      } catch (e) {
+        logEvent("scheduled_post_metrics_failed", { error: e.message });
       }
     }
     scheduleCrawl();
@@ -504,21 +848,33 @@ export function startServer({ port = config.port, host = config.host } = {}) {
   server.listen(port, host, () => {
     console.log(`skills-catch listening on http://${host}:${server.address().port}`);
     scheduleCrawl();
-    const warmSearchTimer = setTimeout(() => {
-      try { getSearchIndex(listSkillsForSearch()); } catch {}
+    const warmTimer = setTimeout(() => {
+      try {
+        reconcileRuns();
+        backfillSourceHealthFromHistory();
+        backfillInitialTrustFields();
+        refreshAllVerificationStates();
+        getSearchIndex(listSkillsForSearch());
+        getCachedHealthReport(1000, { force: true });
+        warmSemanticSearch(listSkillsForSearch())
+          .then(() => ensureSeedHistorySeeded())
+          .catch(() => {});
+      } catch (e) {
+        logEvent("startup_maintenance_failed", { error: e.message });
+      }
     }, 800);
-    warmSearchTimer.unref();
-    const startupPruneTimer = setTimeout(() => {
-      try { pruneOldData(); } catch {}
+    warmTimer.unref();
+    const startupSweepTimer = setTimeout(() => {
+      try { pruneOldData(); runMaintenanceSweep(); } catch {}
     }, 15_000);
-    startupPruneTimer.unref();
-    const cleanupTimer = setInterval(() => {
-      try { pruneOldData(); } catch {}
-    }, 6 * 3600 * 1000);
-    cleanupTimer.unref();
+    startupSweepTimer.unref();
+    const maintenanceTimer = setInterval(runMaintenanceSweep, 15 * 60 * 1000);
+    maintenanceTimer.unref();
   });
   return server;
 }
+
+export { createOnlineBackup };
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) startServer();

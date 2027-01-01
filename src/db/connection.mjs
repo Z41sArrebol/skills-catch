@@ -13,6 +13,7 @@ const dbPath = process.env.SKILLS_CATCH_DB_PATH
   : path.join(DATA_DIR, "skills.db");
 
 export const db = new DatabaseSync(dbPath);
+try { fs.chmodSync(dbPath, 0o600); } catch {}
 let txDepth = 0;
 let txSavepoint = 0;
 

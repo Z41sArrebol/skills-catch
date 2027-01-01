@@ -128,6 +128,7 @@ export async function crawlReddit(signal, onLog = () => {}) {
               title: (titleEl.innerText || titleEl.textContent || "").trim(),
               body,
               scoreText: el.querySelector(".post_score")?.innerText?.trim() || "0",
+              commentsText: el.querySelector(".post_comments")?.getAttribute("title") || el.querySelector(".post_comments")?.innerText?.trim() || "",
               createdTitle: el.querySelector(".created")?.getAttribute("title") || "",
               author: el.querySelector(".post_author")?.innerText?.trim() || "",
               ghLinks: [...el.querySelectorAll('a[href*="github.com"]')].map((a) => a.href),
@@ -156,6 +157,8 @@ export async function crawlReddit(signal, onLog = () => {}) {
               author: it.author.replace(/^u\//, ""),
               content: [it.body, it.ghLinks.filter((h) => !h.includes("archive.is")).join(" ")].filter(Boolean).join("\n").slice(0, 12000),
               score: parseScore(it.scoreText),
+              likes: parseScore(it.scoreText),
+              comments: it.commentsText ? parseScore(it.commentsText) : null,
               created_at: createdAt,
             });
             count++;
@@ -192,6 +195,9 @@ export async function crawlReddit(signal, onLog = () => {}) {
             if (!ok) continue;
             const detail = await tab.evaluate(() => {
               const postBody = document.querySelector(".post_body")?.innerText?.trim() || "";
+              const scoreEl = document.querySelector(".post_score");
+              const scoreText = scoreEl?.getAttribute("title") || [...(scoreEl?.childNodes || [])].find((n) => n.nodeType === 3)?.textContent?.trim() || "";
+              const commentText = document.querySelector("#comment_count")?.textContent || "";
               const seen = new Set();
               const comments = [];
               for (const el of document.querySelectorAll(".comment .comment_body, .comment > .md, .comment_body")) {
@@ -205,11 +211,13 @@ export async function crawlReddit(signal, onLog = () => {}) {
               const links = [...document.querySelectorAll("a[href]")]
                 .map((a) => a.getAttribute("href") || "")
                 .filter((h) => h.includes("github.com/") && !h.includes("archive.is"));
-              return { postBody, comments: comments.join("\n").slice(0, 10000), links: [...new Set(links)] };
+              return { postBody, scoreText, commentText, comments: comments.join("\n").slice(0, 10000), links: [...new Set(links)] };
             });
             const p = postsMap.get(c.id);
             if (p) {
               p.content = [detail.postBody, detail.links.join(" "), detail.comments].filter(Boolean).join("\n\n").slice(0, 24000);
+              if (detail.scoreText) { p.likes = parseScore(detail.scoreText); p.score = p.likes; }
+              if (detail.commentText) p.comments = parseScore(detail.commentText);
             }
             await sleep(400, signal);
           } catch (e) {

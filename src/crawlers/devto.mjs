@@ -36,6 +36,8 @@ export async function crawlDevto(signal, onLog = () => {}) {
           author: item.user?.username || "",
           content: `${title}\n\n${body.slice(0, 20000)}`,
           score: item.positive_reactions_count || 0,
+          likes: item.positive_reactions_count || 0,
+          comments: item.comments_count ?? null,
           created_at: item.published_at || null,
         });
       }

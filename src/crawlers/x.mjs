@@ -1,7 +1,7 @@
 import { chromium } from "playwright-core";
 import { httpText, httpJson, httpRequest, sleep, findChromeExecutable, config } from "../env.mjs";
 import { getGithubToken } from "../github.mjs";
-import { isAbortError, makeAbortError, sleepOrAbort, throwIfAborted, errorKind } from "./common.mjs";
+import { isAbortError, makeAbortError, sleepOrAbort, throwIfAborted, errorKind, tweetCreatedAt } from "./common.mjs";
 
 const SEARCH_QUERIES = [
   'site:x.com "SKILL.md" github',
@@ -252,7 +252,9 @@ function tweetToPost(t, fallbackId, fallbackUser) {
     author: user,
     content: content.slice(0, 24000),
     score: t.likes || 0,
-    created_at: t.created_at ? new Date(t.created_at).toISOString() : null,
+    likes: t.likes || 0,
+    comments: Number.isFinite(Number(t.replies)) ? Number(t.replies) : null,
+    created_at: tweetCreatedAt(id, t.created_at),
   };
 }
 
@@ -289,7 +291,9 @@ function parseGqlTweets(node, out) {
           author: screenName,
           content: content.slice(0, 24000),
           score: legacy.favorite_count || 0,
-          created_at: legacy.created_at ? new Date(legacy.created_at).toISOString() : null,
+          likes: legacy.favorite_count || 0,
+          comments: legacy.reply_count ?? null,
+          created_at: tweetCreatedAt(restId, legacy.created_at),
         });
       }
     } catch (e) {

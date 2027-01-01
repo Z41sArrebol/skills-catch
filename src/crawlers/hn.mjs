@@ -13,6 +13,7 @@ export async function crawlHN(signal, onLog = () => {}) {
       const data = await httpJson(url, { proxy: false, timeoutMs: 20000, signal });
       tracker.ok();
       for (const hit of data.hits || []) {
+        if (hit.type !== "story" && (hit.comment_text || !hit.title || hit.points == null)) continue;
         const text = hit.comment_text || hit.story_text || "";
         const title = hit.title || hit.story_title || "";
         const full = `${title}\n${text.replace(/<[^>]+>/g, " ").replace(/&#x2F;/g, "/")}`;
@@ -25,6 +26,8 @@ export async function crawlHN(signal, onLog = () => {}) {
           author: hit.author || "",
           content: full.slice(0, 12000),
           score: hit.points || 0,
+          likes: hit.points || 0,
+          comments: hit.num_comments ?? null,
           created_at: hit.created_at || null,
         });
       }

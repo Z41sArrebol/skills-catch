@@ -137,3 +137,73 @@ test("vote toggling is idempotent per kind and source overview exposes schedule"
   assert.equal(src.body.sources.length, 7);
   assert.ok("nextRunAt" in src.body.sources[0]);
 });
+
+test("static assets are content-versioned across HTML and ESM imports with safe cache headers", async () => {
+  const home = await fetch(base + "/");
+  assert.match(home.headers.get("cache-control") || "", /no-cache/);
+  const html = await home.text();
+  const vMatch = html.match(/\/app\.js\?v=([a-f0-9]{12})/);
+  assert.ok(vMatch, "index.html references versioned /app.js");
+  const v = vMatch[1];
+  for (const asset of ["/style.css", "/app.js", "/icons-data.js", "/fonts.css"]) {
+    assert.ok(html.includes(`${asset}?v=${v}`), `${asset} shares the bundle version`);
+  }
+
+  const appRes = await fetch(`${base}/app.js?v=${v}`);
+  assert.equal(appRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  const appJs = await appRes.text();
+  const importVersions = [...appJs.matchAll(/from\s+["']\.\/js\/[^"']+\?v=([a-f0-9]{12})["']/g)].map((m) => m[1]);
+  assert.ok(importVersions.length >= 4, "app.js ESM imports carry version query");
+  assert.ok(importVersions.every((x) => x === v), "all ESM imports share the same bundle version");
+
+  const childRes = await fetch(`${base}/js/render.mjs?v=${v}`);
+  const childJs = await childRes.text();
+  assert.ok(childJs.includes(`"./common.mjs?v=${v}"`), "nested module imports share the same bundle version");
+  const etag = appRes.headers.get("etag");
+  const reval = await fetch(`${base}/app.js?v=${v}`, { headers: { "if-none-match": etag } });
+  assert.equal(reval.status, 304);
+
+  const unversioned = await fetch(`${base}/style.css`);
+  assert.equal(unversioned.headers.get("cache-control"), "no-cache", "unversioned CSS is revalidated on every load");
+});
+
+test("GET /api/posts supports keyword, time and whitelisted sorting", async () => {
+  const now = Date.now();
+  const daysAgo = (d) => new Date(now - d * 86400_000).toISOString();
+  const rows = [
+    { id: "pp-hot-x", platform: "x", title: "排序测试 Alpha 美术生成技能", author: "alice", content: "画笔与生成艺术", score: 100, likes: 500, comments: 5, stars: null, created_at: daysAgo(2), linked: true },
+    { id: "pp-hot-gh", platform: "github", title: "排序测试 GitHub 仓库", author: "bob", content: "repo", score: 1200, likes: null, comments: 80, stars: 1200, created_at: daysAgo(40), linked: false },
+    { id: "pp-recent", platform: "reddit", title: "排序测试 Newest Post", author: "carol", content: "recent body", score: 3, likes: 3, comments: 90, stars: null, created_at: daysAgo(1), linked: true },
+  ];
+  for (const r of rows) {
+    dbMod.upsertPost({ ...r, url: "https://example.com/" + r.id });
+    if (r.linked) db.prepare("INSERT OR IGNORE INTO mentions (skill_id, post_id, note) VALUES ('skill-1', ?, '')").run(r.id);
+  }
+
+  const hot = await getJson("/api/posts?linked=0&q=%E6%8E%92%E5%BA%8F%E6%B5%8B%E8%AF%95&sort=hot&limit=10");
+  assert.equal(hot.status, 200);
+  assert.equal(hot.body.total, 3);
+  assert.deepEqual(hot.body.items.map((x) => x.id), ["pp-hot-gh", "pp-hot-x", "pp-recent"]);
+
+  const comments = await getJson("/api/posts?linked=0&q=%E6%8E%92%E5%BA%8F%E6%B5%8B%E8%AF%95&sort=comments&limit=10");
+  assert.equal(comments.body.items[0].id, "pp-recent");
+
+  const recent = await getJson("/api/posts?linked=0&q=%E6%8E%92%E5%BA%8F%E6%B5%8B%E8%AF%95&sort=recent&limit=10");
+  assert.equal(recent.body.items[0].id, "pp-recent");
+  assert.equal(recent.body.items[1].id, "pp-hot-x");
+
+  const week = await getJson("/api/posts?linked=0&q=%E6%8E%92%E5%BA%8F%E6%B5%8B%E8%AF%95&time=7d&sort=hot&limit=10");
+  assert.equal(week.body.total, 2);
+  assert.ok(week.body.items.every((x) => x.id !== "pp-hot-gh"));
+
+  const author = await getJson("/api/posts?linked=0&q=carol");
+  assert.equal(author.body.total, 1);
+  assert.equal(author.body.items[0].id, "pp-recent");
+
+  const wild = await getJson("/api/posts?linked=0&q=%25%25&limit=5");
+  assert.equal(wild.body.total, 0, "LIKE wildcards are escaped as literal characters");
+
+  const badSort = await getJson("/api/posts?sort=score%3B%20DROP%20TABLE%20posts--");
+  assert.equal(badSort.status, 400);
+  assert.ok((await getJson("/api/posts?limit=1")).status === 200);
+});

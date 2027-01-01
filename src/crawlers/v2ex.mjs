@@ -29,6 +29,7 @@ export async function crawlV2ex(signal, onLog = () => {}) {
           author: s.member || "",
           content: `${s.title || ""}\n\n${content}`.slice(0, 16000),
           score: Number(s.replies || 0),
+          comments: Number(s.replies || 0),
           created_at: s.created ? new Date(s.created + "Z").toISOString() : null,
         });
       }
@@ -60,6 +61,7 @@ export async function crawlV2ex(signal, onLog = () => {}) {
           author: t.member?.username || "",
           content: `${t.title || ""}\n\n${content}`.slice(0, 16000),
           score: Number(t.replies || 0),
+          comments: Number(t.replies || 0),
           created_at: t.created ? new Date(Number(t.created) * 1000).toISOString() : null,
         });
       }

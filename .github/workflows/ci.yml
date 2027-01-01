@@ -10,20 +10,48 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      NODE_ENV: test
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: npm
-      - run: npm ci
-      - name: Static, asset and privacy checks
+      - name: Lockfile consistency check
+        run: |
+          npm ci --dry-run --ignore-scripts
+          npm ci
+      - name: Production dependency audit and SBOM
+        run: |
+          npm audit --omit=dev --audit-level=high
+          mkdir -p .sbom
+          npm sbom --omit=dev --sbom-format cyclonedx > .sbom/sbom.cdx.json
+          node -e "const s=JSON.parse(require('fs').readFileSync('.sbom/sbom.cdx.json','utf8')); if (!Array.isArray(s.components) || !s.components.length) process.exit(1); console.log('SBOM components:', s.components.length);"
+      - name: Static, import contract, asset and privacy checks
         run: npm run check
-      - name: Unit, API, receipt and pipeline tests
+      - name: Fetch local semantic embedding model (ONNX, SHA-256 pinned)
+        run: npm run model:fetch
+      - name: Unit, API, hardening, receipt and pipeline tests
         run: npm test
       - name: SkillBench quality gate (snapshot)
         run: npm run eval:gate
+      - name: Clean boot check (server entrypoint listens and serves health)
+        run: |
+          SKILLS_CATCH_DATA_DIR="$(mktemp -d)" PORT=5291 HOST=127.0.0.1 node src/server.mjs &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5291/api/health > /tmp/health.json; then
+              cat /tmp/health.json
+              grep -q '"status":"live"' /tmp/health.json
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Server did not become live within 30s"
+          exit 1
       - name: Install Chromium for Playwright smoke
         run: node node_modules/playwright-core/cli.js install --with-deps chromium
       - name: Playwright smoke test

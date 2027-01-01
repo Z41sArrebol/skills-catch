@@ -10,6 +10,17 @@ export function isAbortError(e, signal) {
   return e.code === "ABORTED" || e.name === "AbortError" || /\baborted\b/i.test(String(e.message || ""));
 }
 
+export function tweetCreatedAt(id, raw) {
+  if (raw) {
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) return d.toISOString();
+  }
+  const digits = String(id || "").replace(/^x:/, "");
+  if (!/^\d{15,22}$/.test(digits)) return null;
+  const ms = Number((BigInt(digits) >> 22n) + 1288834974657n);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 export function throwIfAborted(signal) {
   if (signal?.aborted) throw makeAbortError();
 }

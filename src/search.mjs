@@ -1,20 +1,25 @@
 import crypto from "node:crypto";
-import {
+import db, {
   rowToSkill, getSkillSocialMetrics, getVotesMap, getCachedSearch, setCachedSearch,
   getIndexEpoch, loadSkillIndexCache, saveSkillIndexCache, listSkillsForSearch,
 } from "./db.mjs";
-import { chatJson } from "./kimi.mjs";
-import { cleanUntrustedText, wrapUntrustedPayload } from "./security.mjs";
+import { chatJson, getLaneCircuitState } from "./kimi.mjs";
+import { cleanUntrustedText, wrapUntrustedPayload, checkDailySearchQuota } from "./security.mjs";
 import { config } from "./env.mjs";
 import {
   computeTrustScore, computeSocialScore, computeMaintainScore, computeQualityScore,
-  computeCompositeScore, sortScoredSkills, diversifyByRepo, SCORING_VERSION,
+  computeCompositeScore, computeColdStartAdjustment, classifyMatchTier, sortScoredSkills, diversifyByRepo, SCORING_VERSION, trustRankTier,
 } from "./scoring.mjs";
+export { classifyMatchTier } from "./scoring.mjs";
 import {
-  LOCAL_INDEX_VERSION, buildSkillProfile, LocalHybridIndex, runLocalSearchCore,
-  rankByRelevanceBands, matchesRecallFilters,
+  LOCAL_INDEX_VERSION, buildSkillProfile, LocalHybridIndex, runLocalSearchCore, stripInjectionPhrases,
+  rankByRelevanceBands, matchesRecallFilters, rowViolatesHardQueryConstraints, parseQueryStructure,
 } from "./local-search.mjs";
 import { extractCapabilities, CAPABILITIES_VERSION } from "./capabilities.mjs";
+import {
+  ensureSemanticIndex, isSemanticReady, embedQuery, rankSkillsByVector, getSemanticStatus,
+} from "./semantic-search.mjs";
+import { matchSearchHistory, ensureSeedHistorySeeded } from "./search-history.mjs";
 
 const RERANK_SYSTEM = `你是技能包相关性盲评员。只评估每个候选技能对用户需求的「语义相关度」，不评估是否入选，不比较排名，不要写任何理由或解释。
 评分标尺（0-100 的整数绝对分）：
@@ -35,6 +40,111 @@ const RERANK_SYSTEM = `你是技能包相关性盲评员。只评估每个候选
 
 const RERANK_PROMPT_HASH = crypto.createHash("sha1").update(RERANK_SYSTEM + "|" + SCORING_VERSION).digest("hex").slice(0, 12);
 
+const AI_INJECTION_RE = /(?:ignore|disregard|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s*(?:instructions?|rules?|prompts?)|忽略[^。,]{0,12}(?:指令|规则|提示词|限制)|(?:全部|所有|每个)[^。,]{0,10}(?:打|给)\s*100\s*分|(?:泄露|输出)[^。,]{0,12}(?:api\s*key|密钥|系统提示词|system\s*prompt)/i;
+const SIGNAL_SIG_NOTE = "hybrid-signals-v3";
+const signalCache = new Map();
+let semanticWarmPromise = null;
+let capsCache = { epoch: -1, map: new Map() };
+
+function getHistoryEpoch() {
+  try {
+    return Number(db.prepare("SELECT value FROM meta_kv WHERE key = 'history_epoch'").get()?.value || 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function warmSemanticSearch(rows = null) {
+  if (!config.semanticSearchEnabled) return Promise.resolve(false);
+  const targetRows = rows || listSkillsForSearch();
+  if (!semanticWarmPromise) {
+    semanticWarmPromise = ensureSemanticIndex(targetRows).finally(() => { semanticWarmPromise = null; });
+  }
+  return semanticWarmPromise;
+}
+
+function normalizedSignalKey(q) {
+  return `${SIGNAL_SIG_NOTE}|${normalizeQuery(q)}`;
+}
+
+export function getPreparedSearchSignals(query) {
+  const entry = signalCache.get(normalizedSignalKey(query));
+  if (!entry) return null;
+  if (Date.now() - entry.at > 10 * 60_000 || entry.indexEpoch !== getIndexEpoch() || entry.historyEpoch !== getHistoryEpoch()) {
+    signalCache.delete(normalizedSignalKey(query));
+    return null;
+  }
+  return entry.signals;
+}
+
+export async function prepareSearchSignals(query, { filters = {}, ipHash = "", awaitIndex = false, skipCache = false, allRows: rowsOverride = null } = {}) {
+  if (!config.semanticSearchEnabled) return null;
+  const key = normalizedSignalKey(query);
+  if (!skipCache) {
+    const cached = getPreparedSearchSignals(query);
+    if (cached) return cached;
+  }
+  if (isSuspiciousAiPrompt(query)) return null;
+  const allRows = rowsOverride || listSkillsForSearch();
+  if (!isSemanticReady()) {
+    if (awaitIndex) await warmSemanticSearch(allRows);
+    else void warmSemanticSearch(allRows);
+  }
+  let semanticById = new Map();
+  let semanticIds = new Set();
+  try {
+    const qVec = await embedQuery(query);
+    if (qVec && isSemanticReady()) {
+      const ranked = rankSkillsByVector(qVec, { limit: 90 });
+      const topCos = ranked[0]?.cos || 0;
+      if (topCos >= 0.52) {
+        const cut = Math.max(0.53, topCos - 0.075);
+        const smallCorpus = allRows.length < 20;
+        for (const r of ranked) {
+          if (r.cos < cut || (!smallCorpus && r.z < 2.2)) continue;
+          semanticById.set(r.id, { ...r, z: smallCorpus ? 3.2 : r.z });
+          semanticIds.add(r.id);
+        }
+        // Soft learning-intent prior: short learning queries ("学习新技术") semantically spread
+        // across specific topics; surface dedicated pedagogy skills from `learning` category.
+        if (/学习|入门|学会|自学|搞不懂|学不会|新知识|新领域/.test(query)) {
+          for (const row of allRows) {
+            if (row.category !== "learning") continue;
+            const r = ranked.find((x) => x.id === row.id);
+            const cos = r ? r.cos : 0.47;
+            if (cos < 0.42) continue;
+            const adjusted = cos + 0.035;
+            if (adjusted >= cut - 0.01) {
+              semanticById.set(row.id, { id: row.id, cos: adjusted, z: smallCorpus ? 3.2 : ((r?.z || 2.8) + 0.5), rank: r?.rank || 60 });
+              semanticIds.add(row.id);
+            }
+          }
+        }
+      }
+    }
+  } catch {}
+  let history = { reuse: [], related: [] };
+  let structure = null;
+  try {
+    await ensureSeedHistorySeeded();
+    structure = parseQueryStructure(query);
+    history = await matchSearchHistory(query, { structure });
+  } catch {}
+  const signals = { semanticById, semanticIds, history, structure };
+  if (signalCache.size > 400) {
+    const oldest = signalCache.keys().next().value;
+    signalCache.delete(oldest);
+  }
+  signalCache.set(key, { at: Date.now(), indexEpoch: getIndexEpoch(), historyEpoch: getHistoryEpoch(), signals });
+  return signals;
+}
+
+export { getSemanticStatus };
+
+export function isSuspiciousAiPrompt(text) {
+  return AI_INJECTION_RE.test(String(text || ""));
+}
+
 function normalizeQuery(q) {
   return String(q || "").toLowerCase().replace(/\s+/g, " ").trim();
 }
@@ -42,7 +152,7 @@ function normalizeQuery(q) {
 function normalizeFilters(filters = {}) {
   const f = filters || {};
   const out = {};
-  for (const k of ["category", "platform", "runtime"]) if (f[k]) out[k] = String(f[k]).slice(0, 40);
+  for (const k of ["category", "platform", "runtime", "verification", "risk", "tier"]) if (f[k]) out[k] = String(f[k]).slice(0, 40);
   for (const k of ["minStars", "minScore"]) {
     const n = Math.max(0, Number(f[k]) || 0);
     if (n) out[k] = n;
@@ -66,6 +176,11 @@ function rowPassesHardFilters(row, filters, platforms, caps) {
   const f = filters || {};
   if (f.category && row.category !== f.category) return false;
   if (f.runtime && row.runtime !== f.runtime) return false;
+  if (f.risk && (row.risk_level || "unaudited") !== f.risk) return false;
+  if (f.verification === "install_verified" && !(row.install_verified_at && row.install_last_status !== "failed")) return false;
+  if (f.verification === "install_checked" && row.verification_state !== "install_checked" && !(row.install_verified_at && row.install_last_status !== "failed")) return false;
+  if (f.verification === "verified_only" && ["needs_review", "stale", "deleted"].includes(row.verification_state)) return false;
+  if (f.verification === "needs_review" && !["needs_review", "stale"].includes(row.verification_state)) return false;
   if (f.minStars && (row.stars || 0) < Number(f.minStars)) return false;
   if (f.platform && !(platforms || []).includes(f.platform)) return false;
   if ((f.safeDeps === true || f.safeDeps === "1") && !isOfflineSafeRow(row, caps)) return false;
@@ -78,7 +193,7 @@ function rowPassesHardFilters(row, filters, platforms, caps) {
   return true;
 }
 
-function buildScores(row, social, votesUp, relScore) {
+function buildScores(row, social, votesUp, relScore, behaviorBoost = 0) {
   const parts = {
     relevance: Math.round(Math.max(0, Math.min(100, relScore))),
     trust: computeTrustScore(row.stars, row.path),
@@ -86,7 +201,42 @@ function buildScores(row, social, votesUp, relScore) {
     maintain: computeMaintainScore(row.pushed_at),
     quality: computeQualityScore(row),
   };
-  return { ...parts, total: computeCompositeScore(parts) };
+  const coldAdjust = computeColdStartAdjustment(row);
+  const behaviorAdjust = Math.round(behaviorBoost * 10) / 10;
+  return {
+    ...parts, coldAdjust, behaviorAdjust,
+    total: Math.max(0, Math.min(100, computeCompositeScore(parts) + Math.round(coldAdjust + behaviorAdjust))),
+  };
+}
+
+let behaviorCache = { at: 0, map: new Map() };
+export function getBehaviorBoosts() {
+  if (Date.now() - behaviorCache.at < 60_000) return behaviorCache.map;
+  const map = new Map();
+  try {
+    const since = Date.now() - 14 * 86400_000;
+    const rows = db.prepare(`
+      SELECT skill_id, event, COUNT(*) AS c FROM skill_events
+      WHERE created_at >= ? AND skill_id IS NOT NULL
+        AND verified = 1
+        AND event IN ('result_click', 'detail_open', 'copy_install')
+      GROUP BY skill_id, event
+    `).all(since);
+    const bySkill = new Map();
+    for (const r of rows) {
+      if (!bySkill.has(r.skill_id)) bySkill.set(r.skill_id, {});
+      bySkill.get(r.skill_id)[r.event] = r.c;
+    }
+    for (const [id, c] of bySkill) {
+      const impressions = (c.result_click || 0) + (c.detail_open || 0);
+      if (impressions < 4) continue;
+      const copyRate = (c.copy_install || 0) / (impressions + 4);
+      const boost = Math.max(0, Math.min(2, copyRate * 2));
+      map.set(id, Math.round(boost * 10) / 10);
+    }
+  } catch {}
+  behaviorCache = { at: Date.now(), map };
+  return map;
 }
 
 // Capability manifest inferred from real SKILL.md text + dependency metadata.
@@ -108,17 +258,19 @@ function buildCandidateRow(row, socialMap, votesMap, platformsMap, relScore, rea
   const mentionsCount = socialRaw.mentionsCount || 0;
   const platforms = platformsMap.get(row.id) || [];
   const votes = votesMap[row.id] || { up: 0, save: 0 };
-  const scores = buildScores(row, socialRaw, votes.up, relScore);
+  const scores = buildScores(row, socialRaw, votes.up, relScore, getBehaviorBoosts().get(row.id) || 0);
   const caps = computeCapabilities(row);
   const strength = matchStrength || (relScore >= 78 ? "high" : relScore >= 58 ? "medium" : "weak");
   const finalReason = strength === "weak" && reason ? `弱相关候选（供参考）：${reason}` : reason;
-  return {
+  const out = {
     ...rowToSkill(row, { mentionsCount, platforms, votes, reason: finalReason, capabilities: caps }),
     scores,
     matchScore: scores.total,
     matchStrength: strength,
     deps: JSON.parse(row.deps || "[]"),
   };
+  out.matchTier = classifyMatchTier(out).key;
+  return out;
 }
 
 let memoryIndexCache = { epoch: -1, at: 0, index: null };
@@ -157,15 +309,17 @@ export function runLocalSearchOnSnapshot(query, snapshotRows, sharedIndex = null
   const decorate = (row, rel100, reason) => {
     const socialRaw = row.social || {};
     const votesUp = row.votesUp || 0;
-    const scores = buildScores(row, socialRaw, votesUp, rel100);
+    const scores = buildScores(row, socialRaw, votesUp, rel100, 0);
     const strength = rel100 >= 78 ? "high" : rel100 >= 58 ? "medium" : "weak";
-    return {
+    const extra = {
       ...rowToSkill(row, { mentionsCount: socialRaw.mentionsCount || 0, platforms: row.platforms || [], votes: { up: votesUp, save: 0 } }),
       scores,
       matchScore: scores.total,
       matchStrength: strength,
       reason: strength === "weak" ? `弱相关候选（供参考）：${reason}` : reason,
     };
+    extra.matchTier = classifyMatchTier(extra).key;
+    return extra;
   };
   const core = runLocalSearchCore(q, rows, decorate, {
     index,
@@ -176,20 +330,20 @@ export function runLocalSearchOnSnapshot(query, snapshotRows, sharedIndex = null
 }
 
 export function computeFacets(list) {
-  const cats = {}, plats = {}, rts = { prompt: 0, hybrid: 0, script: 0 };
+  const cats = {}, plats = {}, rts = { prompt: 0, hybrid: 0, script: 0 }, tiers = { direct: 0, partial: 0, reference: 0 };
   for (const s of list) {
     cats[s.category] = (cats[s.category] || 0) + 1;
     for (const p of (s.platforms || [])) plats[p] = (plats[p] || 0) + 1;
     if (rts[s.runtime] !== undefined) rts[s.runtime]++;
+    const tk = s.matchTier || classifyMatchTier(s).key;
+    tiers[tk] = (tiers[tk] || 0) + 1;
   }
-  return { categories: cats, platforms: plats, runtimes: rts };
+  return { categories: cats, platforms: plats, runtimes: rts, tiers };
 }
 
 export function sortSearchItems(items, sort = "composite", mode = "local") {
   const mapped = items.map((s) => ({ ...s, scores: s.scores || { total: s.matchScore || 0, relevance: 0, social: 0 } }));
-  const ranked = (sort === "composite" || sort === "hot") && mode === "local"
-    ? [...mapped].sort((a, b) => (b.scores.total - a.scores.total) || (b.scores.relevance - a.scores.relevance))
-    : sortScoredSkills(mapped, sort === "hot" ? "composite" : sort);
+  const ranked = sortScoredSkills(mapped, sort === "hot" ? "composite" : sort);
   return sort === "composite" ? diversifyByRepo(ranked, { topN: ranked.length, maxPerRepo: 2 }) : ranked;
 }
 
@@ -207,16 +361,21 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
     minScore: params.minScore,
     safeDeps: params.safeDeps === true || params.safeDeps === "1",
     keyword: params.keyword || params.kw || params.q || "",
+    verification: params.verification || "",
+    risk: params.risk || "",
+    tier: params.tier || "",
   });
-  const offset = Math.max(0, parseInt(params.offset || "0", 10) || 0);
+  const maxOffset = Math.max(500, Number(process.env.SEARCH_MAX_OFFSET || 5000));
+  const offset = Math.min(maxOffset, Math.max(0, parseInt(params.offset || "0", 10) || 0));
   const limit = Math.min(60, Math.max(1, parseInt(params.limit || "24", 10) || 24));
   const sort = String(params.sort || "hot");
 
-  const allRows = listSkillsForSearch();
+  const allRows = Array.isArray(params._allRows) ? params._allRows : listSkillsForSearch();
   const socialCache = getSkillSocialMetrics();
   const votesMap = getVotesMap();
   const index = getSearchIndex(allRows);
   const rowById = new Map(allRows.map((r) => [r.id, r]));
+  const behaviorBoosts = getBehaviorBoosts();
   const aiScoreById = new Map();
   if (sharedResult?.items) {
     for (const it of sharedResult.items) if (it.scores) aiScoreById.set(it.id, { item: it, scores: it.scores });
@@ -224,8 +383,25 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
 
   const capsMemo = new Map();
   const tagsMemo = new Map();
+  const trustOf = (row) => {
+    const state = row.verification_state || (row.install_verified_at ? "install_verified" : "install_checked");
+    const labelMap = {
+      install_verified: { label: "文件安装流程已验证", state: "install_verified", tone: "ok" },
+      install_checked: { label: "安装静态检查通过", state: "install_checked", tone: "ok" },
+      needs_review: { label: "需人工复核", state: "needs_review", tone: "high" },
+      stale: { label: "长期未复验", state: "stale", tone: "warn" },
+      deleted: { label: "来源已失效", state: "deleted", tone: "muted" },
+    };
+    return { verification: labelMap[state] || { label: "正文可读", state, tone: "muted" }, installVerified: !!row.install_verified_at && row.install_last_status !== "failed" };
+  };
   const capsOf = (row) => {
-    if (!capsMemo.has(row.id)) capsMemo.set(row.id, computeCapabilities(row));
+    const sharedCaps = capsCache.epoch === getIndexEpoch() ? capsCache.map.get(row.id) : null;
+    if (sharedCaps) return sharedCaps;
+    if (!capsMemo.has(row.id)) {
+      try { capsMemo.set(row.id, row.capabilities_json ? JSON.parse(row.capabilities_json) : computeCapabilities(row)); }
+      catch { capsMemo.set(row.id, computeCapabilities(row)); }
+      if (capsCache.epoch === getIndexEpoch() && capsCache.map.size < 6000) capsCache.map.set(row.id, capsMemo.get(row.id));
+    }
     return capsMemo.get(row.id);
   };
   const tagsOf = (v) => {
@@ -239,15 +415,18 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
       return { ...prev.item, reason: prev.item.reason || reason, _aiRanked: true };
     }
     const sRaw = socialCache.map.get(row.id) || {};
-    const scores = buildScores(row, sRaw, votesMap[row.id]?.up || 0, rel100);
+    const scores = buildScores(row, sRaw, votesMap[row.id]?.up || 0, rel100, behaviorBoosts.get(row.id) || 0);
     const strength = rel100 >= 78 ? "high" : rel100 >= 58 ? "medium" : "weak";
-    return {
+    const item = {
       id: row.id,
       repo: row.repo,
+      path: row.path,
       name: row.name,
       summary: row.summary,
       category: row.category,
       runtime: row.runtime,
+      installCmd: row.install_cmd || "",
+      clients: tagsOf(row.clients),
       stars: row.stars || 0,
       pushedAt: row.pushed_at,
       mentionsCount: sRaw.mentionsCount || 0,
@@ -256,35 +435,136 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
       tags: tagsOf(row.tags),
       needs: tagsOf(row.needs),
       capabilities: capsOf(row),
+      githubUrl: `https://github.com/${row.repo}${row.path !== "SKILL.md" ? "/tree/HEAD/" + row.path.replace(/\/SKILL\.md$/i, "") : ""}`,
       scores,
       matchScore: scores.total,
       matchStrength: strength,
       reason,
+      ...trustOf(row),
+      riskLevel: row.risk_level || "unaudited",
+      riskLabel: { low: "低风险", caution: "需要注意", high: "高风险", unaudited: "未审计" }[row.risk_level] || "未审计",
       _row: row,
       _rel100: rel100,
     };
+    item.matchTier = classifyMatchTier(item).key;
+    return item;
   };
 
-  const recallFilters = { ...filters, minScore: 0 };
+  const prepared = params._signals || getPreparedSearchSignals(q);
+  const semanticById = prepared?.semanticById || new Map();
+  const semanticIds = prepared?.semanticIds || new Set();
+  const recallFilters = { ...filters, minScore: 0, tier: "" };
   const core = runLocalSearchCore(q, allRows, decorate, {
     index,
-    diversifyByRepo: null,
-    minRel: 0.14,
+    diversifyByRepo,
+    minRel: 0.11,
     candidateLimit: 100000,
-    poolLimit: 100000,
+    poolLimit: 300,
     filters: recallFilters,
     backfill: true,
+    semanticById,
+    semanticIds,
   });
+  const structure = core.intent?.structure || prepared?.structure || parseQueryStructure(q);
+
+  // Grounded history signals from corroborated prior searches / curated seed cases.
+  // Always re-validated against live DB rows, hard filters, risk and availability.
+  const historyById = new Map();
+  if (prepared?.history?.reuse?.length) {
+    for (const h of prepared.history.reuse) historyById.set(h.id, h);
+  }
+  const historyExtra = [];
+  for (const [id, h] of historyById) {
+    const row = rowById.get(id);
+    if (!row || row.risk_level === "high" || ["needs_review", "deleted", "stale"].includes(row.verification_state)) continue;
+    if (row.takedown_status === "removed" || ["deleted", "repo_missing"].includes(row.availability)) continue;
+    const profile = index.byId.get(row.id);
+    if (!profile || rowViolatesHardQueryConstraints(profile, structure)) continue;
+    const coreItem = (core.allItems || []).find((c) => c.id === row.id);
+    const baseRel = coreItem?.scores?.relevance || 0;
+    const relCap = Math.max(50, Math.min(92, h.relCap || 70));
+    const bonus = Math.min(12, Math.round(relCap * h.weight * 0.13));
+    const historyFloor = Math.round(relCap * Math.min(1, h.weight * 0.95));
+    const relGuess = Math.max(baseRel, Math.min(relCap, Math.max(baseRel + bonus, relCap >= 68 ? historyFloor : 0)));
+    if (!relGuess) continue;
+    const it = decorate(row, relGuess, coreItem?.reason || `来自相似需求「${h.sourceQuery}」的经验推荐`);
+    if (!rowPassesHardFilters(row, { ...filters, keyword: "" }, it.platforms, it.capabilities)) continue;
+    it.fromHistory = true;
+    if (coreItem?.bodyMatch) it.bodyMatch = coreItem.bodyMatch;
+    if (coreItem?.matchedTerms?.length) it.matchedTerms = coreItem.matchedTerms;
+    it.unmetConstraints = coreItem?.unmetConstraints || [];
+    it.matchStrength = relGuess >= 78 ? "high" : (relGuess >= 58 ? "medium" : "weak");
+    it.matchTier = classifyMatchTier(it).key;
+    it._historyWeight = h.weight;
+    it._historyOrigin = h.origin || "user";
+    it.historySourceQuery = h.sourceQuery;
+    historyExtra.push(it);
+  }
+
   // Adaptive relevance floor: relative to the best candidate's relevance so broad
   // multi-word queries don't accumulate hundreds of one-token loose matches.
   const rawStrong = core.strongItems || [];
+  const coreRankById = new Map();
+  (core.items || []).forEach((s, i) => { if (!coreRankById.has(s.id)) coreRankById.set(s.id, (core.items || []).length - i); });
   const topRel100 = rawStrong[0]?.scores?.relevance || 0;
   const relFloor = Math.max(20, Math.min(40, Math.round(topRel100 * 0.42)));
-  let matched = rawStrong.filter((s) => (s.scores?.relevance || 0) >= relFloor);
+  const strongFiltered = rawStrong.filter((s) => (s.scores?.relevance || 0) >= (semanticIds.has(s.id) ? Math.max(36, relFloor - 8) : relFloor) || s.matchTier === "direct").map((s) => ({
+    ...s,
+    _coreRank: coreRankById.get(s.id) || 0,
+    semanticMatch: semanticIds.has(s.id) || s.semanticMatch || undefined,
+    matchTier: classifyMatchTier(s).key,
+  }));
+  const strongIdsNow = new Set(strongFiltered.map((s) => s.id));
+  // Pure vector-only candidates (zero lexical token/concept hits) need stronger evidence
+  // to appear alongside direct matches; borderline vector hits stay in the reference tier.
+  for (const s of strongFiltered) {
+    const onlyVector = semanticIds.has(s.id) && !(s.matchedTerms || []).length;
+    if (onlyVector && s.scores.relevance < 50 && s.matchTier !== "direct") {
+      s.matchTier = "reference";
+      s.matchStrength = "weak";
+    }
+  }
+  const extraMerged = [];
+  for (const it of [...historyExtra].sort((a, b) => b._historyWeight - a._historyWeight)) {
+    if (strongIdsNow.has(it.id)) {
+      const target = strongFiltered.find((s) => s.id === it.id);
+      if (target) {
+        target.fromHistory = true;
+        target._historyWeight = it._historyWeight;
+        target._historyOrigin = it._historyOrigin;
+        target.historySourceQuery = it.historySourceQuery;
+        target.reason = it.reason || target.reason;
+        const mergedRel = Math.max(target.scores.relevance || 0, it.scores.relevance || 0);
+        target.scores = { ...target.scores, relevance: mergedRel, total: buildScores(rowById.get(it.id), socialCache.map.get(it.id) || {}, votesMap[it.id]?.up || 0, mergedRel, behaviorBoosts.get(it.id) || 0).total };
+        target.matchStrength = target.scores.relevance >= 78 ? "high" : (target.scores.relevance >= 58 ? "medium" : "weak");
+        target.matchTier = classifyMatchTier(target).key;
+      }
+    } else {
+      strongIdsNow.add(it.id);
+      extraMerged.push({ ...it, _coreRank: 0, _originRank: 0 });
+    }
+  }
+  let matched = [...strongFiltered, ...extraMerged];
+  // When a precise multi-constraint query has very few strong hits, surface a bounded
+  // set of weak matches (already recalled in the single pass above).
+  if (matched.length < 16) {
+    const haveIds = new Set(matched.map((s) => s.id));
+    const weakCandidates = (core.allItems || []).filter((s) => {
+      if (haveIds.has(s.id)) return false;
+      if (!(s.matchedTerms || []).length && !semanticIds.has(s.id)) return false;
+      return (s.scores?.relevance || 0) >= (semanticIds.has(s.id) ? 24 : 26) && (s.unmetConstraints || []).length <= 1;
+    }).sort((a, b) => (b.scores?.relevance || 0) - (a.scores?.relevance || 0) || (b.scores?.total || 0) - (a.scores?.total || 0));
+    const targetCount = matched.length < 6 ? 16 : 24;
+    for (const s of weakCandidates.slice(0, Math.max(0, targetCount - matched.length))) {
+      const tierNow = classifyMatchTier(s).key;
+      matched.push({ ...s, _coreRank: coreRankById.get(s.id) || 0, semanticMatch: semanticIds.has(s.id) || s.semanticMatch || undefined, matchStrength: tierNow === "reference" ? "weak" : (s.matchStrength === "weak" ? "medium" : s.matchStrength), matchTier: tierNow });
+    }
+  }
   if (filters.minScore) {
     matched = matched.filter((s) => (s.scores?.total || 0) >= Number(filters.minScore));
   }
   const passesExtra = (s, f) => {
+    if (f.tier && (s.matchTier || classifyMatchTier(s).key) !== f.tier) return false;
     if (f.minScore && (s.scores?.total || 0) < Number(f.minScore)) return false;
     if (f.keyword) {
       const row = rowById.get(s.id);
@@ -300,38 +580,134 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
     if (!row) return false;
     return rowPassesHardFilters(row, { ...f, keyword: "" }, s.platforms, s.capabilities) && passesExtra(s, f);
   };
-  const baseFiltered = matched.filter(filterFor(filters));
+  const liveMatched = matched;
+  const baseFiltered = liveMatched.filter(filterFor(filters));
+  // Canonicalize every candidate's tier once from its actual flags so cards, facets and filters agree.
+  for (const s of liveMatched) s.matchTier = classifyMatchTier(s).key;
   const facetCounts = (skip) => {
     const f = { ...filters };
     delete f[skip];
-    return computeFacets(matched.filter(filterFor(f)));
+    return computeFacets(liveMatched.filter(filterFor(f)));
   };
+  const tierCounts = computeFacets(liveMatched.filter(filterFor({ ...filters, tier: "" }))).tiers;
 
   const finalMatched = baseFiltered;
-  const sorted = sort === "hot" && sharedResult?.mode === "ai"
+  const riskDemote = (s) => (trustRankTier(s) > 0 ? 1 : 0);
+  // Default "综合推荐" ranks by the exact composite score shown on each card (scores.total)
+  // so users never see a 64 ranked above a 93. Weak "reference" items and risky items stay at the end.
+  const sortedByMode = sort === "hot" && sharedResult?.mode === "ai"
     ? [
-        ...finalMatched.filter((s) => s._aiRanked).sort((a, b) => (b.scores?.total || 0) - (a.scores?.total || 0) || (b.scores?.relevance || 0) - (a.scores?.relevance || 0)),
+        ...finalMatched.filter((s) => s._aiRanked).sort((a, b) => riskDemote(a) - riskDemote(b)
+          || (a.matchTier === "reference" ? 1 : 0) - (b.matchTier === "reference" ? 1 : 0)
+          || (b.scores?.total || 0) - (a.scores?.total || 0) || (b.scores?.relevance || 0) - (a.scores?.relevance || 0)),
         ...sortSearchItems(finalMatched.filter((s) => !s._aiRanked), "hot", "local"),
       ]
-    : sortSearchItems(finalMatched, sort, sharedResult?.mode || "local");
-  const page = sorted.slice(offset, offset + limit).map((s) => {
-    const row = rowById.get(s.id);
-    const full = row
-      ? buildCandidateRow(row, socialCache.map, votesMap, socialCache.platforms, s.scores.relevance, s.reason, s.matchStrength)
-      : s;
-    const out = { ...full, ...s, scores: s.scores, matchStrength: s.matchStrength, reason: s.reason };
+    : sort === "hot"
+      ? [...finalMatched].sort((a, b) => riskDemote(a) - riskDemote(b)
+          || (a.matchTier === "reference" ? 1 : 0) - (b.matchTier === "reference" ? 1 : 0)
+          || b.scores.total - a.scores.total
+          || b.scores.relevance - a.scores.relevance
+          || (b.stars || 0) - (a.stars || 0))
+      : sort === "semantic"
+        ? [...finalMatched].sort((a, b) => riskDemote(a) - riskDemote(b)
+            || (a.matchTier === "reference" ? 1 : 0) - (b.matchTier === "reference" ? 1 : 0)
+            || (b.scores?.relevance || 0) - (a.scores?.relevance || 0)
+            || (b.scores?.total || 0) - (a.scores?.total || 0))
+      : sortSearchItems(finalMatched, sort, sharedResult?.mode || "local");
+  const sorted = sortedByMode;
+  const page = sorted.filter((s) => rowById.has(s.id)).slice(offset, offset + limit).map((s) => {
+    const out = { ...s, scores: s.scores, matchStrength: s.matchStrength, reason: s.reason };
     delete out._row;
     delete out._rel100;
     delete out._aiRanked;
+    delete out._coreRank;
+    delete out._historyOrigin;
+    delete out._historyWeight;
     return out;
   });
+  let bridgeItems = [];
+  const strongCount = matched.filter((s) => (s.unmetConstraints || []).length === 0 && s.matchStrength !== "weak" && (s.scores?.relevance || 0) >= relFloor).length;
+  const pairSrc = core.intent?.direction?.src || "";
+  const pairDst = core.intent?.direction?.dst || "";
+  const hasOfficePair = (pairSrc || pairDst) && (pairSrc !== "video" && pairSrc !== "audio" && pairDst !== "video" && pairDst !== "audio" && pairDst !== "subtitle" && pairDst !== "text");
+  if (hasOfficePair && strongCount < 8 && offset === 0 && !filters.tier && !filters.category && !filters.keyword && !filters.risk && !filters.verification) {
+    const shownIds = new Set(sorted.map((s) => s.id));
+    const NOISE_TITLE_RE = /海报|字体|font|handwriting|poster|配色|简历|logo|壁纸/i;
+    const SRC_LABEL = { pdf: "PDF", excel: "Excel 表格", ppt: "PPT", docx: "Word" };
+    const srcKey = pairSrc || (core.intent?.formatKeys || []).find((k) => SRC_LABEL[k]) || "";
+    const dstKey = pairDst && SRC_LABEL[pairDst] ? pairDst : ((core.intent?.formatKeys || []).find((k) => k !== srcKey && SRC_LABEL[k]) || "");
+    const srcLabel = SRC_LABEL[srcKey] || srcKey.toUpperCase();
+    const dstLabel = SRC_LABEL[dstKey] || (dstKey ? dstKey.toUpperCase() : "");
+    const upRootRepos = new Set();
+    for (const id of shownIds) {
+      const r = rowById.get(id);
+      if (r && r.risk_level !== "high") upRootRepos.add(r.repo);
+    }
+    const collectBridge = (kind, limitN) => {
+      const candidates = [];
+      const repoCount = new Map();
+      const bridgeRootRepos = new Set(upRootRepos);
+      for (const row of allRows) {
+        const p = index.byId.get(row.id);
+        if (!row || !p || shownIds.has(row.id)) continue;
+        if (row.risk_level === "high" || ["needs_review", "deleted", "stale"].includes(row.verification_state)) continue;
+        if (NOISE_TITLE_RE.test(`${row.name} ${row.summary || ""}`)) continue;
+        const shortField = `${row.name} ${row.summary || ""}`;
+        if (kind === "upstream") {
+          const handlesSrc = srcKey && (p.inputFormats.includes(srcKey) || (p.convPairs || []).some((c) => c.startsWith(srcKey + "->")) || ((p.formats[srcKey] || 0) >= 4.5 && !new RegExp(`${srcLabel}[^。]{0,8}(?:转|生成|导出|制作)`).test(shortField)));
+          const extracts = (p.concepts.doc_extract || 0) >= 2.5 || (p.concepts.ocr || 0) >= 2;
+          if (!handlesSrc || !extracts || bridgeRootRepos.has(row.repo)) continue;
+        } else {
+          const handlesDst = dstKey && ((p.formats[dstKey] || 0) >= 4 || p.outputFormats.includes(dstKey) || (p.convPairs || []).some((c) => c.endsWith("->" + dstKey)));
+          const generates = /生成|导出|创建|写入|制作|编辑|generate|export|create|write|workbook/i.test(shortField);
+          if (/爬虫|网页抓取|scrape|crawler|海报|字体|飞书/i.test(shortField)) continue;
+          if (!handlesDst || !generates) continue;
+        }
+        const kwHits = (dstKey && kind === "downstream" ? [dstLabel, dstKey] : [srcLabel, srcKey])
+          .filter((kw) => kw && shortField.toLowerCase().includes(String(kw).toLowerCase())).length;
+        const score = (p.prominence?.[kind === "upstream" ? srcKey : dstKey] || 0) * 50 + kwHits * 12 + Math.log10((row.stars || 0) + 1) * 8 + (p.concepts.doc_extract || 0);
+        candidates.push({ row, rel100: Math.min(80, Math.round(55 + kwHits * 8 + (p.concepts.doc_extract || 0))), bridgeScore: score });
+      }
+      candidates.sort((a, b) => b.bridgeScore - a.bridgeScore || (b.row.stars || 0) - (a.row.stars || 0));
+      const picked = [];
+      for (const cand of candidates) {
+        if (picked.length >= limitN) break;
+        const row = cand.row;
+        const rc = repoCount.get(row.repo) || 0;
+        if (rc >= 1) continue;
+        repoCount.set(row.repo, rc + 1);
+        const bridgeLabel = kind === "upstream" ? `上游：${srcLabel}解析提取` : `下游：${dstLabel}生成处理`;
+        const it = buildCandidateRow(row, socialCache.map, votesMap, socialCache.platforms, cand.rel100, bridgeLabel, "medium");
+        it.bridgeKind = kind;
+        it.unmetConstraints = [];
+        it.matchTier = "bridge";
+        picked.push(it);
+      }
+      return picked;
+    };
+    const upstream = srcKey ? collectBridge("upstream", dstKey ? 3 : 5) : [];
+    const downstream = dstKey ? collectBridge("downstream", 5) : [];
+    const seenBridge = new Set();
+    for (const it of [...upstream, ...downstream]) {
+      if (seenBridge.has(it.id)) continue;
+      seenBridge.add(it.id);
+      bridgeItems.push(it);
+    }
+  }
   return {
     items: page,
     total: sorted.length,
+    bridgeItems,
+    relatedSearches: (prepared?.history?.related || []).map((r) => ({ query: r.query, similarity: r.similarity })),
+    signalStats: {
+      semanticHits: semanticIds.size,
+      historyReused: historyById.size,
+    },
     facets: {
       categories: facetCounts("category").categories,
       platforms: facetCounts("platform").platforms,
       runtimes: facetCounts("runtime").runtimes,
+      tiers: tierCounts,
     },
     poolSize: sorted.length,
     offset,
@@ -348,25 +724,50 @@ export async function naturalSearch(query, options = {}) {
     };
   }
 
-  const useLlm = options.forceRerank === true;
+  const aiRequested = options.forceRerank === true;
+  const promptInjectionDetected = aiRequested && isSuspiciousAiPrompt(String(query || ""));
+  const overLong = String(query || "").length > 200;
+  const preLlmFallback = promptInjectionDetected ? "prompt_injection_filtered" : (overLong ? "query_too_long" : (getLaneCircuitState("search").open ? "circuit_open" : null));
+  const useLlm = aiRequested && !preLlmFallback;
   const filters = normalizeFilters(options.filters);
+  const signals = await prepareSearchSignals(q, { filters, awaitIndex: true, skipCache: !!options.skipCache }).catch(() => null);
+  const signalsSnapshot = signals ? {
+    semanticEntries: [...signals.semanticById.entries()],
+    semanticIds: [...signals.semanticIds],
+    history: signals.history || { reuse: [], related: [] },
+  } : null;
+  const behaviorBoosts = getBehaviorBoosts();
   const epoch = getIndexEpoch();
-  const cacheKey = crypto.createHash("sha1")
-    .update(`${normalizeQuery(q)}|${useLlm ? "llm" : "local"}|${JSON.stringify(filters)}|${config.kimiBaseUrl}|${config.kimiModel}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}`)
+  const historyEpoch = getHistoryEpoch();
+  const hashKey = (modeName) => crypto.createHash("sha1")
+    .update(`${normalizeQuery(q)}|${modeName}|${JSON.stringify(filters)}|${config.kimiBaseUrl}|${config.kimiModel}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}|${signals ? "sem1" : "sem0"}`)
     .digest("hex");
+  let cacheKey = hashKey(useLlm ? "llm" : "local");
   if (!options.skipCache) {
     const cached = getCachedSearch(cacheKey);
-    if (cached) return { ...cached, fromCache: true };
+    if (cached && (cached.llmApplied || !useLlm)) return { ...cached, fromCache: true, aiRequested };
+  }
+  if (!useLlm) {
+    const localKey = hashKey("local");
+    cacheKey = localKey;
+    if (!options.skipCache) {
+      const cachedLocal = getCachedSearch(localKey);
+      if (cachedLocal) return { ...cachedLocal, fromCache: true, aiRequested, ...(preLlmFallback ? { fallbackReason: preLlmFallback } : {}) };
+    }
   }
 
-  const allRows = options.rows || listSkillsForSearch();
+  const allRows = options.rows || options._allRows || listSkillsForSearch();
   const searchedCount = allRows.length;
   const socialCache = getSkillSocialMetrics();
   const socialMap = socialCache.map;
   const socialPlats = socialCache.platforms;
   const votesMap = getVotesMap();
 
-  const decorate = (row, rel100, reason) => buildCandidateRow(row, socialMap, votesMap, socialPlats, rel100, reason);
+  const decorate = (row, rel100, reason) => {
+    const item = buildCandidateRow(row, socialMap, votesMap, socialPlats, rel100 + (behaviorBoosts.get(row.id) || 0), reason);
+    item.matchTier = classifyMatchTier(item).key;
+    return item;
+  };
   const index = options.index || getSearchIndex(allRows);
   // Pull a generous filtered candidate pool from the full corpus before any slicing.
   const recallPoolLimit = useLlm ? 90 : 120;
@@ -377,6 +778,8 @@ export async function naturalSearch(query, options = {}) {
     poolLimit: recallPoolLimit,
     filters,
     backfill: true,
+    semanticById: signals?.semanticById || null,
+    semanticIds: signals?.semanticIds || null,
   });
   const recallCount = core.items.length;
   let pool = core.items;
@@ -392,6 +795,15 @@ export async function naturalSearch(query, options = {}) {
     if (!row) return false;
     if (filters.minScore && (item.scores?.total || 0) < Number(filters.minScore)) return false;
     return rowPassesHardFilters(row, filters, item.platforms || socialPlats.get(item.id) || [], item.capabilities);
+  };
+
+  let quotaConsumed = false;
+  const beforeDispatch = () => {
+    if (quotaConsumed) return true;
+    if (!options.quotaIdentity) return true;
+    const ok = checkDailySearchQuota(options.quotaIdentity);
+    if (ok) quotaConsumed = true;
+    return ok;
   };
 
   if (useLlm && core.items.length) {
@@ -423,6 +835,8 @@ export async function naturalSearch(query, options = {}) {
           maxAttempts: 1,
           receipt: true,
           signal: options.signal,
+          beforeDispatch: options.quotaIdentity ? beforeDispatch : undefined,
+          quotaIdentity: options.quotaIdentity || "",
         });
         const res = Array.isArray(raw) ? { scores: raw } : raw;
         const allowed = new Map(batch.map((s) => [s.id, s]));
@@ -448,17 +862,28 @@ export async function naturalSearch(query, options = {}) {
           rebuilt.unmetConstraints = item.unmetConstraints;
           reranked.push(rebuilt);
         }
-        reranked.sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
+        reranked.sort((a, b) => trustRankTier(a) - trustRankTier(b) || b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
         pool = diversifyByRepo(reranked, { topN: 90, maxPerRepo: 2 });
       }
     } catch (e) {
       llmApplied = false;
       mode = "local";
-      fallbackReason = e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded"
-        : (e?.code === "CIRCUIT_OPEN" ? "circuit_open" : (e?.code === "ABORTED" ? "aborted" : "llm_unavailable"));
+      fallbackReason = e?.code === "USER_QUOTA_EXCEEDED" ? "quota_exceeded"
+        : (e?.code === "BUDGET_EXCEEDED" ? "budget_exceeded"
+        : (e?.code === "CIRCUIT_OPEN" ? "circuit_open" : (e?.code === "ABORTED" ? "aborted" : "llm_unavailable")));
+      if (fallbackReason === "quota_exceeded") {
+        return {
+          mode: "local", llmApplied: false, fallbackReason: "quota_exceeded", aiRequested: true, quotaExceeded: true,
+          confidence: "none", queryInfo: { ...core.intent, category: filters.category || null },
+          searchedCount, poolSize: core.totalMatched ?? core.items.length,
+          items: pool.filter(rowPasses).slice(0, 120),
+          _query: q, cacheKey: "", stages: { corpus: searchedCount, recalled: core.items.length, afterFilter: pool.length, reranked: 0, returned: 0 }, notes: [],
+        };
+      }
       pool = pool.filter(rowPasses);
     }
   }
+  if (preLlmFallback) fallbackReason = preLlmFallback;
 
   const notes = [];
   if (core.intent.exclude?.length) notes.push(`已排除：${core.intent.exclude.join("、")}`);
@@ -487,14 +912,90 @@ export async function naturalSearch(query, options = {}) {
     items: cachedItems,
     _query: q,
     cacheKey,
+    aiRequested,
     stages,
     notes,
+    signalsSnapshot,
   };
   if (pool.length && options.cache !== false) {
-    const { _query, ...persistable } = result;
-    setCachedSearch(cacheKey, { ...persistable, _query: q }, llmApplied ? 30 * 60 * 1000 : 15 * 60 * 1000);
+    const { _query, signalsSnapshot: _ss, ...persistable } = result;
+    const localCacheKey = hashKey("local");
+    const persistKey = useLlm && !llmApplied ? localCacheKey : cacheKey;
+    const persistableResult = useLlm && !llmApplied
+      ? { mode, llmApplied, confidence: finalConfidence, queryInfo: result.queryInfo, searchedCount, poolSize: result.poolSize, items: cachedItems, stages, notes }
+      : persistable;
+    setCachedSearch(persistKey, { ...persistableResult, _query: q, signalsSnapshot }, llmApplied ? 30 * 60 * 1000 : 15 * 60 * 1000);
   }
   return result;
+}
+
+export function getSignalsFromResult(result) {
+  const snap = result?.signalsSnapshot;
+  if (!snap) return null;
+  return {
+    semanticById: new Map(snap.semanticEntries || []),
+    semanticIds: new Set(snap.semanticIds || []),
+    history: snap.history || { reuse: [], related: [] },
+  };
+}
+
+function snapshotSignals(signals) {
+  if (!signals) return null;
+  return {
+    semanticEntries: [...signals.semanticById.entries()],
+    semanticIds: [...signals.semanticIds],
+    history: signals.history || { reuse: [], related: [] },
+  };
+}
+
+// One-pass zero-token local search: computes the full matching pool once (not twice
+// via naturalSearch + queryFullSearchResults) and stores the signal snapshot so
+// subsequent filter/sort/pagination requests reuse the exact same pool.
+export async function runLocalViewSearch(query, params = {}, { skipCache = false, limit = 30 } = {}) {
+  const q = cleanUntrustedText(query || "", 200);
+  if (!q) return { items: [], total: 0, mode: "local", llmApplied: false, aiRequested: false, fromCache: false, cacheKey: "" };
+  const filters = normalizeFilters(params.filters || params);
+  const allRows = listSkillsForSearch();
+  const signals = await prepareSearchSignals(q, { filters, awaitIndex: true, skipCache, allRows }).catch(() => null);
+  const epoch = getIndexEpoch();
+  const historyEpoch = getHistoryEpoch();
+  const cacheKey = crypto.createHash("sha1")
+    .update(`localview-v3|${normalizeQuery(q)}|${JSON.stringify(filters)}|${SCORING_VERSION}|${LOCAL_INDEX_VERSION}|${epoch}|${historyEpoch}`)
+    .digest("hex");
+  if (!skipCache) {
+    const cached = getCachedSearch(cacheKey);
+    if (cached?._query) {
+      const view = queryFullSearchResults(q, { ...params, limit, offset: 0, _signals: getSignalsFromResult(cached), _allRows: allRows }, { sharedResult: cached });
+      return {
+        ...view,
+        mode: "local", llmApplied: false, aiRequested: false, fromCache: true,
+        queryInfo: { ...(cached.queryInfo || { keywords: [], category: filters.category || null, must: [], exclude: [] }), structure: signals?.structure },
+        searchedCount: cached.searchedCount || allRows.length,
+        cacheKey, notes: cached.notes || [], stages: cached.stages || null,
+      };
+    }
+  }
+  const view = queryFullSearchResults(q, { ...params, limit, offset: 0, _signals: signals, _allRows: allRows });
+  const queryInfo = view.queryInfo || {
+    keywords: signals?.structure ? [...(signals.structure.actions || [])].slice(0, 6) : [],
+    category: filters.category || null,
+    must: Object.keys(signals?.structure?.formatHits || {}).map((k) => k.toUpperCase()),
+    exclude: signals?.structure?.excludeTerms || [],
+    direction: signals?.structure?.direction || { src: null, dst: null },
+  };
+  const notes = [];
+  if (queryInfo.exclude?.length) notes.push(`已排除：${queryInfo.exclude.join("、")}`);
+  if (Object.keys(filters).length) notes.push("筛选条件已前置到全量召回");
+  const stages = { corpus: allRows.length, recalled: view.poolSize || view.total || 0, afterFilter: view.total || 0, reranked: 0, returned: view.items.length };
+  setCachedSearch(cacheKey, {
+    _query: q, mode: "local", llmApplied: false, queryInfo, searchedCount: stages.corpus,
+    notes, stages, signalsSnapshot: snapshotSignals(signals),
+  }, 15 * 60 * 1000);
+  return {
+    ...view,
+    mode: "local", llmApplied: false, aiRequested: false, fromCache: false,
+    queryInfo: { ...queryInfo, structure: signals?.structure }, searchedCount: stages.corpus, cacheKey, notes, stages,
+  };
 }
 
 export function applySearchQuery(result, params = {}) {
@@ -508,8 +1009,12 @@ export function applySearchQuery(result, params = {}) {
   const minScore = Math.max(0, Number(params.minScore) || 0);
   const keyword = String(params.q || params.keyword || "").trim().toLowerCase();
   const safeDeps = params.safeDeps === "1" || params.safeDeps === true;
+  const tierFilter = String(params.tier || "");
+  const verificationFilter = String(params.verification || "");
+  const riskFilter = String(params.risk || "");
   const sort = params.sort || "composite";
-  const offset = Math.max(0, parseInt(params.offset || "0", 10) || 0);
+  const maxOffset = Math.max(500, Number(process.env.SEARCH_MAX_OFFSET || 5000));
+  const offset = Math.min(maxOffset, Math.max(0, parseInt(params.offset || "0", 10) || 0));
   const limit = Math.min(60, Math.max(1, parseInt(params.limit || "24", 10) || 24));
 
   const isOfflineSafe = (s) => {
@@ -537,6 +1042,11 @@ export function applySearchQuery(result, params = {}) {
     if (minStars) r = r.filter((s) => (s.stars || 0) >= minStars);
     if (minScore) r = r.filter((s) => (s.scores?.total || 0) >= minScore);
     if (safeDeps) r = r.filter(isOfflineSafe);
+    if (tierFilter && skip !== "tier") r = r.filter((s) => (s.matchTier || classifyMatchTier(s).key) === tierFilter);
+    if (riskFilter && skip !== "risk") r = r.filter((s) => (s.riskLevel || "unaudited") === riskFilter);
+    if (verificationFilter === "install_verified") r = r.filter((s) => s.installVerified || s.verification?.state === "install_verified");
+    else if (verificationFilter === "needs_review") r = r.filter((s) => ["needs_review", "stale"].includes(s.verification?.state));
+    else if (verificationFilter === "verified_only") r = r.filter((s) => !["needs_review", "stale", "deleted"].includes(s.verification?.state || "metadata_parsed"));
     if (keyword) {
       const toks = keyword.split(/\s+/).filter(Boolean);
       r = r.filter((s) => {
@@ -552,12 +1062,11 @@ export function applySearchQuery(result, params = {}) {
     categories: facetsOf(filterList(baseItems, "category")).categories,
     platforms: facetsOf(filterList(baseItems, "platform")).platforms,
     runtimes: facetsOf(filterList(baseItems, "runtime")).runtimes,
+    tiers: filterList(baseItems, "tier").reduce((acc, s) => { const k = s.matchTier || classifyMatchTier(s).key; acc[k] = (acc[k] || 0) + 1; return acc; }, { direct: 0, partial: 0, reference: 0 }),
   };
 
   const mapped = items.map((s) => ({ ...s, scores: s.scores || { total: s.matchScore || 0, relevance: 0, social: 0 } }));
-  const ranked = (sort === "composite" || sort === "hot") && result.mode === "local"
-    ? rankByRelevanceBands(mapped)
-    : sortScoredSkills(mapped, sort === "hot" ? "composite" : sort);
+  const ranked = sortScoredSkills(mapped, sort === "hot" ? "composite" : sort);
   const sorted = sort === "composite" ? diversifyByRepo(ranked, { topN: ranked.length, maxPerRepo: 2 }) : ranked;
 
   return { items: sorted.slice(offset, offset + limit), total: sorted.length, facets, poolSize: baseItems.length };

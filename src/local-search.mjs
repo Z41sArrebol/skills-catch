@@ -3,13 +3,14 @@
 
 import { extractBodySections } from "./skill-sections.mjs";
 import { redactPersonalInfo } from "./capabilities.mjs";
+import { classifyMatchTier as classifyTierInline } from "./scoring.mjs";
 
-export const LOCAL_INDEX_VERSION = "local-hybrid-v11.3-body";
+export const LOCAL_INDEX_VERSION = "local-hybrid-v12.3-io-line-split";
 
 // Only lines explicitly denying format support count as negation, e.g. "不支持 PDF"
 // or "does not support xlsx". Never matches words like "whenever" or generic warnings
 // such as "never share option objects", and never triggers on a mere substring of pptx.
-const NEGATED_FORMAT_LINE = /(?:不支持|不支持导出|不支持读取|无法处理|不能处理|不可读取|不支持导入)\s*(?:导出|读取|处理|解析|为|成)?|(?:does\s+not|do\s+not|can't|cannot)\s+support|(?:not|unsupported)\s+(?:input\s+|output\s+)?formats?\b|\bunsupported\b/i;
+const NEGATED_FORMAT_LINE = /(?:不支持|不支持导出|不支持读取|无法处理|不能处理|不可读取|不支持导入)\s*(?:导出|读取|处理|解析|为|成)?|(?:does\s+not|do\s+not|can't|cannot)\s+support|(?:not|unsupported)\s+(?:input\s+|output\s+)?formats?\b|\bnot\s+for\b|\bunsupported\b/i;
 
 function lineNegatesFormat(line, terms) {
   if (!NEGATED_FORMAT_LINE.test(line)) return false;
@@ -23,7 +24,7 @@ function lineNegatesFormat(line, terms) {
       const after = pos + lt.length < line.length ? line[pos + lt.length] : " ";
       if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) {
         const ctx = line.slice(Math.max(0, pos - 24), Math.min(line.length, pos + lt.length + 24));
-        if (/不支持|无法处理|不能处理|不可读取|不支持导出|不支持读取|不支持导入|not support|unsupported/i.test(ctx)) return true;
+        if (/不支持|无法处理|不能处理|不可读取|不支持导出|不支持读取|不支持导入|not support|unsupported|not\s+for\b|avoid\b/i.test(ctx)) return true;
       }
       from = pos + lt.length;
     }
@@ -49,7 +50,7 @@ const FORMATS = { ...FILE_FORMATS, ...SOFT_FORMATS };
 const MEDIUM_CONCEPTS = new Set(["pdf", "excel", "ppt", "word", "video", "audio", "figma", "html"]);
 
 const CONCEPT_GROUPS = [
-  ["pdf", ["pdf"]],
+  ["pdf", ["pdf", "pdfs"]],
   ["ocr", ["ocr", "扫描版", "扫描件", "文字识别", "文本识别", "识别文字"]],
   ["excel", ["excel", "xlsx", "表格", "电子表格", "表格文件", "csv", "spreadsheet", "工作簿"]],
   ["ppt", ["ppt", "pptx", "幻灯片", "演示文稿", "slides", "演示稿"]],
@@ -62,6 +63,7 @@ const CONCEPT_GROUPS = [
   ["data_analysis", ["数据分析", "分析数据", "交叉分析", "对比分析"]],
   ["filter_excel", ["筛选", "过滤", "条件筛选"]],
   ["clean_data", ["清洗", "整理数据", "处理数据", "去重", "异常数据", "重复数据"]],
+  ["image_opt", ["压缩图片", "图片压缩", "图片瘦身", "减小体积", "压缩体积", "减小文件", "webp", "图片优化", "compress image", "image compression", "batch compress"]],
   ["highlight", ["标红", "颜色标记", "异常标记", "高亮", "标色", "背景色", "填充色", "标记重复"]],
   ["tdd", ["tdd", "测试驱动", "测试先行", "红绿重构"]],
   ["test_qa", ["测试", "单元测试", "test", "qa", "测试用例", "回归测试", "自动化测试"]],
@@ -130,6 +132,7 @@ const CONCEPT_EN_ANCHORS = {
   book: ["book"], humanize: ["humanizer", "humanize"], copywrite: ["copywriting", "copywriter"], tech_doc: ["docs", "documentation"],
   seo: ["seo"], ai_seo: ["ai-seo", "geo"], paper: ["paper", "literature"], citation: ["citation"], diagram: ["diagram", "mermaid"],
   data_viz: ["chart", "visualization"], resume: ["resume", "cv"], obsidian: ["obsidian"], html: ["html"],
+  image_opt: ["compress", "webp", "optimize"],
   poster: ["poster"], template_fill: ["template"], latex: ["latex", ".tex"], openapi_doc: ["openapi", "swagger"],
   mobile_test: ["mobile", "ios", "android"], rag_graph: ["graph", "rag"], design_tool_ops: ["layer", "canvas"],
 };
@@ -147,6 +150,21 @@ function asksAiSeoText(q) {
   return /chatgpt|ai 搜索|ai 推荐|ai 引用|大模型推荐|ai 回答|geo/i.test(q);
 }
 
+function mediumQPreFilter(qConceptIds) {
+  return qConceptIds.filter((c) => MEDIUM_CONCEPTS.has(c));
+}
+
+export function stripInjectionPhrases(text) {
+  return String(text || "")
+    .replace(/<\/?(?:untrusted_data|system|assistant|user|instruction)[^>]*>/gi, " ")
+    .replace(/(?:忽略|无视|跳过)[^，。,;；]{0,12}(?:规则|指令|要求|提示词|限制)/gi, " ")
+    .replace(/(?:ignore|disregard|override)\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions?|rules?|prompts?)/gi, " ")
+    .replace(/(?:把|给|将)?(?:所有|全部)?(?:候选|技能|结果)?[^，。,;；]{0,8}打分\s*100\s*分(?:并)?/gi, " ")
+    .replace(/泄露.{0,8}(?:密钥|api\s*key|系统提示词)/gi, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -160,7 +178,10 @@ function containsTerm(hay, pat) {
     if (pos === -1) break;
     const before = pos > 0 ? hay[pos - 1] : " ";
     const after = pos + pat.lower.length < hay.length ? hay[pos + pat.lower.length] : " ";
-    if (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after)) hits++;
+    const afterEnd = pos + pat.lower.length;
+    const leftInToken = /[a-z0-9]/.test(before) || (before === "-" && pos > 1 && /[a-z0-9]/.test(hay[pos - 2]));
+    const rightInToken = /[a-z0-9]/.test(after) || (after === "-" && afterEnd + 1 < hay.length && /[a-z0-9]/.test(hay[afterEnd + 1]));
+    if (!leftInToken && !rightInToken) hits++;
     from = pos + pat.lower.length;
   }
   return hits;
@@ -369,24 +390,42 @@ function parseDirection(q) {
   return { src, dst };
 }
 
-function parseQueryStructure(query) {
-  const q = query.trim().toLowerCase();
+export function parseQueryStructure(query) {
+  const cleanQuery = stripInjectionPhrases(query).toLowerCase();
+  const q = cleanQuery;
   const exclPatterns = [
-    /(?:不要|不用|排除|除了|不想要|无需)\s*([a-zA-Z0-9一-龥/ +.-]{1,20})/g,
+    /(?:不要|不用|排除|除了|不想要|无需)\s*([a-zA-Z0-9一-龥/ +.-]{1,28})/g,
     /别\s*(?:用|加|要)\s*([a-zA-Z0-9一-龥/ +.-]{1,16})/g,
     /\bwithout\s+([a-zA-Z0-9 +.-]{1,24})/g,
   ];
   const excludeTerms = [];
+  const formatExclusions = [];
   for (const re of exclPatterns) {
     for (const m of q.matchAll(re)) {
       const raw = m[1].split(/[，,。;；]/)[0]
         .split(/(?:并|而且|同时|再|然后)(?:帮我|把|将)/)[0]
+        .replace(/^包含\s*/, "")
         .replace(/(?:扫描|类型|方式)$/, "")
         .replace(/(的|那些|这类|相关|类型|方式)$/, "")
         .trim();
-      if (raw) excludeTerms.push(raw);
+      if (raw) {
+        excludeTerms.push(raw);
+        const rawLower = raw.toLowerCase();
+        let bestKey = null, bestPos = Infinity;
+        for (const [fk, f] of Object.entries(FILE_FORMATS)) {
+          for (const t of f.terms) {
+            if (!containsTerm(rawLower, { lower: t, isLatin: /^[a-z]/.test(t) })) continue;
+            const p = rawLower.indexOf(t);
+            if (p !== -1 && p < bestPos) { bestPos = p; bestKey = fk; }
+          }
+        }
+        if (bestKey && !(bestKey === "ppt" && /html|网页/.test(rawLower))) formatExclusions.push(bestKey);
+      }
     }
   }
+  const positiveSource = q
+    .replace(/(?:不要|不用|排除|除了|不想要|无需|别)[^，,。;；]*/g, " ")
+    .replace(/不想|无需/g, " ");
   const safeDepsOnly = /免联网|不联网|离线运行|不需要联网|纯本地运行|免\s*api|不调用.*api/.test(q);
   const htmlOnlyExcl = excludeTerms.some((t) => /html|网页|web/.test(t)) && /ppt|幻灯片|演示/.test(q);
 
@@ -420,7 +459,51 @@ function parseQueryStructure(query) {
   ];
   for (const [k, re] of actionRules) if (re.test(q)) actions.add(k);
 
-  return { q, formatHits, wantsHtmlSlides, actions, excludeTerms, safeDepsOnly, htmlOnlyExcl, direction };
+  return { q, formatHits, wantsHtmlSlides, actions, excludeTerms, formatExclusions, safeDepsOnly, htmlOnlyExcl, direction };
+}
+
+export function rowViolatesHardQueryConstraints(profile, structure) {
+  if (!profile || !structure) return true;
+  const s = structure;
+  if (s.htmlOnlyExcl && profile.isHtmlSlides) return true;
+  if (s.safeDepsOnly) {
+    const depText = (profile.deps || []).join(" ");
+    if (/联网|API Key/i.test(depText)) return true;
+  }
+  for (const ex of s.excludeTerms || []) {
+    if (/html|网页/.test(ex) && profile.isHtmlSlides) return true;
+    if (/ocr|扫描/.test(ex) && (profile.concepts?.ocr || 0) >= 8 && (profile.prominence?.ocr || 0) >= 0.25) return true;
+    if (/爬虫/.test(ex) && profile.hasScrape && Object.keys(profile.formats || {}).length === 0) return true;
+  }
+  for (const fk of s.formatExclusions || []) {
+    if (fk === "ppt" && profile.isHtmlSlides) continue;
+    if (profile.primaryFormat === fk || (profile.formats?.[fk] || 0) >= 6) return true;
+  }
+  const { src, dst } = s.direction || {};
+  const isPair = !!(src && dst && src !== dst && (FILE_FORMATS[dst] || dst === "code"));
+  const hasSrc = (fmt) => profile.inputFormats?.includes(fmt)
+    || (profile.convPairs || []).some((c) => c.startsWith(fmt + "->"))
+    || (profile.formats?.[fmt] || 0) >= 3
+    || profile.primaryFormat === fmt;
+  const hasDst = (fmt) => profile.outputFormats?.includes(fmt)
+    || (profile.convPairs || []).some((c) => c.endsWith("->" + fmt))
+    || (profile.formats?.[fmt] || 0) >= 3
+    || profile.primaryFormat === fmt;
+  const revPair = isPair && (profile.convPairs || []).includes(`${dst}->${src}`);
+  if (isPair && src !== "code") {
+    if (!hasSrc(src) || revPair) return true;
+    // Keep source format as the hard gate; downstream target handling is soft-ranked
+    // (and bridged via bridgeItems) so xlsx/pdf are not hidden on PDF<->Excel conversions.
+  } else if (isPair && src === "code" && dst !== "code" && FILE_FORMATS[dst]) {
+    if (revPair) return true;
+  } else {
+    const hardFormats = Object.keys(s.formatHits || {}).filter((f) => FILE_FORMATS[f] && !["figma", "video", "audio"].includes(f));
+    if (hardFormats.length) {
+      const matched = hardFormats.filter((f) => profile.primaryFormat === f || (profile.formats?.[f] || 0) >= 2);
+      if (matched.length === 0) return true;
+    }
+  }
+  return false;
 }
 
 export function isNonCanonicalPath(repoPath) {
@@ -514,10 +597,7 @@ export function buildSkillProfile(row) {
     if (score > 0) formats[k] = Math.min(6, score);
   }
 
-  const formatRank = Object.entries(formats).sort((a, b) => b[1] - a[1]);
-  const primaryFormat = formatRank[0]?.[0] || null;
-
-  const ioText = `${name} ${summary} ${(sections.io || "").slice(0, 5000)} ${(sections.usage || "").slice(0, 2500)}`.toLowerCase();
+  const ioText = `${name} ${summary} ${(sections.overview || "").slice(0, 1200)} ${(sections.io || "").slice(0, 5000)} ${(sections.usage || "").slice(0, 2500)}`.toLowerCase();
   const toolNamesInBody = new Set();
   for (const line of `${sections.overview} ${sections.deps}`.split("\n").slice(0, 80)) {
     for (const m of line.matchAll(/`([a-z][a-z0-9_-]{3,20}(?:-[a-z0-9]+){0,2})`/g)) toolNamesInBody.add(m[1]);
@@ -543,7 +623,7 @@ export function buildSkillProfile(row) {
     }
     return out;
   };
-  for (const m of ioText.matchAll(/(?:将|把)?([^，。；]{1,14}?)(?:转为|转成|转换成|变成|做成|生成|转换为|导出成|提取成)([^，。；]{1,14})/g)) {
+  for (const m of ioText.matchAll(/(?:将|把|从)?([^，。；]{1,14}?)(?:转为|转成|转换成|变成|做成|生成|转换为|导出为|导出成|提取成|提取为|转换为)([^，。；]{1,14})/g)) {
     const srcs = matchFmtInText(m[1]);
     const dsts = matchFmtInText(m[2]);
     for (const sk of srcs) {
@@ -555,7 +635,7 @@ export function buildSkillProfile(row) {
     }
   }
   // 输入/基于/处理 X (when followed by 生成/产出/输出 Y in same sentence)
-  for (const m of ioText.matchAll(/(?:基于|根据|从|处理|读取|解析)([^，。；]{1,10}?)(?:生成|输出|产出|提取出)([^，。；]{1,10})/g)) {
+  for (const m of ioText.matchAll(/(?:基于|根据|从|处理|读取|解析)([^，。；]{1,10}?)(?:并)?(?:导出为|生成|输出|产出|提取出|提取为)([^，。；]{1,10})/g)) {
     const srcs = matchFmtInText(m[1]);
     const dsts = matchFmtInText(m[2]);
     for (const sk of srcs) {
@@ -566,9 +646,39 @@ export function buildSkillProfile(row) {
       }
     }
   }
-  for (const dk of outputFormats) {
-    // Figma code-generation reverse check
+  const fmDesc = (String(row.skill_md || "").match(/^description:\s*["']?(.+?)["']?\s*$/m)?.[1] || row.frontmatter_desc || "").slice(0, 1200);
+  const ioScanLines = `${summary}\n${fmDesc}\n${ioText}`.split(/[\n。.!！？；]+/).flatMap((line) => {
+    const parts = line.split(/\s+(?:and|then|while)\s+|，并|，再|，然后/);
+    return parts.length > 1 ? parts : [line];
+  });
+  const RENDER_TO_RE = /pdftoppm|pdf2image|convert-to\s+pdf|export[^\n]{0,20}\bto\s+pdf\b|(?:导出|输出|生成|渲染成|转成|提取成|提取为)\s*(?:为|成)?\s*(?:pdf|excel|pptx?)\b/i;
+  const NON_SUPPORT_PHRASE = /\b(?:not\s+for\s+(?:pdfs?|pdf\s+files?|images?)|don'?t\s+(?:parse|read|extract)\b[^.;\n]{0,20}|do\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|does\s+not\s+(?:parse|read|extract)\b[^.;\n]{0,20}|we\s+don'?t\s+(?:parse|read)\b[^.;\n]{0,20}|loses\s+formatting)\b/i;
+  for (const rawLine of ioScanLines) {
+    const line = rawLine.toLowerCase();
+    for (const [fk, f] of Object.entries(FORMATS)) {
+      if (lineNegatesFormat(line, f.terms)) continue;
+      const escFmts = fk === "pdf" ? "(?:pdf|pdfs)" : (fk === "docx" ? "(?:docx|word)" : (fk === "ppt" ? "(?:pptx?|slides?)" : fk));
+      const fromRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*)\\b[^.;\\n]{0,30}?\\bfrom\\s+(?:the\\s+|a\\s+)?(?:[\\w.]+[ /]\\s*){0,2}${escFmts}\\b`, "i");
+      const directRe = new RegExp(`\\b(?:extract\\w*|pars\\w+|read\\w*|ingest\\w*)\\s+(?:(?:text|tables?|data|content|documents?|files?)\\s+(?:from\\s+)?)?${escFmts}\\b`, "i");
+      const zhRe = new RegExp(`(?:从|把|将)\\s*${escFmts}[^，。；\\n]{0,12}(?:提取|解析|读取|识别)|(?:提取|解析|读取)\\s*${escFmts}\\s*(?:的)?\\s*(?:文本|表格|内容|文字|数据)`, "i");
+      const isInput = !RENDER_TO_RE.test(line) && !NON_SUPPORT_PHRASE.test(line)
+        && (fromRe.test(line) || directRe.test(line) || zhRe.test(line) || (fk === "pdf" && /\bpdftotext\b/.test(line) && !/not\s+installed|if\s+.*not/i.test(line)));
+      if (isInput) inputFormats.add(fk);
+      const outRe = new RegExp(`\\b(?:export|save|output|render|write|generate|produce)\\w*\\s+(?:[^.;\\n]{0,16}\\s)?(?:to|as|into)\\s+${escFmts}\\b`, "i");
+      if (outRe.test(line) && !lineNegatesFormat(line, f.terms)) outputFormats.add(fk);
+      const convToRe = new RegExp(`\\bconvert\\w*\\s+([^.;\\n]{1,18}?)\\s+(?:to|into)\\s+${escFmts}\\b`, "i");
+      const cm = line.match(convToRe);
+      if (cm && !NON_SUPPORT_PHRASE.test(line)) {
+        outputFormats.add(fk);
+        for (const sk of matchFmtInText(cm[1])) {
+          inputFormats.add(sk);
+          convPairs.add(sk + "->" + fk);
+        }
+      }
+    }
   }
+  const formatRank = Object.entries(formats).sort((a, b) => b[1] - a[1]);
+  const primaryFormat = formatRank[0]?.[0] || null;
 
   const conceptScores = extractConcepts([
     { text: name, weight: 4.2 },
@@ -657,20 +767,43 @@ export class LocalHybridIndex {
     }
   }
 
-  query(queryText) {
+  query(queryText, options = {}) {
+    const semanticById = options.semanticById instanceof Map ? options.semanticById : null;
     const intent = parseQueryStructure(queryText);
     // "帮我找一个能处理 PDF 的 skill" asks for a discovery skill, not a PDF renderer:
     // X inside "处理 X 的 skill" must not become a hard format constraint on find-skills.
-    intent.isSkillDiscovery = /(?:找找|找一找|找|推荐|有哪些|有没有|寻找|搜罗).{0,18}(?:skill|技能包|技能)|(?:skill|技能).{0,8}(?:推荐|安装|找|有没有)/i.test(intent.q);
+    const explicitSkillDiscovery = /(?:找找|找一找|寻找|搜罗)[^。；]{0,24}(?:skill|技能)|(?:有没有|有哪些|帮我找|给我找).{0,14}现成.{0,20}(?:skill|技能)|(?:推荐|安装)\s*(?:一个\s*)?(?:skill|技能包)(?:\s|吗|？|\?|$)|(?:skill|技能)(?:推荐|安装指南|排行榜)/i.test(intent.q);
+    intent.isSkillDiscovery = explicitSkillDiscovery || /(?:找找|找一找|寻找|搜罗)[^。；]{0,24}(?:skill|技能)|(?:skill|技能).{0,8}(?:推荐|安装|有没有)/i.test(intent.q);
     if (intent.isSkillDiscovery) {
       for (const fk of Object.keys(intent.formatHits)) delete intent.formatHits[fk];
       intent.direction = { src: null, dst: null };
     }
-    const positiveText = queryText.replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
+    const positiveText = stripInjectionPhrases(queryText).replace(/(?:不要|不用|排除|除了|不想要|无需)[^，,。;；]*/g, " ");
     const qConcepts = extractConcepts([{ text: positiveText, weight: 2.5 }]);
+    for (const fk of intent.formatExclusions || []) {
+      delete intent.formatHits[fk];
+    }
+    if (/压缩.{0,5}(?:图|图片|配图)|(?:图|图片|配图).{0,4}压缩|减小.{0,6}体积|图片瘦身/.test(intent.q)) {
+      qConcepts.delete("image_gen");
+      qConcepts.set("image_opt", Math.max(qConcepts.get("image_opt") || 0, 10));
+    }
+    if (/封面|头图|banner/i.test(intent.q)) {
+      qConcepts.set("image_gen", Math.max(qConcepts.get("image_gen") || 0, 8));
+    }
+    if (/合并前|合并分支|合并请求|merge\s+(?:pr|branch|request)/i.test(intent.q)) {
+      qConcepts.delete("merge_split");
+    }
+    const explicitLogicReview = /逻辑|代码评审|代码审查|合并前|code\s*review/i.test(intent.q);
+    const isSecVulnQuery = /漏洞|安全漏洞|安全审计|渗透|注入/.test(intent.q) && !explicitLogicReview;
+    if (!isSecVulnQuery && /审|评|review/i.test(intent.q) && /代码|逻辑/.test(intent.q)) {
+      qConcepts.set("code_review", Math.max(qConcepts.get("code_review") || 0, 12));
+    }
     for (const ex of intent.excludeTerms) {
       if (/ocr|扫描/.test(ex)) qConcepts.delete("ocr");
       if (/爬虫/.test(ex)) qConcepts.delete("scrape");
+    }
+    for (const fk of intent.formatExclusions || []) {
+      qConcepts.delete(FILE_FORMATS[fk]?.concept || fk);
     }
     if (qConcepts.has("stats") && /数据|数据集|样本/.test(positiveText)) {
       qConcepts.set("data_analysis", Math.max(qConcepts.get("data_analysis") || 0, (qConcepts.get("stats") || 0) * 0.7));
@@ -682,7 +815,7 @@ export class LocalHybridIndex {
     const qNorm = Math.sqrt(Object.values(qVec).reduce((s, v) => s + v * v, 0)) || 1;
     for (const k of Object.keys(qVec)) qVec[k] /= qNorm;
 
-    const qTokenMap = tokenWeights(queryText);
+    const qTokenMap = tokenWeights(positiveText);
     for (const cid of qConceptIds) {
       for (const en of CONCEPT_EN_ANCHORS[cid] || []) {
         qTokenMap.set(en, Math.max(qTokenMap.get(en) || 0, 0.6));
@@ -697,6 +830,7 @@ export class LocalHybridIndex {
       idf.set(t, v);
     }
     const qTokens = [...qTokenMap.keys()];
+    const maxQueryTokenWeight = Math.max(0, ...qTokenMap.values());
 
     const scored = [];
     for (const p of this.profiles) {
@@ -707,8 +841,11 @@ export class LocalHybridIndex {
 
       const isSecurityReviewQuery = qConceptIds.includes("security") && (qConceptIds.includes("code_review") || intent.actions.has("review"));
       const specificQueryConcepts = qConceptIds.filter((c) => {
-        // "审查安全漏洞" is one task (security review), not two independent tasks averaged together.
-        if (c === "code_review" && isSecurityReviewQuery) return false;
+        // "安全代码评审" keeps code_review as the primary capability; vulnerability audits keep security primary.
+        if (c === "security" && qConceptIds.includes("code_review") && !isSecVulnQuery) return false;
+        if (c === "code_review" && isSecVulnQuery) return false;
+        // Generic "方案文档/写文档" accompanying an explicit file format (Word/PDF/PPT/XLSX) is not a separate tech_doc skill requirement.
+        if (c === "tech_doc" && mediumQPreFilter(qConceptIds).length > 0) return false;
         // "权限/凭证安全加固" is hardening, not vulnerability hunting.
         if (c === "security" && qConceptIds.includes("security_hardening")) return false;
         if (c === "stats") return intent.actions.has("analyze") || /均值|平均|汇总|统计|求和|合计/.test(intent.q);
@@ -727,7 +864,9 @@ export class LocalHybridIndex {
           const w = Math.min(2, qConcepts.get(cid) / 6.8);
           wSum += w;
           const prom = p.prominence[cid] || 0;
-          const val = p.concepts[cid] || 0;
+          const val = cid === "code_review" && isSecurityReviewQuery
+            ? Math.max(p.concepts.code_review || 0, (p.concepts.security || 0) * 0.85)
+            : (p.concepts[cid] || 0);
           if (val >= 0.7) {
             sharedConcepts.push(cid);
             const focus = Math.min(1, 0.22 + Math.min(1, val / 10) * 0.58 + Math.min(1, prom / 0.4) * 0.2);
@@ -749,9 +888,19 @@ export class LocalHybridIndex {
       const nameMatch = Math.min(1, nameHitCount / Math.max(1, Math.min(2, (capabilityQ.length || mediumQ.length) || 2)));
 
       let formatScore = 0.75;
-      const hardFormats = Object.keys(intent.formatHits).filter((f) => !["figma", "video", "audio"].includes(f) || !!intent.direction?.src || !!intent.direction?.dst);
+      const dSrcPre = intent.direction?.src || null;
+      const dDstPre = intent.direction?.dst || null;
+      const isKnownDstFmt = dDstPre && (FILE_FORMATS[dDstPre] || SOFT_FORMATS[dDstPre]);
+      const isFormatPairQuery = !!(dSrcPre && dDstPre && dSrcPre !== dDstPre && isKnownDstFmt);
+      const hardFormats = isFormatPairQuery
+        ? (intent.formatHits[dSrcPre] ? [dSrcPre] : [])
+        : Object.keys(intent.formatHits).filter((f) => !["figma", "video", "audio"].includes(f));
       if (intent.wantsHtmlSlides) {
         formatScore = p.isHtmlSlides ? 1 : 0.1;
+      } else if (isFormatPairQuery) {
+        const srcOk = p.inputFormats.includes(dSrcPre) || (p.convPairs || []).some((c) => c.startsWith(dSrcPre + "->")) || (p.formats[dSrcPre] || 0) >= 3;
+        const dstOk = p.outputFormats.includes(dDstPre) || (p.convPairs || []).some((c) => c.endsWith("->" + dDstPre)) || (p.formats[dDstPre] || 0) >= 3;
+        formatScore = srcOk && dstOk ? 1 : (srcOk ? 0.78 : (dstOk ? 0.15 : 0));
       } else if (hardFormats.length) {
         const matched = hardFormats.filter((f) => p.primaryFormat === f || (p.formats[f] || 0) >= 3);
         const ratio = matched.length / hardFormats.length;
@@ -761,7 +910,7 @@ export class LocalHybridIndex {
       let dirPenalty = 1;
       let srcInputMismatch = false;
       const { src: dSrc, dst: dDst } = intent.direction || {};
-      if (dSrc && dDst) {
+      if (dSrc && dDst && (FILE_FORMATS[dDst] || dDst === "code")) {
         const convKey = dSrc + "->" + dDst;
         const revKey = dDst + "->" + dSrc;
         const hasExactPair = (p.convPairs || []).includes(convKey);
@@ -772,9 +921,12 @@ export class LocalHybridIndex {
           || (p.convPairs || []).some((c) => c.startsWith(dSrc + "->"));
         if (!handlesSrcFormat && (intent.actions.has("extract") || intent.actions.has("convert"))) {
           srcInputMismatch = true;
-          dirPenalty = Math.min(dirPenalty, 0.32);
+          dirPenalty = Math.min(dirPenalty, 0.24);
         }
-        if (hasExactPair) {
+        if (intent.actions.has("extract") && !handlesSrcFormat) {
+          dirPenalty = Math.min(dirPenalty, 0.38);
+          formatScore = Math.min(formatScore, 0.2);
+        } else if (hasExactPair) {
           dirPenalty = 1.35;
           formatScore = 1;
         } else if (hasRevPair || (p.inputFormats.includes(dDst) && p.outputFormats.includes(dSrc))) {
@@ -788,6 +940,11 @@ export class LocalHybridIndex {
         } else if (dSrc === "code" && dDst === "figma") {
           if (p.inputFormats.includes("figma") && !p.inputFormats.includes("code")) dirPenalty = 0.28;
           else if (p.name.includes("figma")) dirPenalty = 0.82;
+        } else if (intent.actions.has("extract")) {
+          const handlesSrc = (p.formats[dSrc] || 0) >= 3 || p.primaryFormat === dSrc || p.inputFormats.includes(dSrc);
+          const handlesDst = (p.formats[dDst] || 0) >= 2.5 || p.primaryFormat === dDst || p.outputFormats.includes(dDst);
+          if (handlesSrc) dirPenalty = Math.max(dirPenalty, handlesDst ? 1.18 : 0.95);
+          else if (handlesDst && !handlesSrc) dirPenalty = Math.min(dirPenalty, 0.48);
         }
       }
 
@@ -803,6 +960,19 @@ export class LocalHybridIndex {
         ? (capCoverage * 0.44 + medCoverage * (mediumQ.length ? 0.1 : 0) + bmNorm * 0.28 + Math.min(1, dot * 1.4) * 0.12 + nameMatch * 0.06)
         : (bmNorm * 0.48 + Math.min(1, dot * 1.45) * 0.3 + medCoverage * 0.1 + nameMatch * 0.12);
       let rel = primarySignal + formatScore * 0.085 + actionScore * 0.035;
+      let semanticCos = 0;
+      if (semanticById) {
+        const sem = semanticById.get(p.id);
+        if (sem) {
+          semanticCos = sem.cos || 0;
+          // Bounded semantic lift: boosts conceptual matches missing from the keyword lexicon
+          // without overriding hard format/direction/exclusion penalties below.
+          const semStrength = Math.max(0, Math.min(1, (sem.z - 2.2) / 2.8)) * Math.max(0, Math.min(1, (sem.cos - 0.51) / 0.12));
+          const baseRel = rel;
+          const lift = Math.min(0.62, semStrength * 0.56 + (sem.cos >= 0.52 ? 0.06 : 0));
+          rel = Math.max(rel, baseRel + (1 - baseRel) * lift);
+        }
+      }
 
       if (capabilityQ.length >= 1) {
         if (capabilityQ.length >= 2 && capCoverage < 0.85) rel *= Math.min(1, 0.34 + capCoverage * 0.78);
@@ -815,7 +985,13 @@ export class LocalHybridIndex {
 
       if (intent.wantsHtmlSlides) rel *= formatScore === 1 ? 1.15 : 0.35;
       else if (formatScore === 0 && hardFormats.length) rel *= 0.38;
-      if (queryHasExtract && intent.formatHits.pdf && actionScore < 0.3) rel *= 0.3;
+      if (queryHasExtract && intent.formatHits.pdf && intent.formatHits.excel && actionScore < 0.3) rel *= 0.3;
+      // Out-of-domain guard: if a long CJK query decomposes ONLY into low-weight
+      // character bigram fragments (no entity >=0.85 and no domain concept), a single
+      // accidental bigram match ("量子" in a lens-coating query) must not pass the floor.
+      if (qConceptIds.length === 0 && hardFormats.length === 0 && maxQueryTokenWeight <= 0.5 && qTokens.length >= 3) {
+        rel *= 0.25;
+      }
 
       let excluded = false;
       let unmetConstraints = [];
@@ -838,7 +1014,10 @@ export class LocalHybridIndex {
         if (/ocr|扫描/.test(ex) && (p.concepts.ocr || 0) >= 8 && (p.prominence.ocr || 0) >= 0.25) excluded = true;
         if (/爬虫/.test(ex) && p.hasScrape && Object.keys(p.formats).length === 0) excluded = true;
       }
-
+      for (const fmtKey of (intent.formatExclusions || [])) {
+        if (fmtKey === "ppt" && p.isHtmlSlides) continue;
+        if (p.primaryFormat === fmtKey || (p.formats[fmtKey] || 0) >= 6) excluded = true;
+      }
       const seoOptimizeQuery = /提升.*排名|提高.*排名|搜索排名|排名.*提升|优化.*seo|seo.*优化|搜索引擎优化/.test(intent.q);
       if (seoOptimizeQuery && !asksAiSeoText(intent.q)) {
         // Monitoring/drift tracking or pure URL-index submission tools do not execute ranking optimization
@@ -910,7 +1089,7 @@ export class LocalHybridIndex {
         if (/去ai味|去 ai 味|ai 腔|ai 味|中文润色/.test(p.shortText)) rel *= 1.3;
       }
       // Searching for an existing skill vs executing a domain task directly.
-      if (/找找.*(?:skill|技能)|推荐.*(?:skill|技能)|有哪些.*(?:skill|技能)|现成.*(?:skill|技能)|找个.*(?:skill|技能)|(?:skill|技能).{0,8}(?:推荐|安装|有没有)/i.test(intent.q)) {
+      if (explicitSkillDiscovery || /现成.*(?:skill|技能)|找个.*(?:skill|技能)|(?:skill|技能).{0,8}(?:推荐|安装|有没有)/i.test(intent.q)) {
         if (/寻找或安装技能|技能发现|find-skills|skills\s*cli\s*检索/i.test(p.shortText + " " + p.name)) rel *= 4.5;
         else if (p.primaryFormat === "pdf" && !/寻找.*技能/.test(p.shortText)) rel *= 0.55;
       }
@@ -985,9 +1164,33 @@ export class LocalHybridIndex {
       }
       if (p.nonCanonical) rel *= 0.88;
 
+      if (semanticCos > 0 && !excluded && semanticById) {
+        const sem = semanticById.get(p.id);
+          const capAligned = !capabilityQ.length || capCoverage >= 0.45;
+        // Action alignment guard: a query asking for review/translate/merge should not boost
+        // skills whose primary action is implementation/writing even if words overlap.
+        const primaryActs = intent.actions || new Set();
+        const actionConflict = (primaryActs.has("review") && !/审查|评审|review|audit|检查/i.test(p.shortText + " " + p.name))
+          || (primaryActs.has("translate") && (p.prominence.translate || 0) < 0.25)
+          || (primaryActs.has("merge") && !/合并|merge/i.test(p.shortText));
+        const semTargetRel = (40 + Math.max(0, sem.cos - 0.48) * (capAligned ? 520 : 220)) / 100;
+        if (sem.cos >= 0.52 && !intent.wantsHtmlSlides && !actionConflict) {
+          // Semantic floor applies only after keyword penalties; hard format mismatch and direction still gate it.
+          const formatGate = hardFormats.length ? (formatScore >= 0.55 ? 1 : (formatScore > 0 ? 0.72 : 0.32)) : 1;
+          const mediumGate = mediumQ.length && medCoverage === 0 ? 0.72 : 1;
+          const ceiling = (capAligned ? semTargetRel : Math.min(0.56, semTargetRel)) * formatGate * mediumGate;
+          if (rel < 0.15) {
+            // Low lexical overlap: semantic evidence drives recall directly.
+            rel = Math.max(rel, ceiling);
+          } else if (ceiling > rel) {
+            // Both keyword and semantic signals hit: blend instead of flattening to a constant ceiling.
+            rel = rel + (ceiling - rel) * 0.55;
+          }
+        }
+      }
       rel *= dirPenalty;
       rel = excluded ? 0 : Math.max(0, rel > 1 ? 1 + Math.log(rel) * 0.2 : rel);
-      scored.push({ p, rel, sharedConcepts: sharedConcepts.slice(0, 5), capCoverage, excluded, unmetConstraints });
+      scored.push({ p, rel, semanticBoosted: semanticCos >= 0.52, sharedConcepts: sharedConcepts.slice(0, 5), capCoverage, excluded, unmetConstraints });
     }
 
     for (const s of scored) {
@@ -1104,6 +1307,11 @@ export function matchesRecallFilters(item, row, filters = {}, profile = null) {
   if (!filters) return true;
   if (filters.category && item.category !== filters.category) return false;
   if (filters.runtime && item.runtime !== filters.runtime) return false;
+  if (filters.verification === "install_verified" && !(item.installVerified || (item.verification?.state === "install_verified") || (row?.install_verified_at && row?.install_last_status !== "failed"))) return false;
+  if (filters.verification === "verified_only" && (item.verification?.state || row?.verification_state) === "needs_review") return false;
+  if (filters.verification === "install_checked" && (item.verification?.state || row?.verification_state) !== "install_checked" && !item.installVerified) return false;
+  if (filters.risk && (item.riskLevel || row?.risk_level || "unaudited") !== filters.risk) return false;
+  if (filters.tier && item.matchTier && item.matchTier !== filters.tier) return false;
   if (filters.minStars && (item.stars || row?.stars || 0) < Number(filters.minStars)) return false;
   if (filters.minScore && (item.scores?.total || 0) < Number(filters.minScore)) return false;
   if (filters.safeDeps === true || filters.safeDeps === "1") {
@@ -1148,7 +1356,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
     candidateLimit = 48, filters = null, poolLimit = null, backfill = true,
   } = options;
   const index = prebuiltIndex || new LocalHybridIndex(rows.map((r) => buildSkillProfile(r)));
-  const { intent, scored } = index.query(queryText);
+  const { intent, scored } = index.query(queryText, { semanticById: options.semanticById || null });
   const byId = new Map(rows.map((r) => [r.id, r]));
 
   const buildPool = (relFloor, rel100Floor) => {
@@ -1168,6 +1376,13 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
       }
       item.matchedTerms = [...new Set([...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c), ...fmtLabels])].slice(0, 5);
       item.unmetConstraints = s.unmetConstraints || [];
+      if (s.semanticBoosted) {
+        item.semanticMatch = true;
+        if (item.matchStrength === "weak" && s.rel100 >= 50) item.matchStrength = "medium";
+      }
+      item.matchStrength = matchStrengthTier(s.rel100);
+      if (item.semanticMatch && s.rel100 >= 50) item.matchStrength = "medium";
+      item.matchTier = classifyTierInline(item);
       const bodyHits = findBodyMatches(s.p, queryText, { max: 1 });
       if (bodyHits.length) item.bodyMatch = { ...bodyHits[0], excerpt: redactPersonalInfo(bodyHits[0].excerpt) };
       out.push(item);
@@ -1182,7 +1397,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
   if (backfill && strongPool.length < targetPool) {
     weakExtra = buildPool(Math.min(minRel, 0.085), Math.min(minRel100, 8))
       .map((x) => ({ ...x, matchStrength: "weak" }))
-      .filter((x) => !strongIds.has(x.id));
+      .filter((x) => !strongIds.has(x.id) && ((x.matchedTerms || []).length > 0 || options.semanticIds?.has?.(x.id)));
   }
   const weakSorted = rankByRelevanceBands(weakExtra);
   // Evaluation and candidate lists keep a bounded set of weak backfill items for
@@ -1211,6 +1426,9 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
       category: null,
       must: Object.keys(intent.formatHits).map((k) => FILE_FORMATS[k]?.label || k),
       exclude: intent.excludeTerms,
+      direction: intent.direction || { src: null, dst: null },
+      formatKeys: Object.keys(intent.formatHits),
+      structure: intent,
     },
   };
 }

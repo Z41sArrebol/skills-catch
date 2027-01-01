@@ -1,0 +1,34 @@
+skills.example.com {
+    encode zstd gzip
+
+    # Admin endpoints: restrict by trusted client IP at edge if possible.
+    @admin path /api/admin/* /api/crawl /api/crawl/*
+    handle @admin {
+        # Uncomment to enforce IP allowlist at Caddy layer:
+        # @allowed remote_ip 203.0.113.10
+        # handle @allowed {
+        #     reverse_proxy 127.0.0.1:5190
+        # }
+        # respond "Forbidden" 403
+        reverse_proxy 127.0.0.1:5190 {
+            transport http {
+                dial_timeout 5s
+                read_timeout 45s
+                write_timeout 45s
+            }
+        }
+    }
+
+    reverse_proxy 127.0.0.1:5190 {
+        transport http {
+            dial_timeout 5s
+            read_timeout 45s
+            write_timeout 45s
+            keepalive 30s
+        }
+    }
+
+    request_body {
+        max_size 32KB
+    }
+}

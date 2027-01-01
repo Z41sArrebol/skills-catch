@@ -184,14 +184,18 @@ export function publishRunStaging(runId, { mentionProvenanceFilter = true, recon
 
     const stagedPosts = db.prepare("SELECT * FROM posts_stage WHERE run_id = ?").all(runId);
     const insPost = db.prepare(`
-      INSERT INTO posts (id, platform, title, url, author, content, score, created_at, fetched_at, processed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title, author = excluded.author, content = excluded.content,
-        score = excluded.score, fetched_at = excluded.fetched_at
+        score = excluded.score, fetched_at = excluded.fetched_at,
+        created_at = COALESCE(excluded.created_at, posts.created_at),
+        stars = COALESCE(excluded.stars, posts.stars),
+        likes = COALESCE(excluded.likes, posts.likes),
+        comments = COALESCE(excluded.comments, posts.comments)
     `);
     for (const p of stagedPosts) {
-      insPost.run(p.id, p.platform, p.title, p.url, p.author, p.content, p.score, p.created_at, p.fetched_at);
+      insPost.run(p.id, p.platform, p.title, p.url, p.author, p.content, p.score, p.stars ?? null, p.likes ?? null, p.comments ?? null, p.created_at, p.fetched_at);
     }
 
     const rcRows = db.prepare("SELECT * FROM repo_cache_stage WHERE run_id = ?").all(runId);

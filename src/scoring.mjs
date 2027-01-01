@@ -272,12 +272,19 @@ export function computeTrustScore(stars, repoPath = "") {
 export function computeSocialScore({
   socialAuthors = 0, socialPlatforms = 0, specificMentions = 0, weightedEngagement = 0, recencyWeight = 0, votesUp = 0,
 } = {}) {
-  const authorsPart = Math.min(100, Math.log2(socialAuthors + 1) * 28 + socialPlatforms * 4);
-  const specPart = Math.min(100, Math.log2(specificMentions + 1) * 48);
+  const authorsPart = Math.min(100, Math.log2(Math.max(0, socialAuthors) + 1) * 32);
+  const platsPart = Math.min(100, Math.max(0, socialPlatforms) * 34);
+  const specPart = Math.min(100, Math.log2(Math.max(0, specificMentions) + 1) * 30);
   const engPart = Math.min(100, Math.log10(Math.max(0, weightedEngagement) + 1) * 28);
-  const recencyPart = Math.min(100, Math.log2(Math.max(0, recencyWeight) + 1) * 34);
-  const voteBonus = Math.min(10, votesUp * 2);
-  return Math.round(Math.min(100, authorsPart * 0.32 + specPart * 0.28 + engPart * 0.2 + recencyPart * 0.2 + voteBonus));
+  const recencyPart = Math.min(100, Math.log2(Math.max(0, recencyWeight) + 1) * 26);
+  const voteBonus = Math.min(8, votesUp * 2);
+  const raw = authorsPart * 0.38 + platsPart * 0.18 + specPart * 0.14 + engPart * 0.15 + recencyPart * 0.15 + voteBonus;
+  // A single account on a single platform (or one viral post from one author)
+  // cannot push social score past 45 by itself; cross-author corroboration is required.
+  const concentrationCap = socialAuthors <= 1 && socialPlatforms <= 1
+    ? 45
+    : (socialAuthors <= 2 || socialPlatforms <= 1 ? 65 : 100);
+  return Math.round(Math.min(concentrationCap, 100, raw));
 }
 
 export function computeMaintainScore(pushedAt, now = Date.now()) {
@@ -332,7 +339,7 @@ export function diversifyRepoWindow(items, { windowSize = 24, maxPerRepo = 4 } =
 
 export const DEFAULT_WEIGHTS = { rel: 0.65, trust: 0.14, social: 0.1, maintain: 0.06, quality: 0.05 };
 
-export const SCORING_VERSION = "score-v5-relevance-gate";
+export const SCORING_VERSION = "score-v8-trust-tiered";
 
 export function computeCompositeScore(parts, weights = DEFAULT_WEIGHTS) {
   return Math.round(
@@ -344,13 +351,49 @@ export function computeCompositeScore(parts, weights = DEFAULT_WEIGHTS) {
   );
 }
 
+// Additive cold-start calibration layered on top of computeCompositeScore.
+// Pure function of row fields so online DB search, offline snapshots and SkillBench agree.
+export function computeColdStartAdjustment(row = {}, now = Date.now()) {
+  let adj = 0;
+  const state = row.verification_state || row.verification?.state || "";
+  if ((row.install_verified_at && row.install_last_status !== "failed") || state === "install_verified") adj += 5;
+  else if (state === "install_checked") adj += 1.5;
+  else if (state === "stale") adj -= 6;
+  else if (state === "needs_review") adj -= 12;
+  else if (state === "deleted") adj -= 20;
+  else adj -= 1.5;
+
+  const risk = row.risk_level || row.riskLevel || "";
+  if (risk === "high") adj -= 14;
+  else if (risk === "caution") adj -= 3;
+  else if (risk === "unaudited") adj -= 2;
+  else if (risk === "low") adj += 1;
+
+  const lv = Date.parse(row.last_verified_at || "");
+  if (Number.isFinite(lv) && now - lv <= 21 * 86400000) adj += 0.8;
+  if (row.io_example_json || row.has_io_example) adj += 0.6;
+  if (row.repo_archived) adj -= 2;
+  return Math.round(Math.max(-34, Math.min(6, adj)) * 10) / 10;
+}
+
+export function trustRankTier(item = {}) {
+  const risk = item.riskLevel || item.risk_level || "";
+  const state = item.verification?.state || item.verification_state || "";
+  if (risk === "high" || state === "needs_review" || state === "deleted") return 1;
+  return 0;
+}
+
 export function sortScoredSkills(items, sort = "composite") {
   const arr = [...items];
-  if (sort === "semantic") return arr.sort((a, b) => b.scores.relevance - a.scores.relevance || b.scores.total - a.scores.total);
-  if (sort === "stars") return arr.sort((a, b) => (b.stars || 0) - (a.stars || 0) || b.scores.total - a.scores.total);
-  if (sort === "social" || sort === "mentions") return arr.sort((a, b) => (b.mentionsCount || 0) - (a.mentionsCount || 0) || b.scores.social - a.scores.social || (b.stars || 0) - (a.stars || 0));
-  if (sort === "recent") return arr.sort((a, b) => String(b.pushedAt || "").localeCompare(String(a.pushedAt || "")));
-  return arr.sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance || (b.stars || 0) - (a.stars || 0));
+  const byTrustTier = (a, b) => trustRankTier(a) - trustRankTier(b);
+  if (sort === "semantic") return arr.sort((a, b) => byTrustTier(a, b) || b.scores.relevance - a.scores.relevance || b.scores.total - a.scores.total);
+  if (sort === "stars") return arr.sort((a, b) => byTrustTier(a, b) || (b.stars || 0) - (a.stars || 0) || b.scores.total - a.scores.total);
+  if (sort === "social" || sort === "mentions") return arr.sort((a, b) => byTrustTier(a, b) || (b.mentionsCount || 0) - (a.mentionsCount || 0) || b.scores.social - a.scores.social || (b.stars || 0) - (a.stars || 0));
+  if (sort === "recent") return arr.sort((a, b) => byTrustTier(a, b) || String(b.pushedAt || b.pushed_at || "").localeCompare(String(a.pushedAt || a.pushed_at || "")));
+  return arr.sort((a, b) => {
+    if (byTrustTier(a, b) !== 0) return byTrustTier(a, b);
+    return b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance || (b.stars || 0) - (a.stars || 0);
+  });
 }
 
 export function diversifyByRepo(items, { topN = 12, maxPerRepo = 2 } = {}) {
@@ -366,4 +409,16 @@ export function diversifyByRepo(items, { topN = 12, maxPerRepo = 2 } = {}) {
     picked.push(item);
   }
   return [...picked, ...deferred];
+}
+
+export function classifyMatchTier(item = {}) {
+  const rel = item.scores?.relevance ?? item._rel100 ?? 0;
+  const unmet = item.unmetConstraints || [];
+  const vState = item.verification?.state || item.verification_state || "";
+  const rLevel = item.riskLevel || item.risk_level || "";
+  const hardFail = vState === "needs_review" || vState === "deleted" || rLevel === "high";
+  const semOk = !!(item.semanticMatch || item.fromHistory);
+  if (!hardFail && unmet.length === 0 && (rel >= 66 || (semOk && rel >= 50))) return { key: "direct", label: "直接解决当前任务" };
+  if (!hardFail && (rel >= 42 || (unmet.length <= 1 && rel >= 34))) return { key: "partial", label: unmet.length ? "部分满足，需要改配置" : "部分满足，需补充参数" };
+  return { key: "reference", label: "相关参考" };
 }

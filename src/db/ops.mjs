@@ -1,7 +1,7 @@
 import { db, inTransaction } from "./connection.mjs";
 import { isPidAlive } from "./schema.mjs";
 import { computeSourceHealthRow, clearRunStaging, STAGING_TABLES } from "./staging.mjs";
-import { bumpDataEpoch, bumpIndexEpoch, upsertPost } from "./skills.mjs";
+import { bumpDataEpoch, bumpIndexEpoch, upsertPost, refreshSkillVerificationState, invalidateSkillCaches } from "./skills.mjs";
 import { reconcilePipelineTasks } from "./tasks.mjs";
 
 export function reconcileRuns() {
@@ -47,9 +47,12 @@ export function getSourceHealth() {
 
 export function markSkillAvailability(repo, availability) {
   const now = new Date().toISOString();
-  db.prepare("UPDATE skills SET availability = ?, last_verified_at = ? WHERE repo = ?")
-    .run(availability, now, String(repo).toLowerCase());
+  db.prepare("UPDATE skills SET availability = ?, last_verified_at = ?, repo_verified_at = CASE WHEN ? != 'repo_missing' THEN ? ELSE repo_verified_at END WHERE repo = ?")
+    .run(availability, now, availability, now, String(repo).toLowerCase());
+  for (const r of db.prepare("SELECT id FROM skills WHERE repo = ?").all(String(repo).toLowerCase())) refreshSkillVerificationState(r.id);
   bumpDataEpoch();
+  bumpIndexEpoch();
+  invalidateSkillCaches();
 }
 
 export function markSkillsMissingPaths(repo, presentPaths) {
@@ -57,16 +60,50 @@ export function markSkillsMissingPaths(repo, presentPaths) {
   const present = new Set(presentPaths);
   const now = new Date().toISOString();
   const rows = db.prepare("SELECT id, path FROM skills WHERE repo = ?").all(repoLow);
-  const upd = db.prepare("UPDATE skills SET availability = ?, last_verified_at = ? WHERE id = ?");
+  const upd = db.prepare("UPDATE skills SET availability = ?, last_verified_at = ?, repo_verified_at = ? WHERE id = ?");
   for (const r of rows) {
-    upd.run(present.has(r.path) ? "active" : "missing_path", now, r.id);
+    upd.run(present.has(r.path) ? "active" : "missing_path", now, now, r.id);
+    refreshSkillVerificationState(r.id);
   }
   bumpDataEpoch();
+  bumpIndexEpoch();
+  invalidateSkillCaches();
+}
+
+const KNOWN_SOURCE_KEYS = ["x", "reddit", "github", "hackernews", "devto", "v2ex", "juejin"];
+
+// source_health was introduced in schema v2 while the last completed crawl batch ran
+// before that migration. Backfill missing platform rows from completed runs + posts
+// without inventing failure counters or error strings. Idempotent.
+export function backfillSourceHealthFromHistory() {
+  const existing = new Set(db.prepare("SELECT source FROM source_health").all().map((r) => r.source));
+  const missing = KNOWN_SOURCE_KEYS.filter((s) => !existing.has(s));
+  if (!missing.length) return { backfilled: 0 };
+  const okRuns = db.prepare("SELECT id, started_at, finished_at, stats FROM runs WHERE status = 'ok' ORDER BY id DESC LIMIT 50").all();
+  const runs = okRuns.map((r) => ({ ...r, sources: JSON.parse(r.stats || "{}").sources || {} }));
+  const postAgg = new Map(db.prepare("SELECT platform, COUNT(*) AS c, MAX(fetched_at) AS m FROM posts GROUP BY platform").all().map((r) => [r.platform, r]));
+  const ins = db.prepare(`
+    INSERT INTO source_health (source, last_attempt_at, last_success_at, last_count, fail_count, consecutive_failures, next_retry_at, last_error, last_duration_ms)
+    VALUES (?, ?, ?, ?, 0, 0, NULL, '', 0)
+    ON CONFLICT(source) DO NOTHING
+  `);
+  let backfilled = 0;
+  inTransaction(() => {
+    for (const src of missing) {
+      const run = runs.find((r) => Number.isFinite(r.sources[src])) || runs[0];
+      const agg = postAgg.get(src) || {};
+      const lastAttempt = run ? (run.finished_at || run.started_at) : (agg.m || null);
+      const lastCount = run && Number.isFinite(run.sources[src]) ? run.sources[src] : (agg.c || 0);
+      if (ins.run(src, lastAttempt, lastAttempt, lastCount).changes) backfilled++;
+    }
+  });
+  return { backfilled };
 }
 
 export function pruneOldData() {
   const now = Date.now();
   const isoDaysAgo = (days) => new Date(now - days * 86400_000).toISOString();
+  const postRetentionDays = Math.max(30, Number(process.env.POST_RETENTION_DAYS || 90));
   const out = inTransaction(() => {
     const searchDeleted = db.prepare("DELETE FROM search_cache WHERE expires_at < ?").run(now).changes;
     const attemptsDeleted = db.prepare("DELETE FROM llm_receipt_attempts WHERE started_at < ? OR receipt_key NOT IN (SELECT receipt_key FROM llm_receipts)").run(now - 30 * 86400_000).changes;
@@ -76,13 +113,20 @@ export function pruneOldData() {
     db.prepare("DELETE FROM rate_limit_buckets WHERE updated_at < ?").run(now - 2 * 3600_000);
     db.prepare("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)");
     // Never delete posts referenced by unfinished persisted tasks.
+    db.prepare("UPDATE posts SET content = substr(content, 1, 1200) WHERE length(content) > 1200 AND fetched_at < ?")
+      .run(isoDaysAgo(postRetentionDays));
     const postsDeleted = db.prepare(`
       DELETE FROM posts WHERE processed = 1
         AND fetched_at < ?
         AND NOT EXISTS (SELECT 1 FROM mentions m WHERE m.post_id = posts.id)
         AND NOT EXISTS (SELECT 1 FROM pipeline_task_posts tp JOIN pipeline_tasks t ON t.kind = tp.kind AND t.target_key = tp.target_key WHERE tp.post_id = posts.id AND t.status IN ('pending', 'failed'))
-    `).run(isoDaysAgo(45));
-    db.prepare("DELETE FROM vote_records WHERE created_at < ?").run(isoDaysAgo(180));
+    `).run(isoDaysAgo(postRetentionDays));
+    db.prepare("DELETE FROM vote_records WHERE created_at < ?").run(isoDaysAgo(62));
+    db.prepare("DELETE FROM skill_events WHERE created_at < ?").run(now - 90 * 86400_000);
+    db.prepare("DELETE FROM skill_reports WHERE status IN ('resolved', 'dismissed') AND updated_at < ?").run(isoDaysAgo(180));
+    db.prepare("DELETE FROM event_dedup WHERE created_at < ?").run(now - 3 * 86400_000);
+    db.prepare("DELETE FROM admin_audit WHERE created_at < ?").run(isoDaysAgo(180));
+    db.prepare("DELETE FROM verify_runs WHERE started_at < ?").run(isoDaysAgo(90));
     for (const table of STAGING_TABLES) {
       db.prepare(`DELETE FROM ${table} WHERE run_id NOT IN (SELECT id FROM runs WHERE status = 'running')`).run();
     }
@@ -90,6 +134,7 @@ export function pruneOldData() {
   });
   db.prepare("PRAGMA optimize").run();
   db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+  if (process.env.ALLOW_INLINE_VACUUM !== "1") return out;
   const lastVacuum = Number(db.prepare("SELECT value FROM meta_kv WHERE key = 'last_vacuum_at'").get()?.value || 0);
   if (now - lastVacuum > 7 * 86400_000) {
     try {

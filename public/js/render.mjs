@@ -1,81 +1,107 @@
-import { esc, safeUrl, icon, fmtNum, fmtDate, PLATFORM_META } from "./common.mjs";
-import { renderCoverArt } from "./cover.mjs";
+import { esc, icon, fmtNum } from "./common.mjs";
 
 export function scorePillHtml(skill, isSearch, sort = "hot") {
+  if (skill.bridgeKind || skill.matchTier === "bridge") return "";
   if (isSearch && skill.scores) {
     const sc = skill.scores;
     if (sort === "semantic") {
-      const tip = "相关度 " + sc.relevance + "（综合分 " + sc.total + " = 语义×65% + 信誉×14% + 社区推荐×10% + 活跃×6% + 质量×5%）";
-      return `<span class="score-pill ${sc.relevance >= 60 ? "high" : (sc.relevance >= 40 ? "mid" : "")}" title="${esc(tip)}">相关 <b>${sc.relevance}</b></span>`;
+      const tip = `语义相关度 ${sc.relevance}（当前按此项排序）；综合匹配分 ${sc.total}`;
+      return `<span class="score-inline" title="${esc(tip)}">语义相关度 ${sc.relevance}</span>`;
     }
-    const tier = sc.total >= 78 ? "high" : sc.total >= 64 ? "mid" : "";
-    const tip = "综合分 " + sc.total + " = 语义 " + sc.relevance + "×65% + 信誉 " + sc.trust + "×14% + 社区推荐 " + sc.social + "×10% + 活跃 " + sc.maintain + "×6% + 质量 " + sc.quality + "×5%";
-    return `<span class="score-pill ${tier}" title="${esc(tip)}">综合 <b>${sc.total}</b></span>`;
-  }
-  if (!isSearch && typeof skill.baseScore === "number") {
-    const tier = skill.baseScore >= 72 ? "high" : skill.baseScore >= 52 ? "mid" : "";
-    const q = skill.qualityScores || {};
-    const tip = `信誉 ${q.trust}×25% + 社区推荐 ${q.social}×35% + 活跃 ${q.maintain}×20% + 质量 ${q.quality}×20%`;
-    return `<span class="score-pill ${tier}" title="${esc(tip)}">评分 <b>${skill.baseScore}</b></span>`;
+    const tip = `综合匹配分 ${sc.total}（相关度 ${sc.relevance}）：语义 65% + 信誉 14% + 社区推荐 10% + 活跃 6% + 质量 5%`;
+    return `<span class="score-inline ${sc.total >= 75 ? "is-strong" : ""}" title="${esc(tip)}">综合匹配分 ${sc.total}</span>`;
   }
   return "";
 }
 
+export function skillTrustBadges(skill, isSearch, compact = true) {
+  const badges = [];
+  if (isSearch && skill.matchTier) {
+    const tierMap = {
+      direct: ["直接解决", "trust-direct"],
+      partial: ["部分满足", "trust-partial"],
+      reference: ["相关参考", "trust-ref"],
+      bridge: ["衔接推荐", "trust-ref"],
+    };
+    const t = tierMap[skill.matchTier];
+    if (t) badges.push(`<span class="trust-tag ${t[1]}" title="任务相关度分层">${t[0]}</span>`);
+  }
+  if (compact) {
+    const risk = skill.riskLevel || skill.risk?.level || "";
+    const state = skill.verification?.state || skill.verificationState || "";
+    if (risk === "high") badges.push(`<span class="trust-tag trust-bad">高风险</span>`);
+    else if (state === "needs_review") badges.push(`<span class="trust-tag trust-warn">待复核</span>`);
+    else if (skill.installVerified || state === "install_verified") badges.push(`<span class="trust-tag trust-ok" title="复制文件安装流程已验证">已实测</span>`);
+    return badges.join("");
+  }
+  const state = skill.verification?.state || skill.verificationState || "";
+  if (skill.installVerified || state === "install_verified") badges.push(`<span class="tb-badge tb-ok" title="文件复制流程已在隔离子进程验证通过，不代表代码安全审计">${icon("check-circle", 11)} 复制实测</span>`);
+  else if (state === "install_checked") badges.push(`<span class="tb-badge tb-info" title="安装命令已通过静态检查（未执行真实安装）">静态已检</span>`);
+  else if (state === "needs_review") badges.push(`<span class="tb-badge tb-bad">待复核</span>`);
+  else if (state === "stale") badges.push(`<span class="tb-badge tb-warn">待复验</span>`);
+
+  const risk = skill.riskLevel || skill.risk?.level || "";
+  if (risk === "high") badges.push(`<span class="tb-badge tb-bad" title="静态扫描或第三方审计检出高危风险">${icon("shield", 11)} 高风险</span>`);
+  else if (risk === "caution" && badges.length < 3) badges.push(`<span class="tb-badge tb-warn" title="检出需注意的命令、外链或未审计脚本">需注意</span>`);
+  return badges.length ? badges.slice(0, 3).join("") : "";
+}
+
 export function skillCardHtml(skill, idx, isSearch, ctx) {
-  const { catByKey, upvoted, saved } = ctx;
+  const { catByKey, saved } = ctx;
   const cat = catByKey(skill.category);
-  const plats = (skill.platforms || []).slice(0, 3).map((p) => `<span title="${esc(PLATFORM_META[p]?.label || p)}">${esc(PLATFORM_META[p]?.mark || p.slice(0, 2).toUpperCase())}</span>`).join("");
-  const tags = (skill.tags || []).slice(0, 3).map((t) => esc(String(t).toUpperCase())).join(" · ");
-  const caps = skill.capabilities || {};
-  const capItems = caps.items || {};
-  const capChips = [];
-  if (caps.offlineSafe && caps.offlineBasis === "checked") capChips.push(`<span class="dep-chip ok-cap">免联网</span>`);
-  else if (caps.offlineSafe) capChips.push(`<span class="dep-chip">未见联网标签</span>`);
-  else capChips.push(`<span class="dep-chip risk">需联网</span>`);
-  if (capItems.shell?.present) capChips.push(`<span class="dep-chip">${capItems.shell.status === "checked" ? "Shell" : "脚本(推断)"}</span>`);
-  if (capItems.credentials?.present) capChips.push(`<span class="dep-chip risk">凭据</span>`);
-  if (skill.availability && skill.availability !== "active") capChips.push(`<span class="dep-chip risk">路径待核</span>`);
-  const deps = capChips.length ? capChips.join("") : (skill.deps || []).slice(0, 2).map((d) => `<span class="dep-chip">${esc(d)}</span>`).join("");
   const isWeak = isSearch && skill.matchStrength === "weak";
-  const matchedHtml = isSearch && skill.matchedTerms && skill.matchedTerms.length
-    ? `<div class="matched-row">${skill.matchedTerms.slice(0, 4).map((m) => `<span class="mt-tag">${esc(m)}</span>`).join("")}${(skill.unmetConstraints || []).length ? `<span class="mt-unmet">未满足：${esc(skill.unmetConstraints.join("、"))}</span>` : ""}</div>`
-    : "";
+  const summaryText = String(skill.summary || "").replace(/\s*->\s*/g, "，").replace(/\s+/g, " ").trim();
   const bodyMatchHtml = isSearch && skill.bodyMatch?.excerpt
-    ? `<div class="body-match" title="${esc(skill.bodyMatch.excerpt)}"><span class="bm-sec">正文·${esc(skill.bodyMatch.sectionLabel || "证据")}</span><span class="bm-txt">${esc(skill.bodyMatch.excerpt)}</span></div>`
+    ? `<span class="ev-txt" title="${esc(skill.bodyMatch.excerpt)}">正文：${esc(skill.bodyMatch.excerpt)}</span>`
     : "";
-  const reason = isSearch && skill.reason && !skill.matchedTerms?.length && !bodyMatchHtml ? `<div class="card-reason ${isWeak ? "weak" : ""}">${esc(skill.reason)}</div>` : "";
-  const upActive = upvoted.has(skill.id) ? "active" : "";
+  const matchedHtml = !bodyMatchHtml && isSearch && skill.matchedTerms && skill.matchedTerms.length
+    ? `<span class="ev-txt" title="${esc(skill.matchedTerms.slice(0, 4).join("、"))}">命中：${skill.matchedTerms.slice(0, 3).map((m) => esc(m)).join(" · ")}${(skill.unmetConstraints || []).length ? ` <span class="ev-unmet">未满足 ${esc(skill.unmetConstraints.slice(0, 2).join("、"))}</span>` : ""}</span>`
+    : "";
+  const originHtml = isSearch && skill.fromHistory
+    ? `<span class="ev-txt ev-hist" title="${esc(skill.historySourceQuery ? `相似需求「${skill.historySourceQuery}」中验证有效` : "在历史相似需求中反复被验证有效")}">经验复用${skill.historySourceQuery ? ` · ${esc(skill.historySourceQuery.slice(0, 14))}` : ""}</span>`
+    : (isSearch && skill.semanticMatch && !bodyMatchHtml && !matchedHtml
+      ? `<span class="ev-txt ev-sem" title="通过本地语义向量模型匹配，含义与需求相近">语义相近</span>`
+      : "");
   const svActive = saved.has(skill.id) ? "active" : "";
+  const detailUrl = `/skill/${encodeURIComponent(skill.id)}`;
+  const skillUrl = `${location.origin}${detailUrl}`;
+  const badgesHtml = skillTrustBadges(skill, isSearch, true);
+  const evidenceText = bodyMatchHtml || matchedHtml;
+  const clientList = Array.isArray(skill.clients) ? skill.clients.filter(Boolean) : [];
+  const clientsText = clientList.length
+    ? `适用 ${clientList.slice(0, 2).map((c) => esc(c)).join(" / ")}${clientList.length > 2 ? ` 等 ${clientList.length} 端` : ""}`
+    : "CLI 一键安装";
+  const showInlineBadges = !isSearch && badgesHtml;
+  const evidenceParts = [badgesHtml, evidenceText, originHtml].filter(Boolean);
+  const subLine = isSearch
+    ? `<div class="card-evidence" aria-hidden="${evidenceParts.length ? "false" : "true"}">${evidenceParts.join(`<span class="ev-sep">·</span>`)}</div>`
+    : "";
+  const copyLabel = skill.installCmd
+    ? `复制安装命令：${skill.installCmd}`
+    : `暂未提取到安装命令，可复制 Skill 链接：${skillUrl}`;
 
   return `<article class="skill-card ${isWeak ? "weak-match" : ""}" data-id="${esc(skill.id)}">
-    <div class="card-cover" data-open="${esc(skill.id)}" tabindex="0" role="button" aria-label="查看 ${esc(skill.name)} 详情">
-      ${renderCoverArt(skill, cat)}
-      <div class="cover-num"><i style="background:${cat.color}"></i>#${String(idx + 1).padStart(2, "0")}</div>
-      <div class="cover-src">${plats}</div>
-      <div class="cover-quick"><button class="cq-btn" data-copy="${esc(skill.installCmd)}" title="复制安装命令">${icon("copy", 13)} 复制命令</button></div>
-    </div>
-    <div class="card-body">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px">
-        <div class="card-tags" style="margin-bottom:0">${tags || esc(cat.en.toUpperCase())}</div>
+    <div class="card-main">
+      <div class="card-head-line">
+        <h3 class="card-title"><a href="${esc(detailUrl)}" data-open="${esc(skill.id)}" title="${esc(skill.name)}">${esc(skill.name)}</a></h3>
         ${scorePillHtml(skill, isSearch, ctx.sort)}
       </div>
-      <h3 class="card-title" data-open="${esc(skill.id)}" tabindex="0" role="button" title="${esc(skill.name)}">${esc(skill.name)}</h3>
-      <div class="card-repo-line" title="${esc(skill.repo + " / " + skill.path)}">${esc(skill.repo)}</div>
-      <p class="card-summary">${esc(skill.summary)}</p>
-      ${bodyMatchHtml}
-      ${matchedHtml}
-      ${reason}
-      <div class="card-deps">${deps}</div>
+      <a class="card-click-area" href="${esc(detailUrl)}" data-open="${esc(skill.id)}" aria-label="查看 ${esc(skill.name)} 详情">
+        <span class="card-repo-line" title="${esc(skill.repo + " / " + skill.path)}"><span class="repo-name">${esc(skill.repo)}</span>${showInlineBadges ? `<span class="repo-badges">${badgesHtml}</span>` : ""}</span>
+        <span class="card-summary">${esc(summaryText)}</span>
+        <span class="card-compat" title="${esc(clientList.join("、") || "CLI 一键安装")}">${icon("check", 11)} ${clientsText}</span>
+      </a>
     </div>
+    ${subLine}
     <div class="card-foot">
       <div class="foot-left">
-        <span title="${esc(cat.label)}"><span class="cat-dot" style="background:${cat.color}"></span>${esc(cat.label)}</span>
+        <span class="foot-cat">${esc(cat.label)}</span>
         <span class="foot-meta" title="GitHub Stars">${icon("star", 12)} ${fmtNum(skill.stars)}</span>
       </div>
       <div class="foot-actions">
-        <button class="mini-act ${upActive}" data-up="${esc(skill.id)}" title="有用">${icon("thumbs-up", 14)}</button>
-        <button class="mini-act ${svActive}" data-save="${esc(skill.id)}" title="收藏">${icon("bookmark", 14)}</button>
-        <button class="detail-pill" data-open="${esc(skill.id)}">详情 ${icon("arrow-right", 12)}</button>
+        <button type="button" class="card-link-btn" data-copy="${esc(skillUrl)}" data-copy-label="Skill 链接" title="复制本站详情页链接" aria-label="复制 ${esc(skill.name)} 的 Skill 链接">${icon("link", 12)}<span>链接</span></button>
+        <button type="button" class="card-copy-btn" data-copy="${esc(skill.installCmd || "")}" data-copy-label="安装命令" ${!skill.installCmd ? "disabled" : ""} title="${esc(copyLabel)}" aria-label="${esc(copyLabel)}">${icon("terminal", 12)}<span>安装命令</span></button>
+        <button type="button" class="mini-act ${svActive}" data-save="${esc(skill.id)}" title="收藏" aria-label="收藏 ${esc(skill.name)}" aria-pressed="${svActive ? "true" : "false"}">${icon("bookmark", 14)}</button>
       </div>
     </div>
   </article>`;

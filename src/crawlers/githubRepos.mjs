@@ -33,6 +33,7 @@ export async function crawlGithubRepos(signal, onLog = () => {}) {
           author: r.owner?.login || "",
           content: `GitHub repo: ${r.html_url}\nTopics: ${(r.topics || []).join(", ")}\n${r.description || ""}`,
           score: r.stargazers_count || 0,
+          stars: r.stargazers_count || 0,
           created_at: r.created_at || null,
         });
       }

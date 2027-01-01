@@ -8,12 +8,61 @@ export function consumeLlmBudget(lane, maxCalls) {
   return info.changes > 0;
 }
 
+// Atomically check lane, global shared HTTP-attempt budget and estimated token budget,
+// then reserve all three in one transaction so search and crawl cannot overspend
+// independently of each other. Returns a reservation object for settlement/refund.
+export function reserveLlmBudget({ lane, maxCalls, globalMaxHttp, estimatedTokens = 0, globalMaxTokens }) {
+  const day = new Date().toISOString().slice(0, 10);
+  return inTransaction(() => {
+    const readLane = (k) => db.prepare("SELECT COALESCE(calls, 0) AS c, COALESCE(tokens, 0) AS t FROM llm_usage WHERE day = ?").get(`${day}:${k}`) || { c: 0, t: 0 };
+    const laneRow = readLane(lane);
+    if (laneRow.c >= maxCalls) return { ok: false, reason: "lane_http", snapshot: { laneUsed: laneRow.c, laneLimit: maxCalls } };
+    const globalRow = readLane("global");
+    if (globalRow.c >= globalMaxHttp) return { ok: false, reason: "global_http", snapshot: { globalUsed: globalRow.c, globalLimit: globalMaxHttp } };
+    const tokensAfter = globalRow.t + Math.max(0, estimatedTokens);
+    if (estimatedTokens > 0 && globalMaxTokens > 0 && tokensAfter > globalMaxTokens) {
+      return { ok: false, reason: "global_tokens", snapshot: { tokenUsed: globalRow.t, tokenLimit: globalMaxTokens } };
+    }
+    const bump = db.prepare(`
+      INSERT INTO llm_usage (day, calls, tokens) VALUES (?, 1, ?)
+      ON CONFLICT(day) DO UPDATE SET calls = calls + 1, tokens = tokens + excluded.tokens
+    `);
+    bump.run(`${day}:${lane}`, Math.max(0, estimatedTokens));
+    bump.run(`${day}:global`, Math.max(0, estimatedTokens));
+    return { ok: true, estimatedTokens: Math.max(0, estimatedTokens), day, lane };
+  });
+}
+
+export function settleLlmTokenReservation(reservation, actualTotalTokens) {
+  if (!reservation?.ok || !Number.isFinite(actualTotalTokens) || actualTotalTokens <= 0) return;
+  // Settle reserved estimate up or down against provider-reported usage.
+  const delta = Math.round(actualTotalTokens) - (reservation.estimatedTokens || 0);
+  if (!delta) return;
+  const day = reservation.day || new Date().toISOString().slice(0, 10);
+  db.prepare("UPDATE llm_usage SET tokens = MAX(0, tokens + ?) WHERE day = ?").run(delta, `${day}:global`);
+  if (reservation.lane) {
+    db.prepare("UPDATE llm_usage SET tokens = MAX(0, tokens + ?) WHERE day = ?").run(delta, `${day}:${reservation.lane}`);
+  }
+}
+
 export function consumeDailyQuota(scope, identity, maxCalls) {
   const day = new Date().toISOString().slice(0, 10);
   const key = `${day}:${scope}:${identity}`;
   db.prepare("INSERT INTO daily_counters (day_key, count) VALUES (?, 0) ON CONFLICT(day_key) DO NOTHING").run(key);
   const info = db.prepare("UPDATE daily_counters SET count = count + 1 WHERE day_key = ? AND count < ?").run(key, maxCalls);
   return info.changes > 0;
+}
+
+export function refundLlmHttpReservation(lane) {
+  const day = new Date().toISOString().slice(0, 10);
+  db.prepare("UPDATE llm_usage SET calls = MAX(0, calls - 1) WHERE day = ?").run(`${day}:global`);
+  if (lane) db.prepare("UPDATE llm_usage SET calls = MAX(0, calls - 1) WHERE day = ?").run(`${day}:${lane}`);
+}
+
+export function releaseDailyQuota(scope, identity) {
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `${day}:${scope}:${identity}`;
+  db.prepare("UPDATE daily_counters SET count = MAX(0, count - 1) WHERE day_key = ?").run(key);
 }
 
 export function consumeRateLimitBucket(key, capacity, refillPerSec, now = Date.now()) {
@@ -32,6 +81,20 @@ export function consumeRateLimitBucket(key, capacity, refillPerSec, now = Date.n
       return { ok: false, retryAfter: Math.max(1, Math.ceil((1 - tokens) / refillPerSec)) };
     }
     tokens -= 1;
+    db.prepare(`
+      INSERT INTO rate_limit_buckets (key, tokens, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at
+    `).run(key, tokens, now);
+    return { ok: true, remaining: Math.floor(tokens) };
+  });
+}
+
+export function applyRateLimitBucketDelta(key, count, capacity, refillPerSec, now = Date.now()) {
+  if (count <= 0) return null;
+  return inTransaction(() => {
+    const row = db.prepare("SELECT tokens, updated_at FROM rate_limit_buckets WHERE key = ?").get(key);
+    let tokens = row ? Math.min(capacity, row.tokens + ((now - row.updated_at) / 1000) * refillPerSec) : capacity;
+    tokens = Math.max(0, tokens - count);
     db.prepare(`
       INSERT INTO rate_limit_buckets (key, tokens, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at

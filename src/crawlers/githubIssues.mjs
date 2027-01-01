@@ -33,6 +33,8 @@ export async function crawlGithubIssues(signal, onLog = () => {}) {
             author: item.user?.login || "",
             content: `${item.title || ""}\n\n${(item.body || "").slice(0, 6000)}`,
             score: item.reactions?.total_count || item.comments || 0,
+            likes: item.reactions?.total_count || 0,
+            comments: item.comments || 0,
             created_at: item.created_at || null,
           });
         }

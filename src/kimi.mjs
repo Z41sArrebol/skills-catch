@@ -1,5 +1,5 @@
 import { config, httpRequest, sleep } from "./env.mjs";
-import { consumeLlmBudget, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
+import { reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, peekReceipt, reserveReceipt, settleReceiptDispatch, rejectReceiptOutput } from "./db.mjs";
 import crypto from "node:crypto";
 
 export class LlmError extends Error {
@@ -21,6 +21,11 @@ const circuits = {
   crawl: { openUntil: 0, reason: "" },
   search: { openUntil: 0, reason: "" },
 };
+
+export function getLaneCircuitState(laneName = "crawl") {
+  const c = circuits[laneName] || circuits.crawl;
+  return { open: c.openUntil > Date.now(), reason: c.openUntil > Date.now() ? c.reason : "", openUntil: c.openUntil > Date.now() ? c.openUntil : null };
+}
 
 function tripCircuit(lane, reason, durationMs = 5 * 60_000) {
   const c = circuits[lane] || circuits.crawl;
@@ -162,18 +167,39 @@ class UnknownOutcomeError extends LlmError {
   }
 }
 
-async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode }) {
-  // Budget unit is one outbound HTTP request attempt (including retries that fail
-  // with HTTP 5xx/429 or connection errors). Reused receipts never reach here.
-  const budgetLimit = laneName === "search"
+async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName, jsonMode, beforeDispatch }) {
+  if (signal?.aborted) throw makeAbortError();
+  // Budget is enforced on BOTH per-lane HTTP attempts and a shared global HTTP + token pool
+  // so public AI search can never spend the crawler's budget and vice versa.
+  const budgetLane = laneName === "search" ? "search" : "crawl";
+  const budgetLimit = budgetLane === "search"
     ? config.searchLlmDailyBudget
-    : Number(process.env.CRAWL_LLM_DAILY_BUDGET || 20000);
-  if (!consumeLlmBudget(laneName, budgetLimit)) {
+    : config.crawlLlmDailyBudget;
+  const globalHttpLimit = config.llmGlobalDailyHttpBudget;
+  const globalTokenLimit = config.llmGlobalDailyTokenBudget;
+  // Conservative pre-dispatch token estimate: prompt characters (CJK-heavy -> ~1 token per 1.2 chars)
+  // plus maxTokens completion reservation; settled upward against provider usage if reported.
+  const promptChars = String(systemPrompt || "").length + String(userPrompt || "").length;
+  const estimatedTokens = Math.min(160000, Math.ceil(promptChars / 1.5) + Math.min(maxTokens || 4000, 16000));
+  const budgetRes = reserveLlmBudget({
+    lane: budgetLane, maxCalls: budgetLimit, globalMaxHttp: globalHttpLimit,
+    estimatedTokens, globalMaxTokens: globalTokenLimit,
+  });
+  if (!budgetRes.ok) {
     tripCircuit(laneName, "budget_exceeded", 10 * 60_000);
     throw new LlmError("Daily LLM budget exceeded", "BUDGET_EXCEEDED");
   }
+  if (typeof beforeDispatch === "function" && beforeDispatch() === false) {
+    settleLlmTokenReservation(budgetRes, 0);
+    refundLlmHttpReservation(budgetLane);
+    throw new LlmError("Per-user AI daily quota exhausted", "USER_QUOTA_EXCEEDED", { retryable: false });
+  }
 
-  if (signal?.aborted) throw makeAbortError();
+  if (signal?.aborted) {
+    settleLlmTokenReservation(budgetRes, 0);
+    refundLlmHttpReservation(budgetLane);
+    throw makeAbortError();
+  }
   const timeoutController = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => timeoutController.abort(), timeoutMs) : null;
   const combinedSignal = signal
@@ -189,7 +215,7 @@ async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, re
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${config.kimiApiKey}`,
+        authorization: `Bearer ${laneName === "search" && config.kimiSearchApiKey ? config.kimiSearchApiKey : config.kimiApiKey}`,
       },
       body: JSON.stringify({
         model: config.kimiModel,
@@ -217,6 +243,9 @@ async function sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, re
     const content = data.choices?.[0]?.message?.content;
     if (typeof content !== "string" || !content.trim()) {
       throw new UnusableOutputError("Kimi returned empty content", text.slice(0, 2000));
+    }
+    if (Number.isFinite(Number(data.usage?.total_tokens))) {
+      settleLlmTokenReservation(budgetRes, Number(data.usage.total_tokens));
     }
     return content;
   } catch (e) {
@@ -254,7 +283,7 @@ export function logicalReceiptKey({ lane, maxTokens, reasoningEffort, systemProm
     .digest("hex");
 }
 
-async function runWithReceipt({ receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode, sysForSend, userForSend, allowRetry }) {
+async function runWithReceipt({ receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode, sysForSend, userForSend, allowRetry, beforeDispatch }) {
   const peek = peekReceipt(receiptKey);
   if (peek?.kind === "received") return { content: peek.content, reused: true };
   if (peek?.kind === "inflight") {
@@ -279,7 +308,7 @@ async function runWithReceipt({ receiptKey, lane, timeoutMs, maxTokens, reasonin
     }
 
     try {
-      const content = await sendHttpOnce(sysForSend, userForSend, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
+      const content = await sendHttpOnce(sysForSend, userForSend, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode, beforeDispatch });
       settleReceiptDispatch(receiptKey, reservation.attempt, "received", { content });
       return { content, reused: false };
     } catch (e) {
@@ -312,7 +341,8 @@ function sharedExecution(key, fn) {
 }
 
 export async function chatText(systemPrompt, userPrompt, opts = {}) {
-  if (!config.kimiApiKey) throw new LlmError("KIMI_API_KEY is not configured", "NO_KEY");
+  const keyForLane = opts.lane === "search" ? (config.kimiSearchApiKey || config.kimiApiKey) : config.kimiApiKey;
+  if (!keyForLane) throw new LlmError("KIMI_API_KEY is not configured", "NO_KEY");
   const {
     timeoutMs = 60000,
     maxTokens = 4000,
@@ -335,7 +365,7 @@ export async function chatText(systemPrompt, userPrompt, opts = {}) {
       if (!useReceipt) {
         const release = await acquireLane(lane, signal);
         try {
-          return await sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode });
+          return await sendHttpOnce(systemPrompt, userPrompt, { timeoutMs, maxTokens, reasoningEffort, signal, laneName: lane, jsonMode, beforeDispatch: opts.beforeDispatch });
         } finally {
           release();
         }
@@ -343,6 +373,7 @@ export async function chatText(systemPrompt, userPrompt, opts = {}) {
       const res = await sharedExecution(`${receiptKey}|r${attempt}`, () => runWithReceipt({
         receiptKey, lane, timeoutMs, maxTokens, reasoningEffort, signal, jsonMode,
         sysForSend: systemPrompt, userForSend: userPrompt, allowRetry: attempt > 0,
+        beforeDispatch: opts.beforeDispatch,
       }));
       return res.content;
     } catch (e) {
@@ -389,8 +420,10 @@ export async function chatJson(systemPrompt, userPrompt, opts = {}) {
           : fullSystem,
         userForSend: userPrompt,
         allowRetry: attempt > 0,
+        beforeDispatch: opts.beforeDispatch,
       });
-      const { content } = await sharedExecution(`${receiptKey}|j${attempt}`, call);
+      const sharedKey = opts.beforeDispatch ? `${receiptKey}|q:${opts.quotaIdentity || "anon"}|j${attempt}` : `${receiptKey}|j${attempt}`;
+      const { content } = await sharedExecution(sharedKey, call);
       try {
         return parseJsonLoose(content);
       } catch (parseErr) {
@@ -401,7 +434,7 @@ export async function chatJson(systemPrompt, userPrompt, opts = {}) {
       lastErr = e;
       const stopNow = [
         "ABORTED", "BUDGET_EXCEEDED", "QUEUE_FULL", "QUEUE_TIMEOUT", "NO_KEY", "CIRCUIT_OPEN",
-        "RECEIPT_UNKNOWN", "RECEIPT_BUSY",
+        "RECEIPT_UNKNOWN", "RECEIPT_BUSY", "USER_QUOTA_EXCEEDED",
       ].includes(e.code) || (e.retryable === false);
       if (stopNow) throw e;
     }
