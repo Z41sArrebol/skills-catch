@@ -161,16 +161,23 @@ const inFlight = [];
 for (let i = 0; i < 40; i++) {
   inFlight.push(new Promise((resolve) => {
     const req = http.get("http://127.0.0.1:15299/api/skills?limit=60", { headers: { connection: "close" } }, (res) => {
-      let bytes = 0;
-      res.on("data", (c) => { bytes += c.length; });
-      res.on("end", () => resolve({ status: res.statusCode, bytes }));
+      let text = "";
+      res.on("data", (c) => { text += c; });
+      res.on("end", () => {
+        try {
+          const parsed = JSON.parse(text);
+          resolve({ status: res.statusCode, ok: Array.isArray(parsed.items) });
+        } catch {
+          resolve({ status: res.statusCode, ok: false, error: "truncated_json" });
+        }
+      });
     });
     req.on("error", (e) => resolve({ error: e.code || e.message }));
   }));
 }
 execFileSync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
 const results = await Promise.all(inFlight);
-const bad = results.filter((r) => r.error || r.status !== 200 || r.bytes < 100);
+const bad = results.filter((r) => r.error || r.status !== 200 || !r.ok);
 if (bad.length) {
   console.error("Drain failed for", bad.length, "requests, sample:", bad[0]);
   process.exit(1);
