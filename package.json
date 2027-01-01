@@ -28,10 +28,13 @@
     "@neaticons/react": "2.18.1",
     "playwright-core": "1.66.1",
     "skills": "1.13.1",
-    "undici": "8.14.1"
+    "undici": "8.14.1",
+    "onnxruntime-common": "1.26.0"
   },
   "overrides": {
     "sharp": "0.35.6",
-    "tar": "8.2.4"
+    "tar": "8.2.4",
+    "onnxruntime-node": "1.26.0",
+    "adm-zip": "0.6.3"
   }
 }

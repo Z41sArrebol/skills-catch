@@ -15,8 +15,8 @@ test.after(async () => {
 
 const { extractGithubUrls, parseGithubRepoUrl } = await import("../src/github.mjs");
 const { parseFrontmatter, skillIdOf, pickRepresentativePaths } = await import("../src/pipeline.mjs");
-import { parseJsonLoose } from "../src/kimi.mjs";
-import { extractCapabilities, redactPersonalInfo, redactDeep } from "../src/capabilities.mjs";
+const { parseJsonLoose } = await import("../src/kimi.mjs");
+const { extractCapabilities, redactPersonalInfo, redactDeep } = await import("../src/capabilities.mjs");
 
 test("capability evidence redacts personal user paths and secrets", () => {
   const md = [
