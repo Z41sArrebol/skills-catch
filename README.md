@@ -67,7 +67,7 @@
 - **管理审计与核验限额**：管理员工单操作（含旧/新状态）、下架与认领处理、抓取启停、核验触发与完成均写入 `admin_audit` 表。在线核验有冷却期（默认 10 分钟）、每日次数（默认 6 次）与文件复制实测次数上限（默认 180 次）。
 - **安装文件复制实测边界**：安装验证先从 GitHub 归档下载（压缩包上限 30MB）并用自研解压器做路径穿越/符号链接/单文件（16MB）与解压总量（100MB、1 万个文件）校验，再在**无 API Key 环境变量、V8 堆上限 256MB、子进程内阻断出站网络的隔离子进程**中运行官方 `skills` CLI 的本地目录 `copy` 模式并核对 `SKILL.md` 落盘，超时或中止强制清理整棵进程树。该结果**只证明文件复制流程通过，不代表仓库脚本、外部依赖与代码安全审计通过**。告警对 GitHub 429 按增量去抖，并对 15 分钟窗口内 5xx 突增告警。
 - **日志、监控与备份**：结构化日志异步批量写入并脱敏（剔除 Key、Authorization、提示词与正文），每个请求带 `x-request-id`。后台每 15 分钟检查磁盘可用空间、RSS 内存、Kimi 预算使用率、GitHub 限流、来源连续失败与任务积压并产出告警。支持 SQLite 在线备份（`backup()` API）并自动恢复到临时库执行 `PRAGMA quick_check` 校验、滚动保留最近 5 份。
-- **反代与部署示例**：`deploy/nginx.conf.example`（精确匹配 `= /api/search`、仅 `/api/crawl` 与 `/api/crawl/stop` 进管理白名单、`proxy_cache_path` sitemap 缓存）与 `deploy/Caddyfile.example` 提供边缘限流与超时示例；`Dockerfile` / `.dockerignore` 与 `deploy/skills-catch.service.example` 提供容器与 systemd 模板（部署需自行传生产环境变量）。修改部署模板或手动触发「Verify deploy templates」工作流（`deploy/verify-templates.sh`）会在 Linux 上实测 `nginx -t`、`docker build`、非 root 数据卷读写、本地向量模型推理、Chromium 启动、反代缓存/限流与 SIGTERM 停机 drain。生产环境关闭 `7890/7897` 本地代理端口自动探测，也不读取本机 `git credential`。
+- **反代与部署示例**：`deploy/nginx.conf.example`（精确匹配 `= /api/search`、仅 `/api/crawl` 与 `/api/crawl/stop` 进管理白名单、`proxy_cache_path` sitemap 缓存）与 `deploy/Caddyfile.example` 提供边缘限流与超时示例；`Dockerfile` / `.dockerignore` 与 `deploy/skills-catch.service.example` 提供容器与 systemd 模板（部署需自行传生产环境变量）。需要验证部署模板时，在 Actions 手动运行「Verify deploy templates」（或本地执行 `deploy/verify-templates.sh`）会在 Linux 上实测 `nginx -t`、`docker build`、非 root 数据卷读写、本地向量模型推理、Chromium 启动、反代缓存/限流与 SIGTERM 停机 drain。生产环境关闭 `7890/7897` 本地代理端口自动探测，也不读取本机 `git credential`。
 
 ## 调度与生命周期
 

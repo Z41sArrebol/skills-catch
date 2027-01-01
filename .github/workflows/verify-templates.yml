@@ -2,14 +2,6 @@ name: Verify deploy templates
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "Dockerfile"
-      - ".dockerignore"
-      - ".npmrc"
-      - "deploy/**"
-      - "scripts/fetch-semantic-model.mjs"
-      - ".github/workflows/verify-templates.yml"
 
 permissions:
   contents: read
