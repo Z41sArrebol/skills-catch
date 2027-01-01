@@ -155,34 +155,54 @@ for _ in $(seq 1 40); do
   sleep 1
 done
 node --input-type=module -e '
-import { execFileSync } from "node:child_process";
-import http from "node:http";
-const inFlight = [];
-for (let i = 0; i < 40; i++) {
-  inFlight.push(new Promise((resolve) => {
-    const req = http.get("http://127.0.0.1:15299/api/skills?limit=60", { headers: { connection: "close" } }, (res) => {
-      let text = "";
-      res.on("data", (c) => { text += c; });
-      res.on("end", () => {
+import net from "node:net";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
+
+// Establish real TCP connections first, queue HTTP requests and hold off reading
+// until after SIGTERM so responses are genuinely in-flight during shutdown.
+const tasks = [];
+await new Promise((resolve, reject) => {
+  let connected = 0;
+  for (let i = 0; i < 20; i++) {
+    tasks.push(new Promise((done) => {
+      const sock = net.createConnection(15299, "127.0.0.1");
+      let buf = Buffer.alloc(0);
+      let err = null;
+      sock.pause();
+      sock.on("connect", () => {
+        sock.write("GET /api/skills?limit=60 HTTP/1.1\r\nHost: skills.example.com\r\nConnection: close\r\n\r\n");
+        connected++;
+        if (connected === 20) resolve();
+      });
+      sock.on("error", (e) => { err = e; });
+      sock.on("close", () => {
+        if (err) return done({ error: err.code || err.message });
+        const sep = buf.indexOf("\r\n\r\n");
+        const head = sep >= 0 ? buf.subarray(0, sep).toString() : "";
         try {
-          const parsed = JSON.parse(text);
-          resolve({ status: res.statusCode, ok: Array.isArray(parsed.items) });
-        } catch {
-          resolve({ status: res.statusCode, ok: false, error: "truncated_json" });
+          const parsed = JSON.parse(buf.subarray(sep + 4).toString("utf8"));
+          done({ status: Number(head.split(" ")[1]), ok: Array.isArray(parsed.items), len: buf.length });
+        } catch (e) {
+          done({ error: "incomplete_body", head: head.slice(0, 40), len: buf.length });
         }
       });
-    });
-    req.on("error", (e) => resolve({ error: e.code || e.message }));
-  }));
-}
-execFileSync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
-const results = await Promise.all(inFlight);
+      sock.on("data", (chunk) => { buf = Buffer.concat([buf, chunk]); });
+      setTimeout(() => { sock.resume(); }, 500);
+      sock.on("end", () => sock.end());
+    }));
+  }
+});
+const killPromise = execFileAsync("docker", ["kill", "--signal=SIGTERM", "sc-drain-reopen"]);
+const results = await Promise.all(tasks);
+await killPromise;
 const bad = results.filter((r) => r.error || r.status !== 200 || !r.ok);
 if (bad.length) {
   console.error("Drain failed for", bad.length, "requests, sample:", bad[0]);
   process.exit(1);
 }
-console.log("All 40 concurrent in-flight responses drained with HTTP 200 and full bodies");
+console.log("All 20 in-flight connections drained with HTTP 200 and complete JSON:", results[0].len, "bytes sample");
 '
 docker wait sc-drain-reopen | grep -qx '0' || {
   echo "ERROR: container did not exit 0 on SIGTERM"
