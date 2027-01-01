@@ -12,10 +12,14 @@ VOLUME="sc-template-verify-data"
 WORK="$(mktemp -d)"
 
 cleanup() {
-  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
-  docker volume rm "$VOLUME" >/dev/null 2>&1 || true
-  if [[ -f "$WORK/pid" ]]; then sudo kill "$(cat "$WORK/pid")" >/dev/null 2>&1 || true; fi
-  rm -rf "$WORK"
+  set +e
+  docker rm -f "$CONTAINER" >/dev/null 2>&1
+  docker volume rm "$VOLUME" >/dev/null 2>&1
+  if [[ -f "$WORK/pid" ]]; then
+    sudo kill "$(cat "$WORK/pid")" >/dev/null 2>&1
+    sleep 1
+  fi
+  sudo rm -rf "$WORK"
 }
 trap cleanup EXIT
 
