@@ -14,7 +14,6 @@ jobs:
     env:
       NODE_ENV: test
       ONNXRUNTIME_NODE_INSTALL: skip
-      SKILLS_CATCH_DATA_DIR: /tmp/sc-data
       SEMANTIC_REMOTE_HOST: https://huggingface.co
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -39,6 +38,8 @@ jobs:
       - name: Unit, API, hardening, receipt and pipeline tests
         run: npm test
       - name: SkillBench quality gate (snapshot)
+        env:
+          SKILLS_CATCH_DATA_DIR: /tmp/sc-gate-data
         run: npm run eval:gate
       - name: Clean boot check (server entrypoint listens and serves health)
         run: |
