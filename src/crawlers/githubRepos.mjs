@@ -1,6 +1,8 @@
 import { sleep } from "../env.mjs";
-import { ghFetch, fetchRawReadme, parseGithubRepoUrl } from "../github.mjs";
+import { ghFetch, getGithubUsageStats, fetchRawReadme, parseGithubRepoUrl } from "../github.mjs";
 import { SourceRequestTracker, isAbortError } from "./common.mjs";
+
+const CURATED_TOTAL_CAP = 280;
 
 const STAR_TOPICS = [
   "topic:claude-skills",
@@ -74,12 +76,23 @@ export function extractCuratedRepoSeeds(markdown) {
   return [...out];
 }
 
-export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx = {}) {
+function isGithubSearchLowBudget(stats) {
+  const bucket = stats?.rateLimit?.search;
+  if (!bucket || bucket.remaining === null || !Number.isFinite(bucket.remaining)) return false;
+  if (bucket.remaining >= 5) return false;
+  return Number(bucket.reset || 0) * 1000 > Date.now();
+}
+
+export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx = {}, deps = {}) {
+  const gh = deps.ghFetch || ghFetch;
+  const fetchReadme = deps.fetchRawReadme || fetchRawReadme;
+  const getStats = deps.getGithubUsageStats || getGithubUsageStats;
+  const sleepFn = deps.sleep || sleep;
   const posts = new Map();
   const tracker = new SourceRequestTracker("github-repos");
   const prevCursor = srcCtx?.cursor && typeof srcCtx.cursor === "object" ? srcCtx.cursor : {};
   const prevPages = prevCursor.pages && typeof prevCursor.pages === "object" ? prevCursor.pages : {};
-  const nextPages = {};
+  const nextPages = { ...prevPages };
   const cursorOffset = Math.max(0, Number(prevCursor.cursorIndex || 0) % STAR_TOPICS.length);
   const rotatedStars = STAR_TOPICS.map((_, i) => STAR_TOPICS[(i + cursorOffset) % STAR_TOPICS.length]);
   const rotatedRecent = RECENT_TOPICS.map((_, i) => RECENT_TOPICS[(i + cursorOffset) % RECENT_TOPICS.length]);
@@ -104,12 +117,21 @@ export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx 
 
   let requests = 0;
   const maxRequests = 12;
+  let starDoneCount = 0;
+  let stopOffset = cursorOffset;
   for (const item of plan) {
-    if (signal?.aborted || requests >= maxRequests) break;
+    if (signal?.aborted || requests >= maxRequests) {
+      break;
+    }
+    if (isGithubSearchLowBudget(getStats())) {
+      onLog(`GitHub search rate budget low (<5 remaining before reset), pausing discovery early`);
+      break;
+    }
+    if (requests > 0 && !signal?.aborted) await sleepFn(2200, signal);
     requests++;
     try {
       const endpoint = `/search/repositories?q=${encodeURIComponent(item.q)}&sort=${item.sort}&order=desc&per_page=50&page=${item.page}`;
-      const res = await ghFetch(endpoint, false, signal);
+      const res = await gh(endpoint, false, signal);
       if (res.status !== 200) throw new Error(`GitHub repo search HTTP ${res.status}`);
       const data = JSON.parse(res.text);
       tracker.ok();
@@ -120,26 +142,31 @@ export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx 
       }
       const itemsLen = (data.items || []).length;
       nextPages[item.key] = itemsLen < 50 || item.page >= 20 ? 1 : item.page + 1;
+      if (item.key.startsWith("stars|topic:")) starDoneCount++;
     } catch (e) {
       tracker.fail(e);
       nextPages[item.key] = item.page;
       if (isAbortError(e, signal)) throw e;
       onLog(`GitHub repo search failed (${item.q}): ${String(e.message || e).slice(0, 120)}`);
     }
-    if (requests < maxRequests && !signal?.aborted) await sleep(2200, signal);
+    stopOffset = (cursorOffset + Math.max(1, starDoneCount)) % STAR_TOPICS.length;
   }
 
   const curatedRepos = new Set(HARDENED_SEED_REPOS.map((r) => r.toLowerCase()));
   for (const listRepo of CURATED_SKILL_LIST_REPOS) {
     if (signal?.aborted) break;
+    if (curatedRepos.size >= CURATED_TOTAL_CAP) break;
     try {
-      const md = await fetchRawReadme(listRepo, "README.md", { signal });
+      const md = await fetchReadme(listRepo, "README.md", { signal });
       if (!md) continue;
-      for (const repo of extractCuratedRepoSeeds(md)) curatedRepos.add(repo);
+      for (const repo of extractCuratedRepoSeeds(md)) {
+        if (curatedRepos.size >= CURATED_TOTAL_CAP) break;
+        curatedRepos.add(repo);
+      }
     } catch (e) {
       if (isAbortError(e, signal)) throw e;
     }
-    await sleep(500, signal);
+    await sleepFn(500, signal);
   }
   for (const repo of curatedRepos) {
     const id = `ghrepo:${repo}`;
@@ -163,12 +190,11 @@ export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx 
   onLog(`GitHub repo discovery: ${result.length} repos (${curatedRepos.size} curated/seed)`);
   return {
     posts: result,
-    cursor: { pages: nextPages, cursorIndex: (cursorOffset + 4) % STAR_TOPICS.length, lastRunAt: new Date().toISOString() },
+    cursor: { pages: nextPages, cursorIndex: stopOffset, lastRunAt: new Date().toISOString() },
     parsedTotal: result.length,
   };
 }
 
-export async function crawlGithubRepos(signal, onLog = () => {}, srcCtx = {}) {
-  const res = await crawlGithubRepoDiscovery(signal, onLog, srcCtx);
-  return res.posts;
+export async function crawlGithubRepos(signal, onLog = () => {}, srcCtx = {}, deps = {}) {
+  return crawlGithubRepoDiscovery(signal, onLog, srcCtx, deps);
 }

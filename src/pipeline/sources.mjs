@@ -51,7 +51,13 @@ function builtinRunner(key, rec) {
   switch (key) {
     case "x": return (sig, l, ctx) => crawlX(sig, l, ctx);
     case "reddit": return (sig, l, ctx) => crawlReddit(sig, l, ctx);
-    case "github": return async (sig, l, ctx) => [...await crawlGithubIssues(sig, l), ...await crawlGithubRepos(sig, l, ctx)];
+    case "github": return async (sig, l, ctx) => {
+      const deps = ctx?.deps || {};
+      const issues = await crawlGithubIssues(sig, l, ctx, deps);
+      const repos = await crawlGithubRepos(sig, l, ctx, deps);
+      if (Array.isArray(repos)) return [...issues, ...repos];
+      return { posts: [...issues, ...(repos?.posts || [])], cursor: repos?.cursor, parsedTotal: (repos?.parsedTotal || 0) + issues.length };
+    };
     case "hackernews": return (sig, l) => crawlHN(sig, l);
     case "linuxdo": return (sig, l, ctx) => crawlLinuxDo(sig, l, ctx);
     case "cursor_forum": return (sig, l, ctx) => crawlDiscourseCommunity("cursor_forum", sig, l, ctx);

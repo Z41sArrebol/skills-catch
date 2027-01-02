@@ -78,16 +78,21 @@ export function createPostClusterer(seedRows = []) {
       const skeleton = normalizeCopySkeleton(post.content || post.title || "");
       return matchOrCreate(skeleton);
     },
+    get size() { return reps.size; },
   };
 }
 
 let sharedClusterer = null;
+const MAX_SHARED_CLUSTERS = 5000;
 
 export function sharedClusterKeyForPost(post) {
   if (!post || post.platform !== "x") return "";
   if (post.cluster_key) return post.cluster_key;
-  if (!sharedClusterer) {
-    const rows = db.prepare("SELECT cluster_key, title, content FROM posts WHERE platform = 'x' AND cluster_key != '' GROUP BY cluster_key").all();
+  if (!sharedClusterer || sharedClusterer.size > MAX_SHARED_CLUSTERS) {
+    const rows = db.prepare(`
+      SELECT cluster_key, MIN(title) AS title, MIN(content) AS content
+      FROM posts WHERE platform = 'x' AND cluster_key != '' GROUP BY cluster_key
+    `).all();
     sharedClusterer = createPostClusterer(rows);
   }
   return sharedClusterer.keyForPost(post);

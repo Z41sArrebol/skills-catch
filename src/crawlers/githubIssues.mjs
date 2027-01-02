@@ -1,5 +1,5 @@
 import { httpJson, sleep } from "../env.mjs";
-import { getGithubToken, extractGithubUrls } from "../github.mjs";
+import { getGithubToken, ghFetch, extractGithubUrls } from "../github.mjs";
 import { SourceRequestTracker, isAbortError, isBotAuthor } from "./common.mjs";
 
 const QUERIES = [
@@ -25,7 +25,10 @@ function isSkillPromotionPost(title, body, selfRepo) {
   return titleHasSkill || bodyHasInstallOrSub;
 }
 
-export async function crawlGithubIssues(signal, onLog = () => {}) {
+export async function crawlGithubIssues(signal, onLog = () => {}, _srcCtx = {}, deps = {}) {
+  const gh = deps.ghFetch || ghFetch;
+  const sleepFn = deps.sleep || sleep;
+  const httpJsonFn = deps.httpJson || httpJson;
   const posts = new Map();
   const tracker = new SourceRequestTracker("github-issues");
   let botSkipped = 0;
@@ -37,7 +40,9 @@ export async function crawlGithubIssues(signal, onLog = () => {}) {
     if (token) headers.authorization = `Bearer ${token}`;
     const url = `https://api.github.com/search/issues?q=${encodeURIComponent(`${q} created:>${minCreated}`)}&sort=updated&per_page=30`;
     try {
-      const data = await httpJson(url, { proxy: false, headers, timeoutMs: 20000, signal });
+      const apiRes = await gh(`/search/issues?q=${encodeURIComponent(`${q} created:>${minCreated}`)}&sort=updated&per_page=30`, false, signal);
+      if (apiRes.status !== 200) throw new Error(`GitHub issue search HTTP ${apiRes.status}`);
+      const data = JSON.parse(apiRes.text);
       tracker.ok();
       for (const item of data.items || []) {
         if (item.pull_request) continue;
@@ -61,7 +66,7 @@ export async function crawlGithubIssues(signal, onLog = () => {}) {
           });
         }
       }
-      await sleep(1500, signal);
+      await sleepFn(1500, signal);
     } catch (e) {
       tracker.fail(e);
       if (isAbortError(e, signal)) throw e;
@@ -91,7 +96,7 @@ export async function crawlGithubIssues(signal, onLog = () => {}) {
         }
       }`;
       try {
-        const res = await httpJson("https://api.github.com/graphql", {
+        const res = await httpJsonFn("https://api.github.com/graphql", {
           proxy: false,
           method: "POST",
           headers: { accept: "application/json", authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -132,7 +137,7 @@ export async function crawlGithubIssues(signal, onLog = () => {}) {
         if (isAbortError(e, signal)) throw e;
         onLog(`GitHub discussions query failed: ${String(e.message || e).slice(0, 140)}`);
       }
-      await sleep(1200, signal);
+      await sleepFn(1200, signal);
     }
   }
   if (signal?.aborted) return [];

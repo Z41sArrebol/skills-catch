@@ -1874,60 +1874,110 @@ export function rankByRelevanceBands(pool) {
   return [...pool].sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
 }
 
-function detectEcoBrowseQuery(queryText) {
+const ECO_CLIENT_DEFS = {
+  claude: {
+    label: "Claude",
+    aliases: ["claude", "claudecode"],
+    officialRepos: (r) => r === "anthropics/skills" || r === "anthropics/claude-plugins-official" || r === "anthropics/knowledge-work-plugins",
+    compatRe: /claude|anthropic|\.claude/i,
+    textRe: /claude|anthropic|\.claude\//,
+  },
+  codex: {
+    label: "Codex",
+    aliases: ["codex"],
+    officialRepos: (r) => r === "openai/skills" || r === "openai/plugins" || r === "openai/codex",
+    compatRe: /codex|openai|\.codex|\.agents/i,
+    textRe: /codex|openai/,
+  },
+  cursor: {
+    label: "Cursor",
+    aliases: ["cursor"],
+    officialRepos: (r) => r === "cursor/plugins",
+    compatRe: /cursor|\.cursor|\.mdc/i,
+    textRe: /cursor/,
+  },
+  gemini: {
+    label: "Gemini",
+    aliases: ["gemini", "geminicli"],
+    officialRepos: (r) => r === "google/skills" || r === "google-gemini/gemini-cli",
+    compatRe: /gemini|\.gemini|gemini-cli/i,
+    textRe: /gemini|google/,
+  },
+};
+
+const ECO_ALIAS_TO_CLIENT = Object.entries(ECO_CLIENT_DEFS).flatMap(([key, def]) => def.aliases.map((a) => [a, key]));
+const ECO_TOKENIZER_ALIASES = [...ECO_ALIAS_TO_CLIENT.map(([a, k]) => [a, k]), ["skills", null], ["skill", null]].sort((a, b) => b[0].length - a[0].length);
+
+export function detectEcoBrowseQuery(queryText) {
   let s = String(queryText || "").toLowerCase().trim();
   if (!s || s.length > 40) return null;
-  const tokens = [];
-  s = s.replace(/([a-z]+)/g, (raw) => {
-    const parts = raw.match(/claude|codex|skills|skill/g);
-    const compact = (parts || []).join("");
-    if (parts && parts.length >= 1 && compact === raw) {
-      tokens.push(...parts);
-      return " ";
+  s = s.replace(/\bclaude[\s_-]+code\b/g, "claudecode").replace(/\bgemini[\s_-]+cli\b/g, "geminicli");
+  const clientKeys = [];
+  const skillTokens = [];
+  const rawWords = s.match(/[a-z]+/g) || [];
+  if (!rawWords.length) return null;
+  for (const raw of rawWords) {
+    let rest = raw;
+    while (rest) {
+      const hit = ECO_TOKENIZER_ALIASES.find(([a]) => rest.startsWith(a));
+      if (!hit) return null;
+      if (hit[1]) clientKeys.push(hit[1]);
+      else skillTokens.push(hit[0]);
+      rest = rest.slice(hit[0].length);
     }
-    tokens.push(raw);
-    return " ";
-  });
-  const cjkOnly = s.replace(/[\s\p{P}\p{S}]+/gu, "");
+  }
+  const cjkOnly = s.replace(/[a-z\s\p{P}\p{S}]+/gu, "");
   if (cjkOnly) {
-    const cleaned = cjkOnly.replace(/技能包|技能|推荐|有哪些|好用的|官方|的|什么|求推荐|求|找一下|找找|找|哪个|哪些|好用的/g, "");
+    const cleaned = cjkOnly.replace(/技能包|技能|推荐|有哪些|好用的|官方|的|什么|求推荐|求|找一下|找找|找|哪个|哪些/g, "");
     if (cleaned) return null;
   }
-  const allowed = new Set(["claude", "codex", "skills", "skill"]);
-  if (!tokens.length || tokens.some((t) => !allowed.has(t))) return null;
-  const hasClaude = tokens.includes("claude");
-  const hasCodex = tokens.includes("codex");
-  const hasSkill = tokens.includes("skill") || tokens.includes("skills");
-  if (!hasSkill || (!hasClaude && !hasCodex)) return null;
-  return { client: hasClaude && hasCodex ? "both" : (hasClaude ? "claude" : "codex") };
+  const clients = [...new Set(clientKeys)];
+  if (!skillTokens.length || !clients.length) return null;
+  const clientLabel = clients.map((c) => ECO_CLIENT_DEFS[c].label).join(" / ");
+  return { clients, client: clients.length === 1 ? clients[0] : "multi", clientLabel };
 }
 
 function scoreEcoBrowseCandidate(row, p, eco) {
   if (!row || row.risk_level === "high" || ["needs_review", "deleted", "stale"].includes(row.verification_state)) return null;
   const repo = String(row.repo || "").toLowerCase();
   const name = String(row.name || "").toLowerCase();
-  const hay = `${name} ${row.tags || ""} ${row.needs || ""} ${row.summary || ""} ${repo}`.toLowerCase();
-  const claudeOfficial = /^anthropics\//.test(repo);
-  const codexOfficial = /^openai\/(skills|plugins|codex)$/.test(repo);
-  const isOfficial = eco.client === "codex" ? codexOfficial : (eco.client === "claude" ? claudeOfficial : (claudeOfficial || codexOfficial));
-  const hasClaudeRef = /claude|anthropic|\.claude\//.test(hay);
-  const hasCodexRef = /codex|openai/.test(hay);
-  const clientMatch = eco.client === "claude" ? hasClaudeRef : eco.client === "codex" ? hasCodexRef : (hasClaudeRef || hasCodexRef);
-  const hasSkillRef = /\bskills?\b|技能/.test(hay);
-  if (!isOfficial && !(clientMatch && hasSkillRef)) return null;
-  if (eco.client === "claude" && codexOfficial && !claudeOfficial) return null;
-  if (eco.client === "codex" && claudeOfficial && !codexOfficial && !hasCodexRef) return null;
+  const skillMd = String(row.skill_md || "");
+  const fmBlock = skillMd.startsWith("---") ? (skillMd.split(/^---\s*$/m)[1] || "").slice(0, 2000) : "";
+  const pathText = String(row.path || "").toLowerCase();
 
-  const clientLabel = eco.client === "claude" ? "Claude" : eco.client === "codex" ? "Codex" : "Claude / Codex";
+  const targetClients = eco.clients.map((k) => ECO_CLIENT_DEFS[k]);
+  const isOfficial = targetClients.some((c) => c.officialRepos(repo));
+
+  // frontmatter compatibility + on-disk skill dir path are primary evidence; model clients label is weak corroboration.
+  const evidenceText = (fmBlock + " " + pathText).toLowerCase();
+  const textHay = (name + " " + (row.tags || "") + " " + (row.needs || "") + " " + (row.summary || "")).toLowerCase();
+  const clientLabelsArr = Array.isArray(row.clients) ? row.clients : safeJson(row.clients || "[]");
+  const clientsText = (clientLabelsArr || []).join(" ").toLowerCase();
+
+  const strongClientMatch = targetClients.some((c) => c.compatRe.test(evidenceText) || c.textRe.test(textHay));
+  const hasCompatEvidence = targetClients.some((c) => c.compatRe.test(evidenceText));
+  const hasTextEvidence = targetClients.some((c) => c.textRe.test(textHay));
+  // Model-inferred clients tags saturate >90% of the catalog ("Claude Code" on everything), so they alone cannot admit a community skill.
+  const weakLabelOnlyMatch = !strongClientMatch && targetClients.some((c) => clientsText.includes(c.label.toLowerCase().replace("cli", "").trim()) || clientsText.includes(c.label.toLowerCase()));
+  const hasSkillRef = /\bskills?\b|技能|\.claude|\.agents|\.cursor|\.gemini/.test(textHay + " " + pathText);
+  const clientMatch = hasCompatEvidence || (hasTextEvidence && hasSkillRef);
+
+  if (!isOfficial) {
+    if (!clientMatch || !hasSkillRef) return null;
+    const explicitTargetCompat = targetClients.some((c) => c.compatRe.test(fmBlock));
+    const explicitOtherCompat = Object.entries(ECO_CLIENT_DEFS).filter(([k]) => !eco.clients.includes(k)).some(([, c]) => c.compatRe.test(fmBlock));
+    if (explicitOtherCompat && !explicitTargetCompat) return null;
+  }
+
+  const clientLabel = eco.clientLabel;
   const isCreatorOrMeta = /(^|[-_])(find-skills|skill-creator|writing-skills|skill-installer|skill-publisher|create-skill|skills?)([-_]|$)/.test(name);
   let rel;
   if (isOfficial) {
     rel = 0.84;
-    if (name === "skill-creator" || name === "pdf" || name === "pptx" || name === "xlsx" || name === "docx" || name === "frontend-design") rel += 0.03;
   } else {
     rel = isCreatorOrMeta ? 0.72 : 0.58;
-    if (p.bm25.claude || p.bm25.codex) rel += Math.min(0.06, Math.max(p.bm25.claude || 0, p.bm25.codex || 0) * 0.003);
   }
+  if (!isOfficial && !hasCompatEvidence) rel *= 0.94;
   if (p.nonCanonical) rel *= 0.88;
   const rel100 = Math.round(Math.max(42, Math.min(95, rel * 95)));
   const terms = isOfficial ? [clientLabel, "官方技能库"] : [clientLabel, "技能扩展"];
@@ -1940,7 +1990,7 @@ function scoreEcoBrowseCandidate(row, p, eco) {
     lexHits: ["skills"],
     shownTerms: [],
     ecoTerms: terms,
-    reasonText: isOfficial ? `${clientLabel} 官方维护的技能库成员` : `社区中面向 ${clientLabel} 的技能扩展`,
+    reasonText: isOfficial ? (clientLabel + " 官方维护的技能库成员") : ("社区中面向 " + clientLabel + " 的技能扩展"),
     weakLexicalOnly: false,
     partialTermCoverage: false,
     recognizeGap: false,

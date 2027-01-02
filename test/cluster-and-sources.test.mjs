@@ -188,7 +188,7 @@ test("pure ecosystem browse queries converge on official skills without affectin
   assert.ok(r1.items.length > 0);
   assert.deepEqual(r1.items.map((x) => x.id), r2.items.map((x) => x.id));
   assert.deepEqual(r1.items.map((x) => x.id), r3.items.map((x) => x.id));
-  assert.ok(r1.items.every((x) => x.repo === "anthropics/skills"), "browse query surfaces official anthropics/skills entries first");
+  assert.deepEqual(r1.items.slice(0, 3).map((x) => x.id).sort(), ["a1", "a2", "a3"], "browse query surfaces official anthropics/skills entries in top 3");
   const api = run("claude api");
   assert.ok(api.items.some((x) => x.id === "b1"), "claude api still follows normal functional retrieval");
 });

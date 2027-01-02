@@ -838,27 +838,21 @@ async function handleApi(req, res, url, ctx) {
     `;
     const dedupCte = `
       WITH filtered AS (${baseSelect}),
-      ranked AS (
+      ranked_window AS (
         SELECT filtered.*,
-          COUNT(*) OVER (PARTITION BY CASE WHEN cluster_key != '' THEN cluster_key ELSE id END) AS cluster_size
+          COUNT(*) OVER (PARTITION BY CASE WHEN cluster_key != '' THEN cluster_key ELSE id END) AS cluster_size,
+          ROW_NUMBER() OVER (
+            PARTITION BY CASE WHEN cluster_key != '' THEN cluster_key ELSE id END
+            ORDER BY linked_count DESC, COALESCE(likes, score, 0) DESC, id ASC
+          ) AS rn
         FROM filtered
-      ),
-      deduped AS (
-        SELECT * FROM ranked
-        WHERE cluster_key = '' OR NOT EXISTS (
-          SELECT 1 FROM filtered b
-          WHERE b.cluster_key = ranked.cluster_key AND (
-            b.linked_count > ranked.linked_count
-            OR (b.linked_count = ranked.linked_count AND COALESCE(b.likes, b.score, 0) > COALESCE(ranked.likes, ranked.score, 0))
-            OR (b.linked_count = ranked.linked_count AND COALESCE(b.likes, b.score, 0) = COALESCE(ranked.likes, ranked.score, 0) AND b.id < ranked.id)
-          )
-        )
       )
     `;
-    const total = db.prepare(`${dedupCte} SELECT COUNT(*) AS c FROM deduped`).get(...args).c;
+    const total = db.prepare(`${dedupCte} SELECT COUNT(*) AS c FROM ranked_window WHERE rn = 1`).get(...args).c;
     const posts = db.prepare(`
       ${dedupCte}
-      SELECT p.* FROM deduped p
+      SELECT p.* FROM ranked_window p
+      WHERE rn = 1
       ORDER BY ${orderSql}
       LIMIT ? OFFSET ?
     `).all(...args, limit, offset);

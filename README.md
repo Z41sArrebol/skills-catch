@@ -7,7 +7,7 @@
 1. **采集帖子**：每日 cron 全量采集与按源独立间隔的轻量增量采集并行，覆盖 11 个内置信源（X、Reddit、GitHub Issues/Discussions、Hacker News、Linux.do、Cursor 社区、OpenAI 社区、Anthropic 官方、V2EX、dev.to、掘金）。所有爬虫、GitHub 请求与 fallback 检索共享同一 `AbortSignal`。
 2. **提炼链接**：由模型判断帖子是否推荐技能并摘录链接与理由；GitHub 仓库检索种子与官方文档走零 Token 确定性提取。调用凭证（receipt）持久化状态机：已成功结果直接复用、超时标记 `unknown` 不盲目重发、失败重试精确对账。
 3. **阅读实现并分类**：读取仓库 `SKILL.md` 原文，模型生成中文摘要、需求短语、依赖与分类，再经确定性合并与候选对语义去重。官方与核心仓库全量枚举子技能，拆为独立子任务按优先级进入持久队列逐轮消化；子目录安装命令统一生成 `tree/<branch>/<dir>` 精确链接，避免多插件同名时 CLI 静默装错。
-4. **按需求检索**：默认执行零 Token 本地混合检索；`claudeskills` / `claude skills` / `claude-skills` 等纯生态浏览查询单独走官方与目标客户端社区来源排序，不改变普通功能查询的词法权重；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
+4. **按需求检索**：默认执行零 Token 本地混合检索；`claudeskills` / `claude skills` / `claudecode skills` / `codex skills` / `cursor skills` / `gemini skills` 等纯生态浏览查询单独走官方白名单仓库与目标客户端社区来源排序（结合 frontmatter `compatibility` 与目录证据，不含硬编码技能名加分），不改变普通功能查询的词法权重；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
 
 ## 一致性、持久队列与原子发布
 
@@ -81,7 +81,7 @@
 | --- | --- | --- | --- | --- |
 | `x` | X (Twitter) | DuckDuckGo / Yahoo Japan / Jina 检索、GitHub README 推文链接、公开时间线（Playwright），解包 RT 取原推，先展开高优先级 `t.co` 短链（每帖 ≤3 条）再只保留含 GitHub 链接或 `skills add` 命令的帖子 | `editorial` | 360 分钟 |
 | `reddit` | Reddit | Redlib 开源前端（`playwright-core` 驱动本机 Chrome/Chromium），关键词搜索、相关板块与评论 | `editorial` | 360 分钟 |
-| `github` | GitHub | 官方 REST API（Issues、Discussions、Topics）+ 仓库主矿发现（`/search/repositories` 按 topic 轮换与近 14 天活跃时间窗分页、精选 awesome 清单子仓库种子；统一走 `ghFetch` 记账限流，不额外占用 `/search/code` 配额） | `editorial` | 240 分钟 |
+| `github` | GitHub | 官方 REST API（Issues、Discussions、Topics）+ 仓库主矿发现（`/search/repositories` 按 topic 轮换与近 14 天活跃时间窗分页（页码与主题游标持久化到 `source_health.cursor_json`、单列表与总量双重上限），精选 awesome 清单子仓库种子；统一走 `ghFetch` 记账限流，search 配额剩余 <5 时提前停止本轮搜索并保留游标，不额外占用 `/search/code` 配额） | `editorial` | 240 分钟 |
 | `hackernews` | Hacker News | Algolia HN 公开 API（区分故事积分与评论帖） | `editorial` | 240 分钟 |
 | `linuxdo` | Linux.do | 官方 `tag/skill.rss` / `tag/skills.rss` / `tag/claude-code.rss` + Discourse JSON 首楼全文、赞数与回复数补全，历史缺赞帖自动入回填队列（单轮上限 28 条），剥离推广声明模板并排除纯逆向/卖课噪音 | `editorial` | 180 分钟 |
 | `cursor_forum` | Cursor 社区 | Discourse 公开搜索 API（标题限定 `in:title`）+ JSON 首楼详情，仅保留含非元数据仓库链接或安装命令的技能分享 | `editorial` | 180 分钟 |
