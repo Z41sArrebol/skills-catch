@@ -18,7 +18,7 @@ export const SOURCE_KIND_META = {
 export const BUILTIN_SOURCES = [
   { key: "x", label: "X (Twitter)", platform: "x", participation: "editorial", intervalMinutes: 360, timeoutMs: 210000 },
   { key: "reddit", label: "Reddit", platform: "reddit", participation: "editorial", intervalMinutes: 360, timeoutMs: 210000 },
-  { key: "github", label: "GitHub Issues & Discussions", platform: "github", participation: "editorial", intervalMinutes: 240, timeoutMs: 90000 },
+  { key: "github", label: "GitHub Issues & Discussions", platform: "github", participation: "editorial", intervalMinutes: 240, timeoutMs: 150000 },
   { key: "hackernews", label: "Hacker News", platform: "hackernews", participation: "editorial", intervalMinutes: 240, timeoutMs: 60000 },
   { key: "linuxdo", label: "Linux.do", platform: "linuxdo", participation: "editorial", intervalMinutes: 180, timeoutMs: 90000 },
   { key: "cursor_forum", label: "Cursor 社区", platform: "cursor_forum", participation: "editorial", intervalMinutes: 180, timeoutMs: 90000 },

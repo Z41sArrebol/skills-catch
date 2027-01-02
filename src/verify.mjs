@@ -355,9 +355,11 @@ export async function verifySkillsOnline({
         }
 
         const canonicalInstall = hasPath
-          ? (extractOriginalInstallCommand(freshSkillMd, repo)?.cmd || buildCanonicalInstallCmd(repo, row.path, freshSkillMd))
+          ? (extractOriginalInstallCommand(freshSkillMd, repo)?.cmd || buildCanonicalInstallCmd(repo, row.path, freshSkillMd, bundle.meta.defaultBranch))
           : row.install_cmd;
-        const nextInstallCmd = checkInstallCommandStatic(row.install_cmd, repo, row.path, freshSkillMd).ok ? row.install_cmd : canonicalInstall;
+        const currentCheck = checkInstallCommandStatic(row.install_cmd, repo, row.path, freshSkillMd);
+        const currentTargetsSubdir = row.path === "SKILL.md" || /--skill\b|\s-s\b/.test(row.install_cmd || "") || /\/tree\/[^\s]+\/[^\s]+/.test(row.install_cmd || "");
+        const nextInstallCmd = (currentCheck.ok && currentTargetsSubdir) ? row.install_cmd : canonicalInstall;
 
         const stateRow = {
           ...row, skill_md: freshSkillMd, install_cmd: nextInstallCmd, availability: hasPath ? "active" : "missing_path",
@@ -449,7 +451,7 @@ export async function verifySkillsOnline({
       const res = await runSandboxInstallVerification(row, { client: "universal", timeoutMs: 90000 });
       if (res.ok) {
         summary.sandboxPassed++;
-        const fixedCmd = buildCanonicalInstallCmd(row.repo, row.path, row.skill_md);
+        const fixedCmd = buildCanonicalInstallCmd(row.repo, row.path, row.skill_md, row.default_branch || "main");
         db.prepare(`
           UPDATE skills SET install_verified_at = ?, install_last_status = 'passed', install_last_message = '', install_verify_json = ?, install_cmd = ? WHERE id = ?
         `).run(res.verifiedAt, JSON.stringify({ ...res, executedCliCommand: res.installCmdEquivalent }), fixedCmd, row.id);

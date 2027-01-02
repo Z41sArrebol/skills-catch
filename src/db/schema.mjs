@@ -155,7 +155,7 @@ function addColumnIfMissing(table, column, definition) {
   }
 }
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 const TRUST_COLUMN_DEFS = [
   ["verification_state", "TEXT NOT NULL DEFAULT 'discovered'"],
@@ -587,6 +587,15 @@ function runMigrations() {
     });
     version = 12;
   }
+  if (version < 13) {
+    inTransaction(() => {
+      addColumnIfMissing("posts", "cluster_key", "TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing("posts_stage", "cluster_key", "TEXT NOT NULL DEFAULT ''");
+      db.exec("CREATE INDEX IF NOT EXISTS idx_posts_cluster_key ON posts(cluster_key)");
+      db.exec("PRAGMA user_version = 13");
+    });
+    version = 13;
+  }
 
   // Idempotent additive columns for databases already at user_version = 8.
   addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");
@@ -600,7 +609,9 @@ function runMigrations() {
     addColumnIfMissing(table, "source_key", "TEXT NOT NULL DEFAULT ''");
     addColumnIfMissing(table, "content_hash", "TEXT NOT NULL DEFAULT ''");
     addColumnIfMissing(table, "processed_hash", "TEXT NOT NULL DEFAULT ''");
+    addColumnIfMissing(table, "cluster_key", "TEXT NOT NULL DEFAULT ''");
   }
+  if (tableColumns("posts").length) db.exec("CREATE INDEX IF NOT EXISTS idx_posts_cluster_key ON posts(cluster_key)");
   for (const table of ["source_health", "source_health_stage"]) {
     if (!tableColumns(table).length) continue;
     addColumnIfMissing(table, "label", "TEXT NOT NULL DEFAULT ''");

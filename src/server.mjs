@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { config, ROOT } from "./env.mjs";
 import db, { getStats, rowToSkill, getVotesMap, toggleVote, getSkillSocialMetrics, getCachedSearch, getLastRun, getActiveExternalRun, reconcileRuns, querySkillList, getSourceHealth, pruneOldData, getTaskBacklogStats, getLlmBudgetSnapshot, listSkillsForSearch, backfillSourceHealthFromHistory, backfillInitialTrustFields, refreshAllVerificationStates, recordAdminAudit, cleanHistoricalMentionSpam, DATA_DIR } from "./db.mjs";
+import { backfillPostClustersOnce } from "./post-cluster.mjs";
 import {
   handleTrustApi, buildFullSkillDetailPayload, renderSkillPageHtml, renderSitemapXml,
   getCachedHealthReport, recordEvent, issueEventTokensForSkills, resolveCanonicalRow,
@@ -197,6 +198,8 @@ function readBody(req, maxBytes = 16384, timeoutMs = 10000) {
 const opsAlerts = [];
 const http5xxWindow = [];
 let lastGhRateLimited = 0;
+let backlogHighStreak = 0;
+let lastBacklogTotal = 0;
 function pushOpsAlert(code, message) {
   const last = opsAlerts[opsAlerts.length - 1];
   if (last && last.code === code && Date.now() - last.at < 10 * 60_000) return;
@@ -228,7 +231,16 @@ function runMaintenanceSweep() {
       if ((h.parse_empty_runs || 0) >= 3) pushOpsAlert("source_parse_empty:" + h.source, `数据源 ${h.source} 连续 ${h.parse_empty_runs} 次返回空解析，可能上游页面结构已变更`);
     }
     const backlog = getTaskBacklogStats();
-    if ((backlog.totalBacklog || 0) > config.alertBacklogTasks) pushOpsAlert("backlog_high", `任务积压 ${backlog.totalBacklog} 超过阈值 ${config.alertBacklogTasks}`);
+    if ((backlog.totalBacklog || 0) > config.alertBacklogTasks) {
+      backlogHighStreak++;
+      const notDraining = backlog.totalBacklog >= lastBacklogTotal * 0.98;
+      if ((backlogHighStreak >= 8 && notDraining) || (backlog.parkedTasks || 0) >= 100) {
+        pushOpsAlert("backlog_high", `任务积压 ${backlog.totalBacklog} 持续高于阈值 ${config.alertBacklogTasks}（parked ${backlog.parkedTasks || 0}）`);
+      }
+    } else {
+      backlogHighStreak = 0;
+    }
+    lastBacklogTotal = backlog.totalBacklog || 0;
     maybeRunScheduledBackup().catch((e) => pushOpsAlert("backup_failed", e.message));
   } catch (e) {
     logEvent("maintenance_sweep_failed", { error: e.message });
@@ -803,7 +815,7 @@ async function handleApi(req, res, url, ctx) {
       args.push(time === "7d" ? "-7 days" : "-30 days");
     }
     const orderSql = {
-      default: `CASE WHEN COALESCE(sh.participation, 'editorial') = 'hot_signal' THEN 1 ELSE 0 END ASC,
+      default: `CASE WHEN COALESCE(participation, 'editorial') = 'hot_signal' THEN 1 ELSE 0 END ASC,
         CASE WHEN p.id LIKE 'ghrepo:%' THEN 1 ELSE 0 END ASC,
         CASE WHEN linked_count > 15 THEN 0 ELSE 1 END DESC,
         (MIN(linked_count, 8) * 12) + CASE WHEN p.platform IN ('x','reddit','linuxdo') THEN 18 WHEN p.platform IN ('hackernews','cursor_forum','openai_forum') THEN 12 ELSE 4 END
@@ -818,12 +830,35 @@ async function handleApi(req, res, url, ctx) {
       skills: `linked_count DESC, p.score DESC, COALESCE(p.created_at, p.fetched_at) DESC`,
     }[url.searchParams.get("sort") || "default"] || null;
     if (!orderSql) return sendJson(res, 400, { error: "不支持的排序方式" });
-    const total = db.prepare(`SELECT COUNT(*) AS c FROM posts p WHERE ${where}`).get(...args).c;
-    const posts = db.prepare(`
-      SELECT p.*,
+    const baseSelect = `
+      SELECT p.*, COALESCE(sh.participation, 'editorial') AS participation,
         ((SELECT COUNT(*) FROM mentions m WHERE m.post_id = p.id) + (SELECT COUNT(*) FROM repo_mentions rm WHERE rm.post_id = p.id)) AS linked_count
       FROM posts p LEFT JOIN source_health sh ON sh.source = COALESCE(NULLIF(p.source_key, ''), p.platform)
       WHERE ${where}
+    `;
+    const dedupCte = `
+      WITH filtered AS (${baseSelect}),
+      ranked AS (
+        SELECT filtered.*,
+          COUNT(*) OVER (PARTITION BY CASE WHEN cluster_key != '' THEN cluster_key ELSE id END) AS cluster_size
+        FROM filtered
+      ),
+      deduped AS (
+        SELECT * FROM ranked
+        WHERE cluster_key = '' OR NOT EXISTS (
+          SELECT 1 FROM filtered b
+          WHERE b.cluster_key = ranked.cluster_key AND (
+            b.linked_count > ranked.linked_count
+            OR (b.linked_count = ranked.linked_count AND COALESCE(b.likes, b.score, 0) > COALESCE(ranked.likes, ranked.score, 0))
+            OR (b.linked_count = ranked.linked_count AND COALESCE(b.likes, b.score, 0) = COALESCE(ranked.likes, ranked.score, 0) AND b.id < ranked.id)
+          )
+        )
+      )
+    `;
+    const total = db.prepare(`${dedupCte} SELECT COUNT(*) AS c FROM deduped`).get(...args).c;
+    const posts = db.prepare(`
+      ${dedupCte}
+      SELECT p.* FROM deduped p
       ORDER BY ${orderSql}
       LIMIT ? OFFSET ?
     `).all(...args, limit, offset);
@@ -872,6 +907,7 @@ async function handleApi(req, res, url, ctx) {
           createdAt: post.created_at,
           skills: skillsByPost.get(post.id) || [],
           repoLinks: reposByPost.get(post.id) || [],
+          dupCount: post.cluster_key ? Math.max(0, Number(post.cluster_size || 1) - 1) : 0,
         };
     });
     const nextOffset = offset + limit;
@@ -1107,6 +1143,7 @@ export function startServer({ port = config.port, host = config.host } = {}) {
         reconcileRuns();
         ensureBuiltinSourcesRegistered();
         cleanHistoricalMentionSpamOnce();
+        try { backfillPostClustersOnce(); } catch (e) { logEvent("cluster_backfill_failed", { error: e.message }); }
         backfillSourceHealthFromHistory();
         backfillInitialTrustFields();
         refreshAllVerificationStates();

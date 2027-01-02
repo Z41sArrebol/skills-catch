@@ -146,22 +146,38 @@ function isCachedValidSkill(task, options) {
   return !!(ex && ex.summary && ex.summary.length >= 8 && !/^[>|]+$/.test(ex.summary) && ex.skill_md) ? ex : null;
 }
 
-function pickRepoPaths(t, bundle, coreMaxPaths) {
-  const repoLow = (bundle.meta.fullName || t.repo).toLowerCase();
-  if (coreMaxPaths.has(repoLow)) {
-    const all = [...bundle.skillPaths].sort((a, b) => (a.split("/").length - b.split("/").length) || a.localeCompare(b));
-    return all.slice(0, Math.max(coreMaxPaths.get(repoLow), t.maxPaths || 8));
-  }
+function orderAllSkillPaths(t, bundle) {
+  const all = [...new Set(bundle.skillPaths || [])];
   const hints = [...new Set([...(t.hints || []), ...Object.keys(t.subMentions || {})].filter(Boolean))];
-  const hintPaths = bundle.skillPaths.filter((p) => hints.some((h) => skillMatchesHintDir(p, h)));
-  const maxAllowed = Math.max(t.maxPaths || 8, Math.min(40, hintPaths.length));
-  if (hints.length && t.discovery === "social" && hintPaths.length) return hintPaths.slice(0, maxAllowed);
-  const rootMd = bundle.skillPaths.filter((p) => p.toLowerCase() === "skill.md");
-  const otherPaths = bundle.skillPaths.filter((p) => !hintPaths.includes(p));
-  const hintQuota = Math.min(hintPaths.length, Math.max(1, maxAllowed - Math.min(otherPaths.length, 2)));
-  const rest = [...hintPaths.slice(0, hintQuota), ...pickRepresentativePaths(otherPaths, Math.max(0, maxAllowed - hintQuota))];
-  const picked = [...new Set([...rootMd, ...rest])];
-  return rootMd.length ? [rootMd[0], ...picked.filter((p) => p !== rootMd[0]).slice(0, Math.max(0, maxAllowed - 1))] : picked.slice(0, maxAllowed);
+  const pathRank = (p) => {
+    const lp = p.toLowerCase();
+    if (lp === "skill.md") return -100;
+    if (hints.some((h) => skillMatchesHintDir(p, h))) return -50;
+    return p.split("/").length;
+  };
+  return all.sort((a, b) => pathRank(a) - pathRank(b) || a.localeCompare(b));
+}
+
+function officialRepoBasePriority(repoLow, fallback = 20) {
+  if (repoLow.startsWith("anthropics/") || repoLow === "openai/skills" || repoLow === "openai/plugins" || repoLow === "openai/codex") return 50;
+  if (/^(?:obra|googleworkspace|vercel-labs)\//.test(repoLow)) return 35;
+  return fallback;
+}
+
+function reopenOfficialRepoEnumerationsOnce() {
+  const flagKey = "repo_enumeration_v2";
+  if (db.prepare("SELECT value FROM meta_kv WHERE key = ?").get(flagKey)) return 0;
+  const repos = CORE_SKILL_REPOS.map((c) => c.repo.toLowerCase());
+  const ph = repos.map(() => "?").join(",");
+  const r = db.prepare(`
+    UPDATE pipeline_tasks SET status = 'pending', next_retry_at = 0,
+      priority = CASE WHEN priority < 50 THEN 50 ELSE priority END,
+      max_paths = 5000, updated_at = ?
+    WHERE kind = 'repo' AND LOWER(repo) IN (${ph})
+      AND status IN ('done', 'parked', 'failed')
+  `).run(new Date().toISOString(), ...repos);
+  db.prepare("INSERT INTO meta_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(flagKey, new Date().toISOString());
+  return r.changes;
 }
 
 function mentionsForSkillPath({ t, skillPath, postCache }) {
@@ -199,6 +215,9 @@ function mentionsForSkillPath({ t, skillPath, postCache }) {
 export async function runPipeline(options = {}) {
   reconcileRuns();
   recoverCircuitPausedTasks();
+  if (!options.focused) {
+    try { reopenOfficialRepoEnumerationsOnce(); } catch {}
+  }
   ensureBuiltinSourcesRegistered();
   const deps = options.deps || {};
   const baseFetchRepoBundle = deps.fetchRepoBundle || fetchRepoBundle;
@@ -300,7 +319,6 @@ export async function runPipeline(options = {}) {
 
     const focused = options.focused === true;
     const coreRepos = focused ? [] : (options.coreRepos || CORE_SKILL_REPOS);
-    const coreMaxPaths = new Map(coreRepos.map((c) => [c.repo.toLowerCase(), c.maxPaths]));
     const discoveredRepos = new Map();
     const subMentionsByRepo = new Map();
     for (const item of extracted) {
@@ -309,7 +327,7 @@ export async function runPipeline(options = {}) {
         const repoLow = rec.repo.toLowerCase();
         const hint = normalizeSubHint(rec.subPathHint);
         const discovery = itemIsRepoSeed || rec.discovery === "github" ? "github" : "social";
-        mergeRepoTaskInto(discoveredRepos, { repo: rec.repo, hints: hint ? [hint] : [], maxPaths: coreMaxPaths.get(repoLow) || (hint ? 20 : 8), priority: discovery === "github" ? 25 : 40 }, {
+        mergeRepoTaskInto(discoveredRepos, { repo: rec.repo, hints: hint ? [hint] : [], maxPaths: hint ? 20 : 8, priority: discovery === "github" ? 25 : 40 }, {
           mentions: discovery === "social" ? { [item.postId]: rec.note || "" } : {},
           discovery,
         });
@@ -327,7 +345,7 @@ export async function runPipeline(options = {}) {
       }
     }
     for (const c of coreRepos) {
-      mergeRepoTaskInto(discoveredRepos, { repo: c.repo, priority: 100, maxPaths: c.maxPaths, discovery: "core" }, { discovery: "core" });
+      mergeRepoTaskInto(discoveredRepos, { repo: c.repo, priority: c.priority || 100, maxPaths: 5000, discovery: "core" }, { discovery: "core" });
     }
     setStage("code_search", "GitHub 代码检索补充 SKILL.md 本体");
     const seeds = (options.skipCodeSearch || focused) ? [] : await collectCodeSearchSeeds(signal, localLog);
@@ -345,9 +363,9 @@ export async function runPipeline(options = {}) {
       if (!signal.aborted) stagePipelineTask(runId, { ...t, meta: metaWithSubs, subMentions: subM });
     }
 
-    const maxRepos = options.maxRepos || 320;
+    const maxRepos = options.maxRepos || 180;
     const mergedRepos = new Map(discoveredRepos);
-    const persistedRepoTasks = focused ? [] : getPipelineTasks({ kind: "repo", status: ["pending", "failed"], dueOnly: true, limit: Math.max(maxRepos * 3, 300) });
+    const persistedRepoTasks = focused ? [] : getPipelineTasks({ kind: "repo", status: ["pending", "failed"], dueOnly: true, limit: Math.max(maxRepos * 5, 600) });
     for (const t of persistedRepoTasks) {
       const full = rowToRepoTask(t);
       full.subMentions = { ...(t.meta?.subMentions || {}), ...(discoveredRepos.get(t.targetKey)?.subMentions || {}) };
@@ -415,15 +433,23 @@ export async function runPipeline(options = {}) {
           markDoneTask("repo", t.targetKey);
           return;
         }
-        const paths = pickRepoPaths(t, bundle, coreMaxPaths);
+        const paths = orderAllSkillPaths(t, bundle);
         const postRows = [];
-        for (const pid of new Set([...Object.keys(t.mentions || {}), ...Object.values(t.subMentions || {}).flatMap((m) => Object.keys(m || {}))])) {
+        const allRelatedPids = new Set([
+          ...Object.keys(t.mentions || {}),
+          ...Object.values(t.subMentions || {}).flatMap((m) => Object.keys(m || {})),
+          ...(!options.focused ? getPipelineTaskPostIds("repo", t.targetKey) : []),
+        ]);
+        for (const pid of allRelatedPids) {
           const pr = getPostWithStaged(runId, pid);
           if (pr) postRows.push(pr);
         }
         const postCache = new Map(postRows.map((r) => [r.id, r]));
         const repoLowKey = (bundle.meta.fullName || t.repo).toLowerCase();
-        const repoRootMap = t.mentions || {};
+        const repoRootMap = { ...(t.mentions || {}) };
+        for (const pid of (!options.focused ? getPipelineTaskPostIds("repo", t.targetKey) : [])) {
+          if (!(pid in repoRootMap) && postCache.has(pid)) repoRootMap[pid] = "";
+        }
         const hasRootSkillMd = (bundle.skillPaths || []).some((sp) => String(sp).toLowerCase() === "skill.md");
         const matchedSpecificPids = new Set();
         if (!hasRootSkillMd) {
@@ -440,10 +466,14 @@ export async function runPipeline(options = {}) {
           }
         }
         for (const p of paths) {
-          const mentionsMap = mentionsForSkillPath({ t, skillPath: p, postCache });
+          const taskObj = Object.keys(repoRootMap).length ? { ...t, mentions: repoRootMap } : t;
+          const mentionsMap = mentionsForSkillPath({ t: taskObj, skillPath: p, postCache });
           for (const pid of mentionsMap.keys()) matchedSpecificPids.add(pid);
           const repoFull = repoLowKey;
-          const discovery = t.discovery === "social" || mentionsMap.size > 0 || Object.keys(repoRootMap).length > 0 ? "social" : "github";
+          const discovery = mentionsMap.size > 0 ? "social" : "github";
+          const priority = mentionsMap.size > 0
+            ? 60
+            : officialRepoBasePriority(repoFull, t.discovery === "core" ? Math.max(40, t.priority || 40) : 20);
           const skillTask = {
             kind: "skill",
             targetKey: taskKeyOf("skill", repoFull, p),
@@ -453,11 +483,11 @@ export async function runPipeline(options = {}) {
             meta: bundle.meta,
             mentions: Object.fromEntries(mentionsMap),
             postIds: [...mentionsMap.keys()],
-            priority: discovery === "social" ? 50 : 20,
+            priority,
             discovery,
           };
           if (!signal.aborted) stagePipelineTask(runId, skillTask);
-          resolvedTasks.push({ ...skillTask, mentionsMap });
+          resolvedTasks.push({ ...skillTask, mentionsMap, repoPriority: priority });
         }
         markDoneTask("repo", t.targetKey);
       } catch (e) {
@@ -480,12 +510,26 @@ export async function runPipeline(options = {}) {
       else {
         const ex = taskMap.get(key);
         for (const [pid, note] of mentionsMap) ex.mentionsMap.set(pid, note);
+        ex.priority = Math.max(ex.priority || 0, task.priority || 0);
       }
     };
-    for (const t of (focused ? [] : getPipelineTasks({ kind: "skill", status: ["pending", "failed"], dueOnly: true, limit: Math.max((options.maxSkills || 480) * 3, 500) }))) {
+    for (const t of (focused ? [] : getPipelineTasks({ kind: "skill", status: ["pending", "failed"], dueOnly: true, limit: Math.max((options.maxSkills || 480) * 3, 1500) }))) {
       addSkillTask({ ...t, key: t.targetKey, meta: t.meta || {} });
     }
-    for (const t of resolvedTasks) addSkillTask(t);
+    for (const t of resolvedTasks) {
+      const key = taskKeyOf("skill", t.repo, t.path);
+      if (taskMap.has(key)) {
+        const ex = taskMap.get(key);
+        for (const [pid, note] of t.mentionsMap) ex.mentionsMap.set(pid, note);
+        if (ex.discovery !== "social" && t.mentionsMap.size > 0) {
+          ex.discovery = "social";
+          stagePipelineTask(runId, { ...t, mentions: Object.fromEntries(ex.mentionsMap), postIds: [...ex.mentionsMap.keys()] });
+        }
+        continue;
+      }
+      addSkillTask(t);
+      stagePipelineTask(runId, { ...t, mentions: Object.fromEntries(t.mentionsMap), postIds: [...t.mentionsMap.keys()] });
+    }
     for (const t of getStagedTasks(runId, "skill")) {
       if (!taskMap.has(taskKeyOf("skill", t.repo, t.path))) addSkillTask(t);
     }
@@ -493,32 +537,34 @@ export async function runPipeline(options = {}) {
     const isCached = (task) => isCachedValidSkill(task, options);
     for (const task of taskMap.values()) {
       if (signal.aborted) break;
-      if (task.discovery !== "social") continue;
       const cached = isCached(task);
       if (cached) {
         for (const [pid, note] of task.mentionsMap) stageLinkMention(runId, cached.id, pid, note);
         markDoneTask("skill", task.targetKey);
+        task._skipAnalysis = true;
       }
     }
-    const freshTasks = [...taskMap.values()].filter((t) => !isCached(t));
-    const socialTasks = freshTasks.filter((t) => t.discovery === "social");
-    const githubTasks = freshTasks.filter((t) => t.discovery !== "social");
-    const byRepoSocial = new Map();
-    for (const t of socialTasks) {
-      if (!byRepoSocial.has(t.repo)) byRepoSocial.set(t.repo, []);
-      byRepoSocial.get(t.repo).push(t);
+    const freshTasks = [...taskMap.values()].filter((t) => !t._skipAnalysis);
+    const byRepoGroup = new Map();
+    for (const t of freshTasks) {
+      const rk = `${Math.floor((t.priority || 0) / 10)}:${t.repo}`;
+      if (!byRepoGroup.has(rk)) byRepoGroup.set(rk, []);
+      byRepoGroup.get(rk).push(t);
     }
-    const repoGroups = [...byRepoSocial.values()].sort((a, b) => b[0].mentionsMap.size - a[0].mentionsMap.size || (b[0].meta.stars || 0) - (a[0].meta.stars || 0));
+    const repoGroups = [...byRepoGroup.values()].sort((a, b) =>
+      (b[0].priority || 0) - (a[0].priority || 0) ||
+      b[0].mentionsMap.size - a[0].mentionsMap.size ||
+      (b[0].meta.stars || 0) - (a[0].meta.stars || 0)
+    );
     const maxSkills = options.maxSkills || 480;
     const interleavedSocial = [];
-    for (let round = 0; round < 24 && interleavedSocial.length < maxSkills; round++) {
+    for (let round = 0; round < 64 && interleavedSocial.length < maxSkills; round++) {
       for (const g of repoGroups) {
         if (g[round]) interleavedSocial.push(g[round]);
         if (interleavedSocial.length >= maxSkills) break;
       }
     }
-    githubTasks.sort((a, b) => (b.meta.stars || 0) - (a.meta.stars || 0));
-    const finalTasks = [...interleavedSocial, ...githubTasks].slice(0, maxSkills);
+    const finalTasks = interleavedSocial.slice(0, maxSkills);
 
     setStage("analyzing", `阅读 SKILL.md 并生成档案 (0/${finalTasks.length})`);
     let analyzedDone = 0;
@@ -560,7 +606,7 @@ export async function runPipeline(options = {}) {
           markRetryTask("skill", task.targetKey, task.attempts, "SKILL.md fetch empty or too short");
           return;
         }
-        const metaNorm = { fullName: task.meta.fullName || task.repo, stars: task.meta.stars || 0, language: task.meta.language || "", description: task.meta.description || "", pushedAt: task.meta.pushedAt };
+        const metaNorm = { fullName: task.meta.fullName || task.repo, stars: task.meta.stars || 0, language: task.meta.language || "", description: task.meta.description || "", pushedAt: task.meta.pushedAt, defaultBranch: branch };
         const profile = await doAnalyzeSkill(task.repo, task.path, mdText, metaNorm, { signal });
         throwIfCancelled();
         if (!profile) {

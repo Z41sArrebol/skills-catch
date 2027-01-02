@@ -1045,6 +1045,7 @@ export class LocalHybridIndex {
   query(queryText, options = {}) {
     const semanticById = options.semanticById instanceof Map ? options.semanticById : null;
     const intent = parseQueryStructure(queryText);
+    intent.ecoBrowse = detectEcoBrowseQuery(queryText);
     // "帮我找一个能处理 PDF 的 skill" asks for a discovery skill, not a PDF renderer:
     // X inside "处理 X 的 skill" must not become a hard format constraint on find-skills.
     const explicitSkillDiscovery = /(?:找找|找一找|寻找|搜罗)[^。；]{0,24}(?:skill|技能)|(?:有没有|有哪些|帮我找|给我找).{0,14}现成.{0,20}(?:skill|技能)|(?:推荐|安装)\s*(?:一个\s*)?(?:skill|技能包)(?:\s|吗|？|\?|$)|(?:skill|技能)(?:推荐|安装指南|排行榜)/i.test(intent.q);
@@ -1873,6 +1874,86 @@ export function rankByRelevanceBands(pool) {
   return [...pool].sort((a, b) => b.scores.total - a.scores.total || b.scores.relevance - a.scores.relevance);
 }
 
+function detectEcoBrowseQuery(queryText) {
+  let s = String(queryText || "").toLowerCase().trim();
+  if (!s || s.length > 40) return null;
+  const tokens = [];
+  s = s.replace(/([a-z]+)/g, (raw) => {
+    const parts = raw.match(/claude|codex|skills|skill/g);
+    const compact = (parts || []).join("");
+    if (parts && parts.length >= 1 && compact === raw) {
+      tokens.push(...parts);
+      return " ";
+    }
+    tokens.push(raw);
+    return " ";
+  });
+  const cjkOnly = s.replace(/[\s\p{P}\p{S}]+/gu, "");
+  if (cjkOnly) {
+    const cleaned = cjkOnly.replace(/技能包|技能|推荐|有哪些|好用的|官方|的|什么|求推荐|求|找一下|找找|找|哪个|哪些|好用的/g, "");
+    if (cleaned) return null;
+  }
+  const allowed = new Set(["claude", "codex", "skills", "skill"]);
+  if (!tokens.length || tokens.some((t) => !allowed.has(t))) return null;
+  const hasClaude = tokens.includes("claude");
+  const hasCodex = tokens.includes("codex");
+  const hasSkill = tokens.includes("skill") || tokens.includes("skills");
+  if (!hasSkill || (!hasClaude && !hasCodex)) return null;
+  return { client: hasClaude && hasCodex ? "both" : (hasClaude ? "claude" : "codex") };
+}
+
+function scoreEcoBrowseCandidate(row, p, eco) {
+  if (!row || row.risk_level === "high" || ["needs_review", "deleted", "stale"].includes(row.verification_state)) return null;
+  const repo = String(row.repo || "").toLowerCase();
+  const name = String(row.name || "").toLowerCase();
+  const hay = `${name} ${row.tags || ""} ${row.needs || ""} ${row.summary || ""} ${repo}`.toLowerCase();
+  const claudeOfficial = /^anthropics\//.test(repo);
+  const codexOfficial = /^openai\/(skills|plugins|codex)$/.test(repo);
+  const isOfficial = eco.client === "codex" ? codexOfficial : (eco.client === "claude" ? claudeOfficial : (claudeOfficial || codexOfficial));
+  const hasClaudeRef = /claude|anthropic|\.claude\//.test(hay);
+  const hasCodexRef = /codex|openai/.test(hay);
+  const clientMatch = eco.client === "claude" ? hasClaudeRef : eco.client === "codex" ? hasCodexRef : (hasClaudeRef || hasCodexRef);
+  const hasSkillRef = /\bskills?\b|技能/.test(hay);
+  if (!isOfficial && !(clientMatch && hasSkillRef)) return null;
+  if (eco.client === "claude" && codexOfficial && !claudeOfficial) return null;
+  if (eco.client === "codex" && claudeOfficial && !codexOfficial && !hasCodexRef) return null;
+
+  const clientLabel = eco.client === "claude" ? "Claude" : eco.client === "codex" ? "Codex" : "Claude / Codex";
+  const isCreatorOrMeta = /(^|[-_])(find-skills|skill-creator|writing-skills|skill-installer|skill-publisher|create-skill|skills?)([-_]|$)/.test(name);
+  let rel;
+  if (isOfficial) {
+    rel = 0.84;
+    if (name === "skill-creator" || name === "pdf" || name === "pptx" || name === "xlsx" || name === "docx" || name === "frontend-design") rel += 0.03;
+  } else {
+    rel = isCreatorOrMeta ? 0.72 : 0.58;
+    if (p.bm25.claude || p.bm25.codex) rel += Math.min(0.06, Math.max(p.bm25.claude || 0, p.bm25.codex || 0) * 0.003);
+  }
+  if (p.nonCanonical) rel *= 0.88;
+  const rel100 = Math.round(Math.max(42, Math.min(95, rel * 95)));
+  const terms = isOfficial ? [clientLabel, "官方技能库"] : [clientLabel, "技能扩展"];
+  return {
+    p,
+    rel,
+    rel100,
+    semanticBoosted: false,
+    sharedConcepts: [],
+    lexHits: ["skills"],
+    shownTerms: [],
+    ecoTerms: terms,
+    reasonText: isOfficial ? `${clientLabel} 官方维护的技能库成员` : `社区中面向 ${clientLabel} 的技能扩展`,
+    weakLexicalOnly: false,
+    partialTermCoverage: false,
+    recognizeGap: false,
+    lexCoverage: 1,
+    capCoverage: 1,
+    medMiss: false,
+    excluded: false,
+    unmetConstraints: [],
+    directionMismatch: false,
+    directionPartial: false,
+  };
+}
+
 // Single shared local search pipeline used by BOTH production /api/search and eval-skillbench.
 // Hard filters run BEFORE candidate truncation; soft relevance floor relaxes (with
 // matchStrength=weak) to backfill candidates, never relaxing hard constraints.
@@ -1882,8 +1963,11 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
     candidateLimit = 48, filters = null, poolLimit = null, backfill = true,
   } = options;
   const index = prebuiltIndex || new LocalHybridIndex(rows.map((r) => buildSkillProfile(r)));
-  const { intent, scored } = index.query(queryText, { semanticById: options.semanticById || null });
   const byId = new Map(rows.map((r) => [r.id, r]));
+  const { intent, scored: baseScored } = index.query(queryText, { semanticById: options.semanticById || null });
+  const scored = intent.ecoBrowse
+    ? index.profiles.map((p) => scoreEcoBrowseCandidate(byId.get(p.id), p, intent.ecoBrowse)).filter(Boolean)
+    : baseScored;
 
   const buildPool = (relFloor, rel100Floor, { isBackfill = false } = {}) => {
     const out = [];
@@ -1894,7 +1978,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
       if (isBackfill && !(s.sharedConcepts || []).length && (s.lexHits || []).length < 2) continue;
       const row = byId.get(s.p.id);
       if (!row) continue;
-      const reason = buildGroundedReasonLocal(row, intent, s.sharedConcepts);
+      const reason = s.reasonText || buildGroundedReasonLocal(row, intent, s.sharedConcepts);
       const item = withUnifiedMatchScore(decorateItem(row, s.rel100, reason), s.rel100);
       if (!matchesRecallFilters(item, row, filters, s.p)) continue;
       item.reason = reason;
@@ -1910,7 +1994,7 @@ export function runLocalSearchCore(queryText, rows, decorateItem, options = {}) 
           fmtLabels.push(FMT_LABEL_MAP[fk] || FILE_FORMATS[fk]?.label || fk);
         }
       }
-      item.matchedTerms = [...new Set([
+      item.matchedTerms = s.ecoTerms ? s.ecoTerms.slice(0, 5) : [...new Set([
         ...s.sharedConcepts.map((c) => CONCEPT_CN_LABELS[c] || c),
         ...fmtLabels,
         ...(s.shownTerms || s.lexHits || []),

@@ -19,10 +19,14 @@ const PLATFORM_TIER = { x: 0, reddit: 0, linuxdo: 1, cursor_forum: 1, openai_for
 export const PLATFORM_PRIORITY = Object.fromEntries(BUILTIN_SOURCES.map((s) => [s.key, PLATFORM_TIER[s.key] ?? 3]));
 
 export const CORE_SKILL_REPOS = [
-  { repo: "anthropics/skills", maxPaths: 24 },
-  { repo: "openai/skills", maxPaths: 22 },
-  { repo: "obra/superpowers", maxPaths: 12 },
-  { repo: "googleworkspace/cli", maxPaths: 8 },
+  { repo: "anthropics/skills", priority: 60 },
+  { repo: "anthropics/claude-plugins-official", priority: 55 },
+  { repo: "anthropics/knowledge-work-plugins", priority: 52 },
+  { repo: "openai/skills", priority: 55 },
+  { repo: "openai/plugins", priority: 50 },
+  { repo: "openai/codex", priority: 45 },
+  { repo: "obra/superpowers", priority: 44 },
+  { repo: "googleworkspace/cli", priority: 40 },
 ];
 
 export async function collectCodeSearchSeeds(signal, logger = () => {}) {
@@ -47,7 +51,7 @@ function builtinRunner(key, rec) {
   switch (key) {
     case "x": return (sig, l, ctx) => crawlX(sig, l, ctx);
     case "reddit": return (sig, l, ctx) => crawlReddit(sig, l, ctx);
-    case "github": return async (sig, l) => [...await crawlGithubIssues(sig, l), ...await crawlGithubRepos(sig, l)];
+    case "github": return async (sig, l, ctx) => [...await crawlGithubIssues(sig, l), ...await crawlGithubRepos(sig, l, ctx)];
     case "hackernews": return (sig, l) => crawlHN(sig, l);
     case "linuxdo": return (sig, l, ctx) => crawlLinuxDo(sig, l, ctx);
     case "cursor_forum": return (sig, l, ctx) => crawlDiscourseCommunity("cursor_forum", sig, l, ctx);

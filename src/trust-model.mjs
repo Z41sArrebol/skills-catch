@@ -100,12 +100,12 @@ export function getSkillInstallSelector(row) {
   return fm.name || (row.path === "SKILL.md" ? null : String(row.path || "").split("/").slice(-2, -1)[0]);
 }
 
-export function buildCanonicalInstallCmd(repo, skillPath, skillMd = "") {
+export function buildCanonicalInstallCmd(repo, skillPath, skillMd = "", branch = "main") {
   const r = String(repo || "").toLowerCase();
-  if (skillPath === "SKILL.md") return `npx skills add ${r} --copy`;
-  const leaf = getSkillInstallSelector({ path: skillPath, skill_md: skillMd, repo: r }) || getSkillDirName({ repo: r, path: skillPath });
-  const safeLeaf = /^[A-Za-z0-9._-]+$/.test(leaf) ? leaf : getSkillDirName({ repo: r, path: skillPath, skill_md: skillMd });
-  return `npx skills add ${r} --skill ${safeLeaf} --copy`;
+  const cleanBranch = encodeURIComponent(String(branch || "main").trim() || "main");
+  if (!skillPath || skillPath === "SKILL.md") return `npx skills add ${r} --copy`;
+  const dir = String(skillPath).replace(/\/SKILL\.md$/i, "").split("/").map(encodeURIComponent).join("/");
+  return `npx skills add https://github.com/${r}/tree/${cleanBranch}/${dir} --copy`;
 }
 
 const SAFE_INSTALL_RE = /^(?:npx(?:\s+-y)?|pnpm\s+dlx|bunx|bun\s+x|npm\s+exec(?:\s+--)?)\s+(?:skills(?:@[\w.-]+)?)\s+add\s+\S+|^git\s+clone\s+https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?/;
@@ -154,8 +154,9 @@ export function checkInstallCommandStatic(cmd, repo, skillPath, skillMd = "") {
   }
 
   const expectedSelector = getSkillInstallSelector({ path: skillPath, skill_md: skillMd, repo });
-  if (skillsMatch && skillPath !== "SKILL.md" && !selector) {
-    warnings.push("子目录技能未显式指定 --skill，多技能仓库执行时可能出现交互选择");
+  const treeSubpathMatch = skillsMatch ? String(raw).match(/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/tree\/[^/\s]+\/([^\s]+)/i) : null;
+  if (skillsMatch && skillPath !== "SKILL.md" && !selector && !treeSubpathMatch) {
+    warnings.push("子目录技能未显式指定目录或 --skill，多技能仓库执行时可能出现同名歧义");
   } else if (selector && expectedSelector && selector !== expectedSelector && selector !== skillPath.split("/").slice(-2, -1)[0]) {
     warnings.push(`命令选择器为 ${selector}，frontmatter name 为 ${expectedSelector}`);
   }

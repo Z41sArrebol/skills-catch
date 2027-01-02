@@ -6,9 +6,17 @@ let cachedToken = null;
 let lastCodeSearchAt = 0;
 let githubApiCallsTotal = 0;
 let githubRateLimitedTotal = 0;
+const githubRateBuckets = { core: null, search: null };
 
 export function getGithubUsageStats() {
-  return { apiCalls: githubApiCallsTotal, rateLimited: githubRateLimitedTotal };
+  return {
+    apiCalls: githubApiCallsTotal,
+    rateLimited: githubRateLimitedTotal,
+    rateLimit: {
+      core: githubRateBuckets.core ? { ...githubRateBuckets.core } : null,
+      search: githubRateBuckets.search ? { ...githubRateBuckets.search } : null,
+    },
+  };
 }
 
 export function getGithubToken() {
@@ -128,6 +136,16 @@ export async function ghFetch(endpoint, raw = false, signal) {
   }
   const text = await res.text();
   if (res.status === 429 || (res.status === 403 && /rate limit/i.test(text.slice(0, 500)))) githubRateLimitedTotal++;
+  const remaining = Number(res.headers.get("x-ratelimit-remaining"));
+  if (Number.isFinite(remaining) && res.headers.get("x-ratelimit-remaining") !== null) {
+    const resource = String(res.headers.get("x-ratelimit-resource") || (endpoint.startsWith("/search/") ? "search" : "core")).toLowerCase();
+    const bucket = resource === "core" ? "core" : "search";
+    githubRateBuckets[bucket] = {
+      remaining,
+      limit: Number(res.headers.get("x-ratelimit-limit")) || 0,
+      reset: Number(res.headers.get("x-ratelimit-reset")) || 0,
+    };
+  }
   return { status: res.status, text, headers: res.headers };
 }
 
@@ -157,12 +175,13 @@ export async function fetchRawReadme(fullName, filePath, options = {}) {
   return "";
 }
 
-const IGNORE_SKILL_DIRS = /(^|\/)(node_modules|\.git|\.repos|vendor|third[_-]?party|fixtures?|__tests__|test|tests)(\/|$)/i;
+const IGNORE_SKILL_DIRS = /(^|\/)(node_modules|\.git|\.repos|vendor|third[_-]?party|fixtures?|test-fixtures?|__tests__|test|tests)(\/|$)/i;
 
 function isCandidateSkillPath(p) {
   if (!/(^|\/)SKILL\.md$/.test(p)) return false;
   if (IGNORE_SKILL_DIRS.test(p)) return false;
-  if (/(^|\/)(templates?|boilerplate|examples?)\/[^/]*\/SKILL\.md$/i.test(p)) return false;
+  if (p.split("/").some((seg) => seg.endsWith(".in") || seg.endsWith(".out"))) return false;
+  if (/(^|\/)(templates?|boilerplate|examples?)(\/SKILL\.md$|\/[^/]+\/SKILL\.md$)/i.test(p)) return false;
   return true;
 }
 

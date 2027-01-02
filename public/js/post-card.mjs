@@ -59,6 +59,9 @@ function metricHtml(iconName, label, value, tip) {
 function postMetricsHtml(p) {
   const score = Number(p.score || 0);
   const out = [];
+  if (Number(p.dupCount || 0) > 0) {
+    out.push(metricHtml("copy", "同源", `+${fmtNum(p.dupCount)}`, `另有 ${p.dupCount} 个账号发布相同文案，已合并为一条且口碑只计一次`));
+  }
   if (p.platform === "github") {
     if (p.id.startsWith("ghissue:") || p.id.startsWith("ghdisc:")) {
       out.push(metricHtml("message-circle", "评论", fmtNum(p.comments ?? score), "该 Issue 的评论数"));

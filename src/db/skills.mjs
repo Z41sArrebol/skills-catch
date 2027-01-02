@@ -10,6 +10,7 @@ import {
 } from "../trust-model.mjs";
 import { summarizeRiskScan, normalizeStoredRiskScan, RISK_LEVEL_META, RISK_SCAN_VERSION } from "../risk-scan.mjs";
 import { tweetCreatedAt } from "../crawlers/common.mjs";
+import { sharedClusterKeyForPost } from "../post-cluster.mjs";
 
 function safeJson(str, fallback) {
   try { return JSON.parse(str || "") ?? fallback; } catch { return fallback; }
@@ -68,9 +69,10 @@ function postContentHash(p) {
 export function upsertPost(p) {
   const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
   const contentHash = postContentHash(p);
+  const clusterKey = sharedClusterKeyForPost(p);
   db.prepare(`
-    INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed, source_key, content_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+    INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed, source_key, content_hash, cluster_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -83,12 +85,14 @@ export function upsertPost(p) {
       fetched_at = excluded.fetched_at,
       source_key = COALESCE(NULLIF(excluded.source_key, ''), posts.source_key),
       content_hash = excluded.content_hash,
+      cluster_key = CASE WHEN excluded.cluster_key != '' THEN excluded.cluster_key ELSE posts.cluster_key END,
       processed = CASE WHEN posts.processed = 0 OR excluded.content_hash != COALESCE(posts.processed_hash, '') THEN 0 ELSE 1 END
   `).run(
     p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
     String(p.content || "").slice(0, 14000), p.score || 0,
     p.stars ?? null, p.likes ?? null, p.comments ?? null,
     createdAt, new Date().toISOString(), String(p.sourceKey || p.source_key || ""), String(contentHash),
+    clusterKey,
   );
 }
 
@@ -96,9 +100,10 @@ export function upsertPostToTable(table, runId, p) {
   const now = new Date().toISOString();
   const createdAt = p.platform === "x" ? tweetCreatedAt(p.id, p.created_at) : (p.created_at || null);
   const contentHash = postContentHash(p);
+  const clusterKey = sharedClusterKeyForPost(p);
   db.prepare(`
-    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, source_key, content_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO ${table} (run_id, id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, source_key, content_hash, cluster_key)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(run_id, id) DO UPDATE SET
       title = excluded.title,
       author = excluded.author,
@@ -110,12 +115,14 @@ export function upsertPostToTable(table, runId, p) {
       created_at = COALESCE(excluded.created_at, ${table}.created_at),
       fetched_at = excluded.fetched_at,
       source_key = COALESCE(NULLIF(excluded.source_key, ''), ${table}.source_key),
-      content_hash = excluded.content_hash
+      content_hash = excluded.content_hash,
+      cluster_key = CASE WHEN excluded.cluster_key != '' THEN excluded.cluster_key ELSE ${table}.cluster_key END
   `).run(
     runId, p.id, p.platform, String(p.title || "").slice(0, 300), p.url, String(p.author || "").slice(0, 64),
     String(p.content || "").slice(0, 14000), p.score || 0,
     p.stars ?? null, p.likes ?? null, p.comments ?? null,
     createdAt, now, String(p.sourceKey || p.source_key || ""), String(contentHash),
+    clusterKey,
   );
 }
 
@@ -685,64 +692,131 @@ export function listSkillsForSearch() {
 
 function rebuildSkillSocialMetrics() {
   const map = new Map();
-  for (const r of db.prepare(`
-    SELECT m.skill_id AS skillId,
-      COUNT(DISTINCT m.post_id) AS mentionsCount,
-      COUNT(DISTINCT p.platform) AS platformCount,
-      COUNT(DISTINCT p.author) AS authorCount,
-      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.author END) AS socialAuthors,
-      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.platform END) AS socialPlatforms,
-      COALESCE(SUM(p.score), 0) AS engagement,
-      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN COALESCE(p.likes, p.score, 0) * 1.0 / MAX(1.0, sq.cnt * 0.5) ELSE 0 END), 0) AS weightedEngagement,
-      COALESCE(SUM(CASE WHEN sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN 1.0 / sq.cnt ELSE 0 END), 0) AS specificMentions,
-      COALESCE(SUM(CASE WHEN sq.cnt <= 10 AND p.author NOT LIKE '%[bot]' THEN EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) * CASE WHEN COALESCE(sh.participation, 'editorial') = 'editorial' THEN 1.0 ELSE 0.25 END ELSE 0 END), 0) AS recencyWeight
+  const skillsByRepo = new Map();
+  for (const sk of db.prepare("SELECT id, LOWER(repo) AS repoLow FROM skills WHERE duplicate_of IS NULL").all()) {
+    if (!skillsByRepo.has(sk.repoLow)) skillsByRepo.set(sk.repoLow, []);
+    skillsByRepo.get(sk.repoLow).push(sk.id);
+  }
+
+  const acc = new Map();
+  const getAcc = (skillId) => {
+    let a = acc.get(skillId);
+    if (!a) {
+      a = {
+        mentionsCount: 0, platformCount: 0, authorCount: 0, engagement: 0,
+        specificPostIds: new Set(), platformsSet: new Set(), authorsSet: new Set(),
+        groups: new Map(), clusterPosts: new Map(), repoPostIds: new Set(),
+      };
+      acc.set(skillId, a);
+    }
+    return a;
+  };
+  const groupOf = (r) => (r.clusterKey ? `c:${r.clusterKey}` : `a:${String(r.author || r.postId).toLowerCase()}`);
+  const noteClusterPost = (a, r) => {
+    if (!r.clusterKey) return;
+    a.clusterPosts.set(r.clusterKey, (a.clusterPosts.get(r.clusterKey) || 0) + 1);
+  };
+
+  const specificRows = db.prepare(`
+    SELECT m.skill_id AS skillId, m.post_id AS postId, p.platform, p.author, p.score, p.likes, p.created_at, p.fetched_at,
+      p.cluster_key AS clusterKey, COALESCE(sh.participation, 'editorial') AS participation,
+      sq.cnt AS linkedSkillCount,
+      EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) AS recency
     FROM mentions m JOIN posts p ON p.id = m.post_id
     LEFT JOIN source_health sh ON sh.source = COALESCE(NULLIF(p.source_key, ''), p.platform)
     JOIN (SELECT post_id, COUNT(DISTINCT skill_id) AS cnt FROM mentions GROUP BY post_id) sq ON sq.post_id = m.post_id
-    GROUP BY m.skill_id
-  `).all()) {
-    map.set(r.skillId, r);
-  }
+  `).all();
   const platforms = new Map();
-  for (const r of db.prepare("SELECT DISTINCT m.skill_id AS skillId, p.platform FROM mentions m JOIN posts p ON p.id = m.post_id WHERE p.id NOT LIKE 'ghrepo:%'").all()) {
-    if (!platforms.has(r.skillId)) platforms.set(r.skillId, []);
-    platforms.get(r.skillId).push(r.platform);
+  for (const r of specificRows) {
+    const a = getAcc(r.skillId);
+    a.specificPostIds.add(r.postId);
+    a.platformsSet.add(r.platform);
+    a.authorsSet.add(r.author);
+    a.engagement += Number(r.score || 0);
+    if (r.postId && !r.postId.startsWith("ghrepo:")) {
+      if (!platforms.has(r.skillId)) platforms.set(r.skillId, []);
+      const arr = platforms.get(r.skillId);
+      if (!arr.includes(r.platform)) arr.push(r.platform);
+    }
+    noteClusterPost(a, r);
+    const gk = groupOf(r);
+    let g = a.groups.get(gk);
+    if (!g) a.groups.set(gk, (g = { specificEditorial: false, platform: r.platform, eng: 0, spec: 0, rec: 0, repoOnly: false, repoRec: 0, repoLikes: 0 }));
+    const isBot = String(r.author || "").includes("[bot]");
+    const isEditorial = r.participation === "editorial" && !String(r.postId).startsWith("ghrepo:");
+    if (isEditorial && !isBot) g.specificEditorial = true;
+    if (isEditorial && !isBot && r.linkedSkillCount <= 10) {
+      const likes = Number(r.likes ?? r.score ?? 0) || 0;
+      g.eng = Math.max(g.eng, likes * 1.0 / Math.max(1, r.linkedSkillCount * 0.5));
+      g.spec = Math.max(g.spec, 1 / r.linkedSkillCount);
+    }
+    if (!isBot && r.linkedSkillCount <= 10) {
+      g.rec = Math.max(g.rec, (Number(r.recency) || 0) * (isEditorial ? 1 : 0.25));
+    }
   }
 
-  const repoAgg = new Map();
-  for (const r of db.prepare(`
-    SELECT LOWER(rm.repo) AS repoLow,
-      COUNT(DISTINCT rm.post_id) AS repoPosts,
-      COUNT(DISTINCT CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN p.author END) AS repoAuthors,
-      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) ELSE 0 END), 0) AS repoRecency,
-      COALESCE(SUM(CASE WHEN p.id NOT LIKE 'ghrepo:%' AND p.author NOT LIKE '%[bot]' AND COALESCE(sh.participation, 'editorial') = 'editorial' THEN COALESCE(p.likes, p.score, 0) ELSE 0 END), 0) AS repoLikes
-    FROM repo_mentions rm
-    JOIN posts p ON p.id = rm.post_id
+  const repoRows = db.prepare(`
+    SELECT LOWER(rm.repo) AS repoLow, rm.post_id AS postId, p.platform, p.author, p.likes, p.score,
+      p.cluster_key AS clusterKey, COALESCE(sh.participation, 'editorial') AS participation,
+      EXP(-(julianday('now') - julianday(COALESCE(p.created_at, p.fetched_at))) / 90.0) AS recency
+    FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id
     LEFT JOIN source_health sh ON sh.source = COALESCE(NULLIF(p.source_key, ''), p.platform)
-    GROUP BY LOWER(rm.repo)
-  `).all()) {
-    repoAgg.set(r.repoLow, { ...r, platforms: [], socialPlatforms: new Set() });
-  }
-  for (const r of db.prepare("SELECT DISTINCT LOWER(rm.repo) AS repoLow, p.platform FROM repo_mentions rm JOIN posts p ON p.id = rm.post_id").all()) {
-    const agg = repoAgg.get(r.repoLow);
-    if (!agg) continue;
-    if (!agg.platforms.includes(r.platform)) agg.platforms.push(r.platform);
-  }
-  for (const sk of db.prepare("SELECT id, LOWER(repo) AS repoLow FROM skills WHERE duplicate_of IS NULL").all()) {
-    const agg = repoAgg.get(sk.repoLow);
-    const cur = map.get(sk.id);
-    if (!agg) {
-      if (cur) cur.repoMentionsCount = 0;
-      continue;
+  `).all();
+  for (const r of repoRows) {
+    const skillIds = skillsByRepo.get(r.repoLow) || [];
+    const isBot = String(r.author || "").includes("[bot]");
+    const isEditorial = r.participation === "editorial" && !String(r.postId).startsWith("ghrepo:");
+    const gk = groupOf(r);
+    for (const skillId of skillIds) {
+      const a = getAcc(skillId);
+      a.repoPostIds.add(r.postId);
+      if (!a.specificPostIds.has(r.postId)) noteClusterPost(a, r);
+      let g = a.groups.get(gk);
+      if (!g) a.groups.set(gk, (g = { specificEditorial: false, platform: r.platform, eng: 0, spec: 0, rec: 0, repoOnly: false, repoRec: 0, repoLikes: 0 }));
+      if (!a.specificPostIds.has(r.postId)) g.repoOnly = true;
+      if (isEditorial && !isBot) {
+        g.repoRec = Math.max(g.repoRec, Number(r.recency) || 0);
+        g.repoLikes = Math.max(g.repoLikes, Number(r.likes ?? r.score ?? 0) || 0);
+      }
     }
-    const base = cur || { mentionsCount: 0, platformCount: 0, authorCount: 0, socialAuthors: 0, socialPlatforms: 0, engagement: 0, weightedEngagement: 0, specificMentions: 0, recencyWeight: 0 };
-    map.set(sk.id, {
-      ...base,
-      socialAuthors: Number(base.socialAuthors || 0) + Math.min(agg.repoAuthors, 8) * 0.35,
-      socialPlatforms: Number(base.socialPlatforms || 0),
-      recencyWeight: Number(base.recencyWeight || 0) + Math.min(agg.repoRecency, 12) * 0.18,
-      weightedEngagement: Number(base.weightedEngagement || 0) + Math.min(agg.repoLikes, 5000) * 0.03,
-      repoMentionsCount: agg.repoPosts,
+  }
+
+  for (const [skillId, a] of acc) {
+    let specificAuthors = 0;
+    let repoOnlyAuthors = 0;
+    const socialPlatforms = new Set();
+    let weightedEngagement = 0;
+    let specificMentions = 0;
+    let recencyWeight = 0;
+    let repoOnlyRecency = 0;
+    let repoOnlyLikes = 0;
+    let dupCount = 0;
+    for (const c of a.clusterPosts.values()) if (c > 1) dupCount += c - 1;
+    for (const g of a.groups.values()) {
+      if (g.specificEditorial) {
+        specificAuthors++;
+        socialPlatforms.add(g.platform);
+        weightedEngagement += g.eng;
+        specificMentions += g.spec;
+        recencyWeight += g.rec;
+      } else if (g.repoOnly) {
+        repoOnlyAuthors++;
+        repoOnlyRecency += g.repoRec;
+        repoOnlyLikes += g.repoLikes;
+      }
+    }
+    map.set(skillId, {
+      mentionsCount: a.specificPostIds.size,
+      platformCount: a.platformsSet.size,
+      authorCount: a.authorsSet.size,
+      socialAuthors: specificAuthors + Math.min(repoOnlyAuthors, 8) * 0.35,
+      socialPlatforms: socialPlatforms.size,
+      engagement: a.engagement,
+      weightedEngagement: weightedEngagement + Math.min(repoOnlyLikes, 5000) * 0.03,
+      specificMentions,
+      recencyWeight: recencyWeight + Math.min(repoOnlyRecency, 12) * 0.18,
+      spreadBonus: Math.min(5, Math.log2(1 + dupCount) * 2),
+      repoMentionsCount: a.repoPostIds.size,
     });
   }
   metricsCache = { at: Date.now(), map, platforms };

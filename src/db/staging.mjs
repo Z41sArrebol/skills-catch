@@ -162,10 +162,10 @@ export function getStagedTasks(runId, kind = "") {
 
 export function getUnprocessedPostsWithStaged(runId, limit = 900) {
   return db.prepare(`
-    SELECT id, platform, title, url, author, content, score, created_at, fetched_at, source_key, 0 AS processed
+    SELECT id, platform, title, url, author, content, score, created_at, fetched_at, source_key, cluster_key, 0 AS processed
     FROM posts WHERE processed = 0
     UNION
-    SELECT s.id, s.platform, s.title, s.url, s.author, s.content, s.score, s.created_at, s.fetched_at, s.source_key, 0 AS processed
+    SELECT s.id, s.platform, s.title, s.url, s.author, s.content, s.score, s.created_at, s.fetched_at, s.source_key, s.cluster_key, 0 AS processed
     FROM posts_stage s
     WHERE s.run_id = ? AND NOT EXISTS (
       SELECT 1 FROM posts p WHERE p.id = s.id AND p.processed = 1
@@ -222,8 +222,8 @@ export function publishRunStaging(runId, { mentionProvenanceFilter = true, recon
 
     const stagedPosts = db.prepare("SELECT * FROM posts_stage WHERE run_id = ?").all(runId);
     const insPost = db.prepare(`
-      INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed, source_key, content_hash, processed_hash)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
+      INSERT INTO posts (id, platform, title, url, author, content, score, stars, likes, comments, created_at, fetched_at, processed, source_key, content_hash, processed_hash, cluster_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title, author = excluded.author, content = excluded.content,
         score = excluded.score, fetched_at = excluded.fetched_at,
@@ -233,13 +233,14 @@ export function publishRunStaging(runId, { mentionProvenanceFilter = true, recon
         comments = COALESCE(excluded.comments, posts.comments),
         source_key = COALESCE(NULLIF(excluded.source_key, ''), posts.source_key),
         content_hash = excluded.content_hash,
+        cluster_key = CASE WHEN excluded.cluster_key != '' THEN excluded.cluster_key ELSE posts.cluster_key END,
         processed = CASE WHEN excluded.content_hash != COALESCE(posts.processed_hash, '') THEN 0 ELSE posts.processed END
     `);
     for (const p of stagedPosts) {
       insPost.run(
         p.id, p.platform, p.title, p.url, p.author, p.content, p.score,
         p.stars ?? null, p.likes ?? null, p.comments ?? null, p.created_at, p.fetched_at,
-        p.source_key || "", p.content_hash || "",
+        p.source_key || "", p.content_hash || "", p.cluster_key || "",
       );
     }
 

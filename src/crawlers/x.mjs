@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core";
 import { httpText, httpJson, httpRequest, sleep, findChromeExecutable, config } from "../env.mjs";
-import { getGithubToken } from "../github.mjs";
+import { getGithubToken, extractGithubUrls } from "../github.mjs";
 import { isAbortError, makeAbortError, sleepOrAbort, throwIfAborted, errorKind, tweetCreatedAt } from "./common.mjs";
 
 const README_QUERIES = [
@@ -44,7 +44,7 @@ export function extractStatusIds(text) {
   return [...ids];
 }
 
-export async function discoverViaGithubReadmes(onLog = () => {}, signal) {
+export async function discoverViaGithubReadmes(onLog = () => {}, signal, stopAtMs = Infinity) {
   const found = new Set();
   const token = getGithubToken();
   if (!token) {
@@ -53,6 +53,7 @@ export async function discoverViaGithubReadmes(onLog = () => {}, signal) {
   }
   for (const q of README_QUERIES) {
     throwIfAborted(signal);
+    if (Date.now() > stopAtMs) break;
     try {
       const resp = await httpRequest(
         `https://api.github.com/search/code?q=${encodeURIComponent(q)}&per_page=40`,
@@ -127,7 +128,7 @@ export async function searchYahooJp(query, signal, onLog = () => {}) {
 
 const UA_CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-async function discoverViaYahooJpBrowser(queries, signal, onLog) {
+async function discoverViaYahooJpBrowser(queries, signal, onLog, stopAtMs = Infinity) {
   const ids = new Set();
   const executablePath = findChromeExecutable();
   if (!executablePath) throw new Error("Chrome/Chromium not found for Yahoo browser fallback");
@@ -145,6 +146,7 @@ async function discoverViaYahooJpBrowser(queries, signal, onLog) {
     let okPages = 0;
     for (const q of queries) {
       throwIfAborted(signal);
+      if (Date.now() > stopAtMs) break;
       try {
         await page.goto(`https://search.yahoo.co.jp/search?p=${encodeURIComponent(q)}&n=20&ei=UTF-8`, { waitUntil: "domcontentloaded", timeout: 20000 });
         await sleepOrAbort(1500, signal);
@@ -171,9 +173,12 @@ async function discoverViaYahooJpBrowser(queries, signal, onLog) {
 }
 
 function tweetToPost(t, fallbackId, fallbackUser) {
-  const id = String(t.id || fallbackId);
-  const user = t.author?.screen_name || fallbackUser || "i";
-  const rawBody = t.text || t.raw_text?.text || "";
+  const rt = t.retweet && typeof t.retweet === "object" ? t.retweet : null;
+  const src = rt || t;
+  const id = String(src.id || fallbackId);
+  const user = src.author?.screen_name || fallbackUser || "i";
+  const rawBody = src.text || src.raw_text?.text || "";
+  if (!rt && /^RT\s+@[A-Za-z0-9_]+/i.test(rawBody.trim()) && !t.quote) return null;
   const facetUrls = (t.raw_text?.facets || []).filter((f) => f.type === "url" && f.replacement).map((f) => f.replacement);
   const expanded = expandTweetUrls(rawBody, t.raw_text?.facets || []);
   const parts = [expanded];
@@ -209,14 +214,17 @@ function tweetToPost(t, fallbackId, fallbackUser) {
   };
 }
 
-function parseGqlTweets(node, out) {
+export function parseGqlTweets(node, out) {
   if (!node || typeof node !== "object") return;
   if (node.__typename === "Tweet" && (node.rest_id || node.legacy?.full_text) && (node.legacy || node.note_tweet)) {
     try {
-      const legacy = node.legacy || {};
-      const userResult = node.core?.user_results?.result;
+      const outerLegacy = node.legacy || {};
+      const rtNode = outerLegacy.retweeted_status_result?.result?.tweet || outerLegacy.retweeted_status_result?.result;
+      const target = rtNode?.legacy ? rtNode : node;
+      const legacy = target.legacy || {};
+      const userResult = target.core?.user_results?.result;
       const screenName = userResult?.core?.screen_name || userResult?.legacy?.screen_name || "i";
-      const fullText = node.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || "";
+      const fullText = target.note_tweet?.note_tweet_results?.result?.text || legacy.full_text || "";
       const urls = (legacy.entities?.urls || []).map((u) => u.expanded_url).filter(Boolean);
       let expandedText = fullText;
       for (const u of legacy.entities?.urls || []) {
@@ -224,7 +232,7 @@ function parseGqlTweets(node, out) {
           expandedText = expandedText.split(u.url).join(u.expanded_url);
         }
       }
-      const articleResult = node.article?.article_results?.result;
+      const articleResult = target.article?.article_results?.result;
       let content = expandedText;
       if (articleResult) {
         content += `\n\n# ${articleResult.title || ""}\n${articleResult.preview_text || ""}`;
@@ -237,11 +245,12 @@ function parseGqlTweets(node, out) {
         }
       }
       if (urls.length) content += "\n" + urls.join("\n");
-      const quoteTweet = node.quoted_status_result?.result;
+      const quoteTweet = target.quoted_status_result?.result;
       if (quoteTweet?.legacy?.full_text) {
-        content += `\n\n[Quoted]: ${quoteTweet.legacy.full_text}`;
+        const qt = quoteTweet.tweet || quoteTweet;
+        content += `\n\n[Quoted]: ${qt.legacy.full_text}`;
       }
-      const restId = String(node.rest_id);
+      const restId = String(target.rest_id || node.rest_id);
       const key = `x:${restId}`;
       if (!out.has(key) && content.length > 20) {
         out.set(key, {
@@ -347,31 +356,45 @@ async function crawlXViaProfiles(signal, onLog, profiles = BASE_PROFILES.slice(0
   return [...out.values()];
 }
 
-async function expandShortLinksHttp(idsText) {
+async function expandShortLinksHttp(idsText, signal) {
   // Kept small: FxTwitter already expands facets; this only resolves leftover t.co links via HEAD redirect.
-  const shortUrls = [...new Set([...String(idsText || "").matchAll(/https?:\/\/t\.co\/[A-Za-z0-9]+/g)].map((m) => m[0]))].slice(0, 12);
+  const shortUrls = [...new Set([...String(idsText || "").matchAll(/https?:\/\/t\.co\/[A-Za-z0-9]+/g)].map((m) => m[0]))].slice(0, 3);
   if (!shortUrls.length) return "";
   const expanded = [];
   await Promise.all(shortUrls.map(async (u) => {
+    if (signal?.aborted) return;
     try {
-      const r = await fetch(u, { method: "HEAD", redirect: "follow", signal: AbortSignal.timeout(5000) });
+      const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500);
+      const r = await fetch(u, { method: "HEAD", redirect: "follow", signal: sig });
       if (r.url && r.url !== u && !r.url.includes("x.com/i/")) expanded.push(r.url);
     } catch {}
   }));
   return expanded.length ? expanded.join("\n") : "";
 }
 
+const X_SKILL_WORD_RE = /skill\.md|skills?\s+add|claude\s+skills?|codex\s+skills?|agent\s+skills?|\bskills?\b|技能/i;
+const X_INSTALL_CMD_RE = /(?:npx|pnpm\s+dlx|bunx)\s+[^\n]{0,40}skills\s+add\b/i;
+
+export function hasActionableXSkillEvidence(p) {
+  const text = `${p?.title || ""}\n${p?.content || ""}`;
+  if (X_INSTALL_CMD_RE.test(text)) return true;
+  return extractGithubUrls(text).length > 0;
+}
+
 export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
   const postsMap = new Map();
   const foundIds = new Set();
   const previewMode = srcCtx?.previewMode === true;
-  const deadline = Date.now() + (previewMode ? 26000 : 250000);
+  const startAt = Date.now();
+  const budgetMs = previewMode ? 26000 : (Number(srcCtx?.deadlineMs || Infinity) || Infinity) - startAt;
+  const effectiveBudget = Number.isFinite(budgetMs) ? Math.min(195000, Math.max(20000, budgetMs)) : 195000;
+  const deadline = startAt + effectiveBudget;
   const knownIds = new Set(Array.isArray(srcCtx.knownPostIds) ? srcCtx.knownPostIds.map((id) => String(id).replace(/^x:/, "")) : []);
   const priorityIds = Array.isArray(srcCtx.priorityStatusIds) ? srcCtx.priorityStatusIds : [];
   for (const id of priorityIds) foundIds.add(String(id));
 
   if (!previewMode) {
-    const fromReadmes = await discoverViaGithubReadmes(onLog, signal);
+    const fromReadmes = await discoverViaGithubReadmes(onLog, signal, startAt + Math.round(effectiveBudget * 0.2));
     if (signal?.aborted) throw makeAbortError();
     for (const id of fromReadmes) foundIds.add(id);
   }
@@ -381,6 +404,8 @@ export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
     'site:x.com "claude skills" 推荐',
     'site:x.com "SKILL.md" 开源',
     'site:x.com "agent skills" github',
+    'site:x.com "codex skills" github',
+    'site:x.com ".agents/skills"',
     'site:x.com "SKILL.md" "github.com" after:' + new Date(Date.now() - 45 * 86400_000).toISOString().slice(0, 10),
   ];
   if (previewMode && !signal?.aborted) {
@@ -388,7 +413,7 @@ export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
     for (const arr of results) for (const id of arr) foundIds.add(id);
   } else if (!signal?.aborted) {
     try {
-      const yahooIds = await discoverViaYahooJpBrowser(yahooQueries, signal, onLog);
+      const yahooIds = await discoverViaYahooJpBrowser(yahooQueries, signal, onLog, startAt + Math.round(effectiveBudget * 0.42));
       for (const id of yahooIds) foundIds.add(id);
     } catch (e) {
       if (isAbortError(e, signal)) throw makeAbortError();
@@ -435,9 +460,9 @@ export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
     onLog("X FxTwitter returned empty payloads for all candidates");
   }
 
-  if (!previewMode && !signal?.aborted && Date.now() - (deadline - 250000) < 160000) {
+  if (!previewMode && !signal?.aborted && Date.now() < deadline - 65000) {
     try {
-      const profilePosts = await crawlXViaProfiles(signal, onLog, rankXProfiles(srcCtx.topAuthors || []), 40000);
+      const profilePosts = await crawlXViaProfiles(signal, onLog, rankXProfiles(srcCtx.topAuthors || []), Math.min(35000, Math.max(15000, deadline - 50000 - Date.now())));
       let keptFromProfiles = 0;
       for (const p of profilePosts) {
         if (postsMap.has(p.id) || knownIds.has(p.id.replace(/^x:/, ""))) continue;
@@ -455,11 +480,19 @@ export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
   }
 
   // Resolve remaining bare t.co links on fresh posts when they do not already carry a github URL.
-  const needTco = [...postsMap.values()].filter((p) => p.content.includes("t.co/") && !p.content.includes("github.com")).slice(0, 30);
+  // Prioritize posts that mention skills but hide their link behind t.co.
+  const needTco = [...postsMap.values()]
+    .filter((p) => p.content.includes("t.co/") && !p.content.includes("github.com"))
+    .sort((a, b) => {
+      const score = (p) => (X_SKILL_WORD_RE.test(p.title + "\n" + p.content) ? 100 : 0) + Math.log10(1 + Math.max(0, Number(p.likes || 0))) * 10;
+      return score(b) - score(a);
+    })
+    .slice(0, 30);
   if (needTco.length && !signal?.aborted) {
     let resolved = 0;
     await Promise.all(needTco.map(async (p) => {
-      const extra = await expandShortLinksHttp(p.content);
+      if (signal?.aborted || Date.now() > deadline - 5000) return;
+      const extra = await expandShortLinksHttp(p.content, signal);
       if (extra) {
         p.content = (p.content + "\n" + extra).slice(0, 24000);
         resolved++;
@@ -468,6 +501,8 @@ export async function crawlX(signal, onLog = () => {}, srcCtx = {}) {
     if (resolved) onLog(`X resolved t.co links for ${resolved} tweets`);
   }
 
-  const posts = [...postsMap.values()];
+  const allPosts = [...postsMap.values()];
+  const posts = allPosts.filter(hasActionableXSkillEvidence);
+  onLog(`X post-link filter kept ${posts.length}/${allPosts.length} posts with GitHub link or skills add command`);
   return { posts, cursor: { lastRunAt: new Date().toISOString() }, parsedTotal: foundIds.size };
 }

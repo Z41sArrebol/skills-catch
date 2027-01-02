@@ -270,7 +270,7 @@ export function computeTrustScore(stars, repoPath = "") {
 }
 
 export function computeSocialScore({
-  socialAuthors = 0, socialPlatforms = 0, specificMentions = 0, weightedEngagement = 0, recencyWeight = 0, votesUp = 0,
+  socialAuthors = 0, socialPlatforms = 0, specificMentions = 0, weightedEngagement = 0, recencyWeight = 0, votesUp = 0, spreadBonus = 0,
 } = {}) {
   const authorsPart = Math.min(100, Math.log2(Math.max(0, socialAuthors) + 1) * 32);
   const platsPart = Math.min(100, Math.max(0, socialPlatforms) * 34);
@@ -278,7 +278,8 @@ export function computeSocialScore({
   const engPart = Math.min(100, Math.log10(Math.max(0, weightedEngagement) + 1) * 28);
   const recencyPart = Math.min(100, Math.log2(Math.max(0, recencyWeight) + 1) * 26);
   const voteBonus = Math.min(8, votesUp * 2);
-  const raw = authorsPart * 0.38 + platsPart * 0.18 + specPart * 0.14 + engPart * 0.15 + recencyPart * 0.15 + voteBonus;
+  const spreadPart = Math.min(5, Math.max(0, Number(spreadBonus) || 0));
+  const raw = authorsPart * 0.38 + platsPart * 0.18 + specPart * 0.14 + engPart * 0.15 + recencyPart * 0.15 + voteBonus + spreadPart;
   // A single account on a single platform (or one viral post from one author)
   // cannot push social score past 45 by itself; cross-author corroboration is required.
   const concentrationCap = socialAuthors <= 1 && socialPlatforms <= 1

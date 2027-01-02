@@ -243,7 +243,7 @@ export function getLlmBudgetSnapshot(searchLimit, crawlLimit) {
   return {
     unit: "http_attempts_and_tokens",
     searchLimit,
-    crawlLimit: crawlLimit ?? Number(process.env.CRAWL_LLM_DAILY_BUDGET || 6000),
+    crawlLimit: crawlLimit ?? Number(process.env.CRAWL_LLM_DAILY_BUDGET || 900),
     searchUsed: read("search"),
     crawlUsed: read("crawl"),
     globalLimit: Number(process.env.LLM_GLOBAL_DAILY_HTTP_BUDGET || 1500),

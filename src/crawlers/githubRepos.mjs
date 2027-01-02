@@ -1,51 +1,174 @@
-import { httpJson, sleep } from "../env.mjs";
-import { getGithubToken } from "../github.mjs";
+import { sleep } from "../env.mjs";
+import { ghFetch, fetchRawReadme, parseGithubRepoUrl } from "../github.mjs";
 import { SourceRequestTracker, isAbortError } from "./common.mjs";
 
-const QUERIES = [
+const STAR_TOPICS = [
   "topic:claude-skills",
   "topic:agent-skills",
-  "claude skills SKILL.md in:readme",
-  "SKILL.md in:name,description,readme",
+  "topic:claude-skill",
+  "topic:codex-skills",
+  "topic:agent-skill",
+  "topic:claude-code-skills",
 ];
 
-export async function crawlGithubRepos(signal, onLog = () => {}) {
+const RECENT_TOPICS = [
+  "topic:claude-skills",
+  "topic:agent-skills",
+  "topic:claude-skill",
+  "topic:agent-skill",
+];
+
+export const CURATED_SKILL_LIST_REPOS = [
+  "anthropics/skills",
+  "anthropics/claude-plugins-official",
+  "anthropics/knowledge-work-plugins",
+  "openai/skills",
+  "openai/plugins",
+  "obra/superpowers",
+  "travisvn/awesome-claude-skills",
+  "ComposioHQ/awesome-claude-skills",
+  "hesreallyhim/awesome-claude-code",
+  "VoltAgent/awesome-agent-skills",
+];
+
+const HARDENED_SEED_REPOS = [
+  "anthropics/skills",
+  "anthropics/claude-plugins-official",
+  "anthropics/knowledge-work-plugins",
+  "openai/skills",
+  "openai/plugins",
+  "openai/codex",
+  "obra/superpowers",
+  "vercel-labs/skills",
+  "vercel-labs/agent-skills",
+  "googleworkspace/cli",
+];
+
+function repoToPost(r) {
+  const id = `ghrepo:${String(r.full_name).toLowerCase()}`;
+  return {
+    id,
+    platform: "github",
+    postType: "repo",
+    title: `${r.full_name} (${r.stargazers_count} stars)`,
+    url: r.html_url || `https://github.com/${r.full_name}`,
+    author: r.owner?.login || "",
+    content: `GitHub repo: ${r.html_url || `https://github.com/${r.full_name}`}\nTopics: ${(r.topics || []).join(", ")}\n${r.description || ""}\nSKILL.md repository topics: ${(r.topics || []).join(" ")}`,
+    score: r.stargazers_count || 0,
+    stars: r.stargazers_count || 0,
+    created_at: r.created_at || null,
+  };
+}
+
+export function extractCuratedRepoSeeds(markdown) {
+  const out = new Set();
+  for (const m of String(markdown || "").matchAll(/https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/tree\/[^\s)"'<>]+)?/gi)) {
+    const parsed = parseGithubRepoUrl(m[0]);
+    if (!parsed) continue;
+    const repo = parsed.repo.toLowerCase();
+    if (/^(?:github|topics|search|features|marketplace|explore|collections|sponsors)\//.test(repo)) continue;
+    if (/awesome|\.github$|github\.com\/github/i.test(repo)) continue;
+    out.add(repo);
+    if (out.size >= 150) break;
+  }
+  return [...out];
+}
+
+export async function crawlGithubRepoDiscovery(signal, onLog = () => {}, srcCtx = {}) {
   const posts = new Map();
   const tracker = new SourceRequestTracker("github-repos");
-  for (const q of QUERIES) {
-    if (signal?.aborted) break;
-    const headers = { accept: "application/vnd.github+json" };
-    const token = getGithubToken();
-    if (token) headers.authorization = `Bearer ${token}`;
+  const prevCursor = srcCtx?.cursor && typeof srcCtx.cursor === "object" ? srcCtx.cursor : {};
+  const prevPages = prevCursor.pages && typeof prevCursor.pages === "object" ? prevCursor.pages : {};
+  const nextPages = {};
+  const cursorOffset = Math.max(0, Number(prevCursor.cursorIndex || 0) % STAR_TOPICS.length);
+  const rotatedStars = STAR_TOPICS.map((_, i) => STAR_TOPICS[(i + cursorOffset) % STAR_TOPICS.length]);
+  const rotatedRecent = RECENT_TOPICS.map((_, i) => RECENT_TOPICS[(i + cursorOffset) % RECENT_TOPICS.length]);
+  const recentSince = new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10);
+
+  const plan = [];
+  for (const q of rotatedStars.slice(0, 4)) {
+    const key = `stars|${q}`;
+    const page = Math.max(1, Number(prevPages[key] || 1));
+    plan.push({ q, sort: "stars", key, page });
+  }
+  for (const q of rotatedRecent.slice(0, 4)) {
+    const key = `updated|${q}`;
+    const page = Math.max(1, Number(prevPages[key] || 1));
+    plan.push({ q: `${q} pushed:>=${recentSince}`, sort: "updated", key, page });
+  }
+  for (const q of ["SKILL.md claude in:name,description,readme", "SKILL.md codex in:name,description,readme"]) {
+    const key = `stars|${q}`;
+    const page = Math.max(1, Number(prevPages[key] || 1));
+    plan.push({ q, sort: "stars", key, page });
+  }
+
+  let requests = 0;
+  const maxRequests = 12;
+  for (const item of plan) {
+    if (signal?.aborted || requests >= maxRequests) break;
+    requests++;
     try {
-      const data = await httpJson(
-        `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=stars&order=desc&per_page=25`,
-        { proxy: false, headers, timeoutMs: 20000, signal }
-      );
+      const endpoint = `/search/repositories?q=${encodeURIComponent(item.q)}&sort=${item.sort}&order=desc&per_page=50&page=${item.page}`;
+      const res = await ghFetch(endpoint, false, signal);
+      if (res.status !== 200) throw new Error(`GitHub repo search HTTP ${res.status}`);
+      const data = JSON.parse(res.text);
       tracker.ok();
       for (const r of data.items || []) {
-        const id = `ghrepo:${r.full_name.toLowerCase()}`;
-        posts.set(id, {
-          id,
-          platform: "github",
-          postType: "repo",
-          title: `${r.full_name} (${r.stargazers_count} stars)`,
-          url: r.html_url,
-          author: r.owner?.login || "",
-          content: `GitHub repo: ${r.html_url}\nTopics: ${(r.topics || []).join(", ")}\n${r.description || ""}\nSKILL.md repository topics: ${(r.topics || []).join(" ")}`,
-          score: r.stargazers_count || 0,
-          stars: r.stargazers_count || 0,
-          created_at: r.created_at || null,
-        });
+        if (r.private || r.archived || r.fork) continue;
+        const post = repoToPost(r);
+        posts.set(post.id, post);
       }
+      const itemsLen = (data.items || []).length;
+      nextPages[item.key] = itemsLen < 50 || item.page >= 20 ? 1 : item.page + 1;
     } catch (e) {
       tracker.fail(e);
+      nextPages[item.key] = item.page;
       if (isAbortError(e, signal)) throw e;
-      onLog(`GitHub repos query failed: ${String(e.message || e).slice(0, 140)}`);
+      onLog(`GitHub repo search failed (${item.q}): ${String(e.message || e).slice(0, 120)}`);
     }
-    await sleep(1600, signal);
+    if (requests < maxRequests && !signal?.aborted) await sleep(2200, signal);
   }
-  if (signal?.aborted) return [];
-  tracker.throwIfAllFailed();
-  return [...posts.values()];
+
+  const curatedRepos = new Set(HARDENED_SEED_REPOS.map((r) => r.toLowerCase()));
+  for (const listRepo of CURATED_SKILL_LIST_REPOS) {
+    if (signal?.aborted) break;
+    try {
+      const md = await fetchRawReadme(listRepo, "README.md", { signal });
+      if (!md) continue;
+      for (const repo of extractCuratedRepoSeeds(md)) curatedRepos.add(repo);
+    } catch (e) {
+      if (isAbortError(e, signal)) throw e;
+    }
+    await sleep(500, signal);
+  }
+  for (const repo of curatedRepos) {
+    const id = `ghrepo:${repo}`;
+    if (!posts.has(id)) {
+      posts.set(id, {
+        id,
+        platform: "github",
+        postType: "repo",
+        title: `${repo} (curated skill collection)`,
+        url: `https://github.com/${repo}`,
+        author: repo.split("/")[0],
+        content: `GitHub repo: https://github.com/${repo}\nCurated skill collection seed`,
+        score: 0,
+        stars: 0,
+        created_at: null,
+      });
+    }
+  }
+
+  const result = [...posts.values()];
+  onLog(`GitHub repo discovery: ${result.length} repos (${curatedRepos.size} curated/seed)`);
+  return {
+    posts: result,
+    cursor: { pages: nextPages, cursorIndex: (cursorOffset + 4) % STAR_TOPICS.length, lastRunAt: new Date().toISOString() },
+    parsedTotal: result.length,
+  };
+}
+
+export async function crawlGithubRepos(signal, onLog = () => {}, srcCtx = {}) {
+  const res = await crawlGithubRepoDiscovery(signal, onLog, srcCtx);
+  return res.posts;
 }

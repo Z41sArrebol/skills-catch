@@ -5,9 +5,9 @@
 ## 工作流程
 
 1. **采集帖子**：每日 cron 全量采集与按源独立间隔的轻量增量采集并行，覆盖 11 个内置信源（X、Reddit、GitHub Issues/Discussions、Hacker News、Linux.do、Cursor 社区、OpenAI 社区、Anthropic 官方、V2EX、dev.to、掘金）。所有爬虫、GitHub 请求与 fallback 检索共享同一 `AbortSignal`。
-2. **提炼链接**：由模型判断帖子是否推荐技能并摘录链接与理由。调用凭证（receipt）持久化状态机：已成功结果直接复用、超时标记 `unknown` 不盲目重发、失败重试精确对账。
-3. **阅读实现并分类**：读取仓库 `SKILL.md` 原文，模型生成中文摘要、需求短语、依赖与分类，再经确定性合并与候选对语义去重。
-4. **按需求检索**：默认执行零 Token 本地混合检索；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
+2. **提炼链接**：由模型判断帖子是否推荐技能并摘录链接与理由；GitHub 仓库检索种子与官方文档走零 Token 确定性提取。调用凭证（receipt）持久化状态机：已成功结果直接复用、超时标记 `unknown` 不盲目重发、失败重试精确对账。
+3. **阅读实现并分类**：读取仓库 `SKILL.md` 原文，模型生成中文摘要、需求短语、依赖与分类，再经确定性合并与候选对语义去重。官方与核心仓库全量枚举子技能，拆为独立子任务按优先级进入持久队列逐轮消化；子目录安装命令统一生成 `tree/<branch>/<dir>` 精确链接，避免多插件同名时 CLI 静默装错。
+4. **按需求检索**：默认执行零 Token 本地混合检索；`claudeskills` / `claude skills` / `claude-skills` 等纯生态浏览查询单独走官方与目标客户端社区来源排序，不改变普通功能查询的词法权重；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
 
 ## 一致性、持久队列与原子发布
 
@@ -79,9 +79,9 @@
 
 | 内置键 | 平台 | 抓取方式 | 默认角色 | 默认间隔 |
 | --- | --- | --- | --- | --- |
-| `x` | X (Twitter) | DuckDuckGo / Yahoo Japan / Jina 检索、GitHub README 推文链接、公开时间线（Playwright），经 FxTwitter 取全文与赞/回复 | `editorial` | 360 分钟 |
+| `x` | X (Twitter) | DuckDuckGo / Yahoo Japan / Jina 检索、GitHub README 推文链接、公开时间线（Playwright），解包 RT 取原推，先展开高优先级 `t.co` 短链（每帖 ≤3 条）再只保留含 GitHub 链接或 `skills add` 命令的帖子 | `editorial` | 360 分钟 |
 | `reddit` | Reddit | Redlib 开源前端（`playwright-core` 驱动本机 Chrome/Chromium），关键词搜索、相关板块与评论 | `editorial` | 360 分钟 |
-| `github` | GitHub | 官方 REST / GraphQL API（Issues、Discussions、Topics；过滤 bot 与纯内部开发工单） | `editorial` | 240 分钟 |
+| `github` | GitHub | 官方 REST API（Issues、Discussions、Topics）+ 仓库主矿发现（`/search/repositories` 按 topic 轮换与近 14 天活跃时间窗分页、精选 awesome 清单子仓库种子；统一走 `ghFetch` 记账限流，不额外占用 `/search/code` 配额） | `editorial` | 240 分钟 |
 | `hackernews` | Hacker News | Algolia HN 公开 API（区分故事积分与评论帖） | `editorial` | 240 分钟 |
 | `linuxdo` | Linux.do | 官方 `tag/skill.rss` / `tag/skills.rss` / `tag/claude-code.rss` + Discourse JSON 首楼全文、赞数与回复数补全，历史缺赞帖自动入回填队列（单轮上限 28 条），剥离推广声明模板并排除纯逆向/卖课噪音 | `editorial` | 180 分钟 |
 | `cursor_forum` | Cursor 社区 | Discourse 公开搜索 API（标题限定 `in:title`）+ JSON 首楼详情，仅保留含非元数据仓库链接或安装命令的技能分享 | `editorial` | 180 分钟 |
@@ -92,7 +92,11 @@
 | `juejin` | 掘金 | 掘金公开搜索接口 + 文章详情页解析 | `hot_signal` | 720 分钟 |
 
 - **上游解析空跑告警**：`source_health` 记录 `parse_empty_runs`（HTTP 成功但解析结果为 0 条的连续轮数），连续 ≥3 次时在维护巡检中产生 `source_parse_empty:<source>` 告警，用于及时发现上游页面结构改版。
-- **信源角色分层**：借鉴 AIHOT 的一手与信号源分层，`participation = editorial` 的信源作为推荐证据主体；`participation = hot_signal`（如 dev.to、掘金或自行添加的转载/聚合源）正常走提炼入库，但仅作热度与交叉佐证信号，其关联在社区推荐与近期热度权重中按折扣计入（权重 0.25）。确定性零 Token 提炼仅用于 `deterministicSourceKeys` 指定的源（默认仅 `anthropic` 官方文档，按正文精准匹配 GitHub 仓库与子技能路径直接建立关联）。管理员可在信源管理页修改角色。
+- **信源角色分层**：借鉴 AIHOT 的一手与信号源分层，`participation = editorial` 的信源作为推荐证据主体；`participation = hot_signal`（如 dev.to、掘金或自行添加的转载/聚合源）正常走提炼入库，但不计入独立口碑作者数（`socialAuthors`），仅保留极小的交叉佐证权重。确定性零 Token 提炼用于 `deterministicSourceKeys` 指定的官方源（默认 `anthropic`）与 `ghrepo:` GitHub 仓库种子。管理员可在信源管理页修改角色。
+- **文案簇防刷与同源折叠**：仅对 X 平台正文去除 URL、`@handle`、`#话题`、emoji 和标点后生成文案骨架（不足 25 字不聚类），按字符 3-gram Jaccard ≥ 0.85 归簇（`cluster_key`）：
+  - **只提炼一次**：同簇且涉及仓库不超出代表帖的从帖不单独调用模型；代表帖成功处理后从帖直接标记已处理并复用仓库证据关联，一旦遇到预算/熔断暂停整簇保留到下轮。
+  - **口碑只算一次**：`mentions` 与 `repo_mentions` 两表合并按簇去重，同簇在 `socialAuthors`、`weightedEngagement`、`specificMentions`、`recencyWeight` 中各只计一次；同源刷屏只提供最多 +5 分的对数传播奖励（`spreadBonus`），且单作者/单簇仍受口碑分 45 分封顶约束，无法靠营销号互抄突破。
+  - **帖子流折叠**：`/api/posts` 每个文案簇只展示一条代表帖（优先关联推荐多、互动高者），底部指标栏显示「同源 +N」。
 - **自适应独立调度**：内置调度器每分钟巡检 `source_health.next_run_at` 到期的启用信源（每轮最多 4 个），通过 `runSourceBatch` 做轻量采集（只抓源与更新健康度、游标 `cursor_json` 水位线和 `next_run_at`，不立即消耗 Kimi 额度；`SOURCE_AUTO_SCHEDULE=0` 可关闭）。空跑 ≥2 次或极低产（`perDay <= 0.1`）自动拉长间隔，连续失败 ≥2 次按 1.5 倍退避（封顶各源 `maxMinutes`）。手动点「抓一次」会执行 `runSourceBatch` 并立即联动一次增量提炼（`runPipeline({ skipCrawl: true })`）。
 - **子技能精准追踪与证据收敛**：子技能推荐线索按子路径持久化在仓库任务的 `meta.subMentions` 中，后续新发现子技能 hint 可重开已完成任务做精准补抓，安装命令 `--skill <name>` 解析为对应 `subPath`。推荐关系拆为两张表——`mentions` 只存**点名推荐具体技能**（帖子给出具体子路径 URL、`--skill` 参数、`repo@skill` 或推荐根目录 `SKILL.md`），`repo_mentions` 存**推荐整个仓库**（帖子只贴 `owner/repo` 根链接且未点名具体子技能）。`reconcileAllMentionEvidence`（支持按 `scopePostIds` / `scopeRepos` 局部收敛）在发布与定时维护中统一清理越界关联、防串号与超量扩散。`issues` / `pull` / `releases` 等非仓库推荐链接不计入仓库出处，bot 账号一律过滤。
 - **平台口径统一**：侧栏平台计数、卡片平台徽章和 `platform` 筛选三处口径一致，均统计非 `ghrepo:` 仓库种子的具体点名 `mentions`；`hot_signal` 来源的点名称可以显示徽章并参与筛选，但在推荐打分权重中折价。仓库级 `repo_mentions` 单独展示为「推荐整个仓库」胶囊。
@@ -151,7 +155,7 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `TRUST_PROXY` / `TRUSTED_PROXY_CIDRS` | `0` / `127.0.0.1/32,::1/128` | 反代时设 `TRUST_PROXY=1`，只填真实反代来源网段 |
 | `ADMIN_TOKEN` / `ALLOW_LOCAL_ADMIN` | 空 / `0` | 管理口令（生产必填且 ≥32 字符）与隐式本机管理员开关（仅非生产可用） |
 | `SEARCH_DAILY_PER_IP` | `8` | 单 IP 每日 AI 深度检索实际模型调用次数上限 |
-| `SEARCH_LLM_DAILY_BUDGET` / `CRAWL_LLM_DAILY_BUDGET` | `300` / `6000` | 搜索/抓取通道每日 HTTP 尝试预算 |
+| `SEARCH_LLM_DAILY_BUDGET` / `CRAWL_LLM_DAILY_BUDGET` | `300` / `900` | 搜索/抓取通道每日 HTTP 尝试预算（抓取预算低于全局预算，为搜索预留额度） |
 | `LLM_GLOBAL_DAILY_HTTP_BUDGET` / `LLM_GLOBAL_DAILY_TOKEN_BUDGET` | `1500` / `8000000` | 全局共享每日 HTTP 尝试与 Token 预算上限 |
 | `ADMIN_VERIFY_COOLDOWN_MS` / `ADMIN_VERIFY_DAILY_MAX` / `ADMIN_VERIFY_DAILY_SANDBOX_MAX` | `600000` / `6` / `180` | 管理在线核验冷却、每日轮数与文件复制实测次数上限 |
 | `SERVER_REQUEST_TIMEOUT_MS` / `SERVER_HEADERS_TIMEOUT_MS` / `SERVER_KEEPALIVE_TIMEOUT_MS` / `SERVER_MAX_CONNECTIONS` | `45000` / `10000` / `5000` / `512` | Node 连接与请求超时、最大连接数 |

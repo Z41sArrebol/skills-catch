@@ -44,7 +44,7 @@ export const config = {
   rateApiGetCapacity: Number(process.env.RATE_API_GET_CAPACITY || 240),
   rateApiGetRefillPerSec: Number(process.env.RATE_API_GET_REFILL_PER_SEC || 8),
   searchLlmDailyBudget: Number(process.env.SEARCH_LLM_DAILY_BUDGET || 300),
-  crawlLlmDailyBudget: Number(process.env.CRAWL_LLM_DAILY_BUDGET || 6000),
+  crawlLlmDailyBudget: Number(process.env.CRAWL_LLM_DAILY_BUDGET || 900),
   llmGlobalDailyHttpBudget: Number(process.env.LLM_GLOBAL_DAILY_HTTP_BUDGET || 1500),
   llmGlobalDailyTokenBudget: Number(process.env.LLM_GLOBAL_DAILY_TOKEN_BUDGET || 8000000),
   kimiSearchApiKey: process.env.KIMI_SEARCH_API_KEY || "",

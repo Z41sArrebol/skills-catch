@@ -230,7 +230,7 @@ export async function runSandboxInstallVerification(row, options = {}) {
       extractedBytes: extracted.totalBytes,
       startedAt,
       durationMs: Date.now() - t0,
-      installCmdEquivalent: buildCanonicalInstallCmd(row.repo, row.path, row.skill_md || "") + ` -a ${targetAgent} -y`,
+      installCmdEquivalent: buildCanonicalInstallCmd(row.repo, row.path, row.skill_md || "", row.branch || "main") + ` -a ${targetAgent} -y`,
     };
   } catch (e) {
     const aborted = controller.signal.aborted && outerSignal?.aborted;

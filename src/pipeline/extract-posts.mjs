@@ -110,6 +110,44 @@ export function sortPostsForExtraction(unprocessedPosts) {
     .map((x) => x.p);
 }
 
+function repoSetMentionedInPost(post, knownRepoSet) {
+  const text = `${post.title || ""}\n${post.content || ""}`;
+  const repos = new Set(extractGithubUrls(text).map((l) => l.repo.toLowerCase()));
+  for (const r of extractBareRepoCandidates(text, knownRepoSet)) repos.add(r);
+  return repos;
+}
+
+export function groupCopyClusterPosts(posts, knownRepoSet = null) {
+  const ordered = sortPostsForExtraction(posts);
+  const groups = new Map();
+  for (const p of ordered) {
+    if (p.platform !== "x" || !p.cluster_key) continue;
+    if (!groups.has(p.cluster_key)) groups.set(p.cluster_key, []);
+    groups.get(p.cluster_key).push(p);
+  }
+  const followersByRepId = new Map();
+  const foldedIds = new Set();
+  let foldedCount = 0;
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const rep = group[0];
+    const repRepos = repoSetMentionedInPost(rep, knownRepoSet);
+    const followers = [];
+    for (const f of group.slice(1)) {
+      const fRepos = repoSetMentionedInPost(f, knownRepoSet);
+      const subset = [...fRepos].every((r) => repRepos.has(r));
+      if (!subset) continue;
+      followers.push(f);
+      foldedIds.add(f.id);
+    }
+    if (followers.length) {
+      followersByRepId.set(rep.id, followers);
+      foldedCount += followers.length;
+    }
+  }
+  return { ordered: ordered.filter((p) => !foldedIds.has(p.id)), followersByRepId, foldedCount };
+}
+
 export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiPosts = 150, options = {}) {
   const {
     signal, chat = chatJson, fetchBundle = fetchRepoBundle, logger = () => {},
@@ -119,17 +157,46 @@ export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiP
   const officialSet = new Set(deterministicSourceKeys || ["anthropic"]);
   const skillByRepoStmt = db.prepare("SELECT id, path FROM skills WHERE LOWER(repo) = ? AND duplicate_of IS NULL");
   const knownRepoSet = new Set(db.prepare("SELECT DISTINCT LOWER(repo) AS r FROM skills WHERE duplicate_of IS NULL").all().map((r) => r.r));
+  const linkPostToRepoEvidence = (post, repoLow, repo, note) => {
+    const skills = skillByRepoStmt.all(repoLow);
+    if (!skills.length) return;
+    const text = `${post.title || ""}\n${post.content || ""}`.toLowerCase();
+    const part = partitionPostRepoEvidence({ post, text, repoLow, skills });
+    for (const sk of part.specific) {
+      if (deferMarking && runId) stageLinkMention(runId, sk.id, post.id, note);
+      else linkMention(sk.id, post.id, note);
+    }
+    if (part.repoLevel) {
+      if (deferMarking && runId) stageLinkRepoMention(runId, repo, post.id, note);
+      else linkRepoMention(repo, post.id, note);
+    }
+  };
   const markDone = (ids) => {
     if (!ids.length) return;
     if (deferMarking && runId) for (const id of ids) stageProcessedPost(runId, id);
     else markPostsProcessed(ids);
+  };
+  const settleFollowers = (repId) => {
+    const followers = followersByRepId.get(repId);
+    if (!followers?.length) return 0;
+    markDone(followers.map((f) => f.id));
+    for (const f of followers) {
+      const seen = new Set();
+      for (const l of extractGithubUrls(`${f.title || ""}\n${f.content || ""}`)) {
+        const repoLow = l.repo.toLowerCase();
+        if (seen.has(repoLow)) continue;
+        seen.add(repoLow);
+        linkPostToRepoEvidence(f, repoLow, l.repo, "同源文案合并推荐");
+      }
+    }
+    return followers.length;
   };
 
   const directDoneIds = [];
   const repoSeedResults = [];
   const officialLinkResults = [];
   const rescueCandidates = [];
-  const orderedPosts = sortPostsForExtraction(unprocessedPosts);
+  const { ordered: orderedPosts, followersByRepId, foldedCount } = groupCopyClusterPosts(unprocessedPosts, knownRepoSet);
   const candidateMap = new Map();
   for (const p of orderedPosts) {
     if (signal?.aborted) break;
@@ -230,12 +297,16 @@ export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiP
       if (!candidateMap.has(p.id)) directDoneIds.push(p.id);
     });
   }
+  for (const p of toRescue) {
+    if (!candidateMap.has(p.id) && directDoneIds.includes(p.id)) settleFollowers(p.id);
+  }
+  for (const id of directDoneIds) settleFollowers(id);
   markDone(directDoneIds);
   const candidates = sortPostsForExtraction([...candidateMap.values()].map((c) => c.post))
     .map((p) => candidateMap.get(p.id))
     .filter(Boolean);
   const toAnalyze = candidates.slice(0, maxKimiPosts);
-  logger(`Posts with GitHub links: ${candidates.length} (rescued ${rescuedCount}, repo seeds ${repoSeedResults.length}), Kimi extraction on ${toAnalyze.length}, deferred backlog ${Math.max(0, candidates.length - toAnalyze.length)}`);
+  logger(`Posts with GitHub links: ${candidates.length} (copy-cluster folded ${foldedCount}, rescued ${rescuedCount}, repo seeds ${repoSeedResults.length}), Kimi extraction on ${toAnalyze.length}, deferred backlog ${Math.max(0, candidates.length - toAnalyze.length)}`);
 
   let done = 0;
   let llmPaused = false;
@@ -306,6 +377,7 @@ export async function extractRecommendationsFromPosts(unprocessedPosts, maxKimiP
       }));
       if (signal?.aborted) return { postId: post.id, platform: post.platform, items: [], skipped: true };
       markDone([post.id]);
+      settleFollowers(post.id);
       return { postId: post.id, platform: post.platform, items };
     } catch (e) {
       if (isAbortError(e, signal) || signal?.aborted) return { postId: post.id, platform: post.platform, items: [], skipped: true, error: "aborted" };
