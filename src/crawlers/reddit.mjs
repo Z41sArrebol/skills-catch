@@ -198,22 +198,28 @@ export async function crawlReddit(signal, onLog = () => {}, srcCtx = {}) {
               const commentText = document.querySelector("#comment_count")?.textContent || "";
               const seen = new Set();
               const comments = [];
+              const replyList = [];
               for (const el of document.querySelectorAll(".comment .comment_body, .comment > .md, .comment_body")) {
                 const t = (el.innerText || el.textContent || "").trim();
                 if (!t || seen.has(t)) continue;
                 seen.add(t);
+                const cWrap = el.closest(".comment") || el.parentElement;
+                const author = cWrap?.querySelector(".author")?.textContent?.trim() || "";
+                replyList.push({ author, content: t, likes: 0, url: "" });
+                if (replyList.length >= 30) break;
                 if (!t.includes("github") && !/skill/i.test(t)) continue;
                 comments.push(t);
-                if (comments.length >= 20) break;
               }
               const links = [...document.querySelectorAll("a[href]")]
                 .map((a) => a.getAttribute("href") || "")
                 .filter((h) => h.includes("github.com/") && !h.includes("archive.is"));
-              return { postBody, scoreText, commentText, comments: comments.join("\n").slice(0, 10000), links: [...new Set(links)] };
+              const bodyLinks = [...postBody.matchAll(/https?:\/\/(?:www\.)?github\.com\/[^\s)]+/gi)].map((m) => m[0]);
+              return { postBody, scoreText, commentText, bodyLinks, replies: replyList.slice(0, 30), links: [...new Set(links)] };
             });
             const p = postsMap.get(c.id);
             if (p) {
-              p.content = [detail.postBody, detail.links.join(" "), detail.comments].filter(Boolean).join("\n\n").slice(0, 24000);
+              p.content = detail.postBody;
+              p.replies = detail.replies;
               if (detail.scoreText) { p.likes = parseScore(detail.scoreText); p.score = p.likes; }
               if (detail.commentText) p.comments = parseScore(detail.commentText);
             }

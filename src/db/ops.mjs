@@ -146,15 +146,19 @@ export function pruneOldData() {
     db.prepare("DELETE FROM rate_limit_buckets WHERE updated_at < ?").run(now - 2 * 3600_000);
     db.prepare("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 200)");
     // Never delete posts referenced by unfinished persisted tasks.
-    db.prepare("UPDATE posts SET content = substr(content, 1, 1200) WHERE length(content) > 1200 AND fetched_at < ?")
+    db.prepare("UPDATE posts SET content = substr(content, 1, 1200) WHERE length(content) > 1200 AND fetched_at < ? AND NOT EXISTS (SELECT 1 FROM post_feedback_meta fm WHERE fm.post_id = posts.id)")
       .run(isoDaysAgo(postRetentionDays));
     const postsDeleted = db.prepare(`
       DELETE FROM posts WHERE processed = 1
         AND fetched_at < ?
         AND NOT EXISTS (SELECT 1 FROM mentions m WHERE m.post_id = posts.id)
         AND NOT EXISTS (SELECT 1 FROM repo_mentions rm WHERE rm.post_id = posts.id)
+        AND NOT EXISTS (SELECT 1 FROM mention_feedback mf WHERE mf.post_id = posts.id)
         AND NOT EXISTS (SELECT 1 FROM pipeline_task_posts tp JOIN pipeline_tasks t ON t.kind = tp.kind AND t.target_key = tp.target_key WHERE tp.post_id = posts.id AND t.status IN ('pending', 'failed'))
     `).run(isoDaysAgo(postRetentionDays));
+    db.prepare("DELETE FROM mention_feedback WHERE post_id NOT IN (SELECT id FROM posts)").run();
+    db.prepare("DELETE FROM post_feedback_meta WHERE post_id NOT IN (SELECT id FROM posts)").run();
+    db.prepare("DELETE FROM post_replies WHERE post_id NOT IN (SELECT id FROM posts)").run();
     db.prepare("DELETE FROM vote_records WHERE created_at < ?").run(isoDaysAgo(62));
     db.prepare("DELETE FROM skill_events WHERE created_at < ?").run(now - 90 * 86400_000);
     db.prepare("DELETE FROM skill_reports WHERE status IN ('resolved', 'dismissed') AND updated_at < ?").run(isoDaysAgo(180));

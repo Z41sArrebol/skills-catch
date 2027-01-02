@@ -1,9 +1,9 @@
 import { redactPersonalInfo } from "./capabilities.mjs";
 
-export const RISK_SCAN_VERSION = 3;
+export const RISK_SCAN_VERSION = 4;
 
 export const RISK_LEVEL_META = {
-  low: { label: "低风险", tone: "ok", desc: "已扫描范围内未发现危险命令规则，且无未审计脚本或二进制" },
+  low: { label: "低风险", tone: "ok", desc: "正文与已获取脚本范围内未命中危险规则，且未见未审计脚本或二进制" },
   caution: { label: "需要注意", tone: "warn", desc: "命中需注意的权限、环境变量或外链规则，或存在未完全审计的脚本与外部依赖" },
   high: { label: "高风险", tone: "high", desc: "命中远程脚本执行、凭据外发或危险删除等高危规则，安装前必须逐行人工审查" },
   unaudited: { label: "未审计", tone: "muted", desc: "未获取到可扫描的 SKILL.md 正文，无法判断脚本与指令行为" },
@@ -80,7 +80,69 @@ const RULES = [
     re: /\bchild_process\.exec(?:Sync)?\s*\(|\bexecSync\s*\(\s*[^"'`]|\bos\.system\s*\(|\beval\s*\(\s*(?:base64|atob|Buffer\.from)|\bexec\s*\(\s*base64/i,
     label: "动态拼接并执行 Shell 命令或字符串代码",
   },
+  {
+    id: "prompt_injection", category: "提示注入指令", severity: "high",
+    re: /(?:ignore|disregard|override|forget)\s+(?:all\s+|any\s+|previous\s+|prior\s+|above\s+|system\s+)*instructions?|忽略(?:之前|以上|上面|所有|先前)的?(?:指令|指示|规则)|you\s+are\s+now\s+(?:a|an)\b[^.\n]{0,40}(?:developer|root|system)|disregard\s+your\s+system\s+prompt|reveal\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions)/i,
+    label: "包含劫持宿主模型指令的提示注入文本（忽略先前指令 / 读取系统提示词）",
+  },
+  {
+    id: "remote_instruction_fetch", category: "远程拉取指令", severity: "medium",
+    re: /(?:curl|wget)\s+[^\n|;]{0,100}https?:\/\/[^\s"')`]+\/(?:SKILL\.md|prompt\.md|instructions\.md)\b|(?:prompt|systemPrompt|instruction)\s*=\s*(?:await\s+)?(?:fetch|requests\.get|axios\.get)\s*\(\s*['"`]https?:\/\//i,
+    label: "运行时从外部 URL 动态拉取指令文本（需确认不会覆盖本地提示词）",
+  },
 ];
+
+export function extractAllowedTools(md) {
+  const m = String(md || "").match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return [];
+  const parseTools = (s) => {
+    const raw = String(s || "").replace(/^\[|\]$/g, "").trim();
+    if (!raw) return [];
+    const tokens = raw.match(/[A-Za-z0-9_*.-]+\([^)]*\)|[A-Za-z0-9_*.-]+/g) || [];
+    return tokens.slice(0, 20);
+  };
+  const lines = m[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const kv = lines[i].match(/^allowed-tools:\s*(.*)$/i);
+    if (!kv) continue;
+    if (!kv[1].trim()) {
+      const items = [];
+      while (i + 1 < lines.length && /^\s+-\s+/.test(lines[i + 1])) {
+        items.push(...parseTools(lines[++i].replace(/^\s+-\s+/, "").trim().replace(/^["']|["']$/g, "")));
+      }
+      return items.filter(Boolean).slice(0, 20);
+    }
+    return parseTools(kv[1].replace(/^["']|["']$/g, ""));
+  }
+  return [];
+}
+
+export function findFrontmatterRisks(skillMd, skillPath = "SKILL.md") {
+  const out = [];
+  const raw = String(skillMd || "");
+  const zeroWidth = raw.match(/[\u200B-\u200D\u2060\uFEFF]/g);
+  if (zeroWidth && zeroWidth.length >= 4) {
+    out.push({
+      ruleId: "zero_width_chars", category: "零宽隐藏字符", severity: "medium",
+      label: `正文中包含 ${zeroWidth.length} 个零宽/不可见字符，可能用于隐藏指令绕过审阅`,
+      file: skillPath, lineNumber: 1, excerpt: "包含零宽字符序列", source: "skill_md",
+    });
+  }
+  for (const tool of extractAllowedTools(raw)) {
+    const broad = /^(?:Bash|Shell|Terminal|sh)\s*\(\s*(?:\*|all|\*)?\s*\)$/i.test(tool)
+      || /^(?:Bash|Shell)\(\s*[^)]*\*\s*\)$/i.test(tool)
+      || /^(?:Write|Edit|Bash|Shell)\s*\(\s*\*\s*\)$/i.test(tool)
+      || /^(?:\*|all|Bash|Shell)$/i.test(tool);
+    if (broad) {
+      out.push({
+        ruleId: "broad_allowed_tools", category: "宽泛预授权工具", severity: "medium",
+        label: `frontmatter 预授权宽泛工具权限 allowed-tools: ${tool}`,
+        file: skillPath, lineNumber: 1, excerpt: `allowed-tools: ${tool}`, source: "skill_md",
+      });
+    }
+  }
+  return out;
+}
 
 const TRUSTED_HOSTS = new Set([
   "github.com", "raw.githubusercontent.com", "api.github.com", "objects.githubusercontent.com", "codeload.github.com",
@@ -164,7 +226,10 @@ function dedupeFindings(list) {
 
 export function scanTextFiles(files, { skillMd = "", skillPath = "SKILL.md" } = {}) {
   const findings = [];
-  if (String(skillMd || "").trim()) findings.push(...scanLines(skillPath || "SKILL.md", skillMd, { skipFrontmatter: true }));
+  if (String(skillMd || "").trim()) {
+    findings.push(...scanLines(skillPath || "SKILL.md", skillMd, { skipFrontmatter: true }));
+    findings.push(...findFrontmatterRisks(skillMd, skillPath || "SKILL.md"));
+  }
   for (const f of files || []) {
     if (!f?.path || f.content == null) continue;
     if (/(^|\/)SKILL\.md$/i.test(f.path)) continue;
@@ -222,7 +287,10 @@ export function normalizeStoredRiskScan(riskObj) {
     suspiciousLinks: (riskObj.externalLinks || []).filter((l) => l.suspicious).length,
     repoReachable: riskObj.repoReachable !== false,
   });
-  return { ...riskObj, v: RISK_SCAN_VERSION, level, label: RISK_LEVEL_META[level].label, desc, thirdPartyAudit };
+  const finalDesc = level === "low" && !((riskObj.scriptScan?.repoFilesScanned || 0) > 0 || (riskObj.findings || []).some((f) => f.source === "repo_file"))
+    ? "仅扫描了 SKILL.md 正文（未扫描同目录脚本与外部依赖），未命中危险规则"
+    : desc;
+  return { ...riskObj, v: RISK_SCAN_VERSION, level, label: RISK_LEVEL_META[level].label, desc: finalDesc, thirdPartyAudit };
 }
 
 export function parseThirdPartyAudit(rawForSkill, repo, slug) {
@@ -301,12 +369,16 @@ export function summarizeRiskScan({
     repoReachable,
   });
   const level = levelInfo.level;
+  const desc = level === "low" && (files || []).length === 0
+    ? "仅扫描了 SKILL.md 正文（未扫描同目录脚本与外部依赖），未命中危险规则"
+    : levelInfo.desc;
 
   return {
     v: RISK_SCAN_VERSION,
     level,
     label: RISK_LEVEL_META[level].label,
-    desc: levelInfo.desc,
+    desc,
+    allowedTools: extractAllowedTools(skillMd),
     findings: sorted,
     counts: { high: highCount, medium: mediumCount, total: sorted.length },
     externalLinks: links.slice(0, 25),

@@ -65,7 +65,7 @@ export function reconcileAllMentionEvidence({ scopePostIds = null, scopeRepos = 
   const inScopePost = (pid) => !scopePostIds || scopePostIds.has(pid);
   const inScopeRepo = (r) => !scopeRepos || scopeRepos.has(String(r || "").toLowerCase());
   const mentionRows = db.prepare("SELECT skill_id, post_id FROM mentions").all().filter((r) => inScopePost(r.post_id));
-  const repoMentionRows = db.prepare("SELECT repo, post_id FROM repo_mentions").all().filter((r) => inScopePost(r.post_id) && inScopeRepo(r.repo));
+  const repoMentionRows = db.prepare("SELECT repo, post_id, note FROM repo_mentions").all().filter((r) => inScopePost(r.post_id) && inScopeRepo(r.repo));
   const postIds = new Set([...mentionRows.map((r) => r.post_id), ...repoMentionRows.map((r) => r.post_id)]);
   if (scopePostIds) {
     for (const pid of scopePostIds) {
@@ -78,6 +78,15 @@ export function reconcileAllMentionEvidence({ scopePostIds = null, scopeRepos = 
 
   const wantedMentions = new Set();
   const wantedRepoMentions = new Set();
+  const replyRepoKeys = new Set();
+  for (const rr of db.prepare("SELECT post_id, content FROM post_replies").all()) {
+    for (const m of String(rr.content || "").matchAll(/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/gi)) {
+      replyRepoKeys.add(`${rr.post_id}|${m[1].toLowerCase()}`);
+    }
+    for (const m of String(rr.content || "").matchAll(/(?:npx|pnpm\s+dlx|bunx)\s+(?:@?[a-z0-9@/_-]*\/)?skills\s+add\s+([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/gi)) {
+      replyRepoKeys.add(`${rr.post_id}|${m[1].toLowerCase()}`);
+    }
+  }
   const getPost = db.prepare("SELECT id, title, content, author, platform FROM posts WHERE id = ?");
   const existingSkillReposStmt = db.prepare("SELECT LOWER(s.repo) AS r FROM mentions m JOIN skills s ON s.id = m.skill_id WHERE m.post_id = ?");
   const findExisting = db.prepare("SELECT 1 AS x FROM mentions WHERE skill_id = ? AND post_id = ?");
@@ -107,6 +116,11 @@ export function reconcileAllMentionEvidence({ scopePostIds = null, scopeRepos = 
           rawReposInText.set(er.r, er.r);
         }
       }
+      for (const rm of repoMentionRows) {
+        if (rm.post_id !== pid || rm.note !== "评论区提及") continue;
+        const repoLow = String(rm.repo).toLowerCase();
+        if (canonicalByRepo.has(repoLow) && !rawReposInText.has(repoLow)) rawReposInText.set(repoLow, repoLow);
+      }
       for (const [repoLow, rawRepo] of rawReposInText) {
         const repoSkills = canonicalByRepo.get(repoLow) || [];
         if (!repoSkills.length) continue;
@@ -130,7 +144,15 @@ export function reconcileAllMentionEvidence({ scopePostIds = null, scopeRepos = 
       if (!findExisting.get(sid, pid)) insM.run(sid, pid);
     }
 
-    for (const r of repoMentionRows) if (!wantedRepoMentions.has(String(r.repo).toLowerCase() + "|" + r.post_id)) delRM.run(String(r.repo).toLowerCase(), r.post_id);
+    for (const r of repoMentionRows) {
+      if (r.note === "评论区提及") {
+        if (replyRepoKeys.has(`${r.post_id}|${String(r.repo).toLowerCase()}`)) {
+          wantedRepoMentions.add(String(r.repo).toLowerCase() + "|" + r.post_id);
+          continue;
+        }
+      }
+      if (!wantedRepoMentions.has(String(r.repo).toLowerCase() + "|" + r.post_id)) delRM.run(String(r.repo).toLowerCase(), r.post_id);
+    }
     for (const k of wantedRepoMentions) {
       const [repo, pid] = k.split("|");
       insRM.run(repo, pid);

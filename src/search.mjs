@@ -419,11 +419,18 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
   };
 
   const decorate = (row, rel100, reason) => {
+    const sRaw = socialCache.map.get(row.id) || {};
+    const fb = sRaw.feedback || {};
+    const compactFb = {
+      thirdPartyRecommend: fb.thirdPartyRecommend || 0,
+      thirdPartyCaveat: fb.thirdPartyCaveat || 0,
+      selfPromo: fb.selfPromo ? 1 : 0,
+      items: (fb.items || []).slice(0, 1).map((i) => ({ stance: i.stance, relation: i.relation, quote: String(i.quote || "").slice(0, 90) })),
+    };
     const prev = aiScoreById.get(row.id);
     if (prev && (sharedResult?.mode === "ai" || prev.scores?.llm)) {
-      return { ...prev.item, reason: prev.item.reason || reason, _aiRanked: true };
+      return { ...prev.item, feedback: compactFb, reason: prev.item.reason || reason, _aiRanked: true };
     }
-    const sRaw = socialCache.map.get(row.id) || {};
     const scores = buildScores(row, sRaw, votesMap[row.id]?.up || 0, rel100, behaviorBoosts.get(row.id) || 0);
     const strength = rel100 >= 78 ? "high" : rel100 >= 58 ? "medium" : "weak";
     const item = {
@@ -440,6 +447,7 @@ export function queryFullSearchResults(query, params = {}, { sharedResult = null
       pushedAt: row.pushed_at,
       mentionsCount: sRaw.mentionsCount || 0,
       platforms: socialCache.platforms.get(row.id) || [],
+      feedback: compactFb,
       deps: tagsOf(row.deps),
       tags: tagsOf(row.tags),
       needs: tagsOf(row.needs),

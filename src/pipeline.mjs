@@ -689,6 +689,15 @@ export async function runPipeline(options = {}) {
     }
 
     try { stats.pruned = pruneOldData(); } catch (e) { log(`Maintenance prune skipped: ${e.message}`); }
+    if (!options.skipFeedbackBackfill && process.env.NODE_ENV !== "test" && process.env.FEEDBACK_AUTO_BACKFILL !== "0") {
+      try {
+        setStage("feedback", "补充历史帖子社区评价");
+        const { runFeedbackBackfill } = await import("./pipeline/feedback.mjs");
+        stats.feedbackBackfill = await runFeedbackBackfill({ limit: options.feedbackBackfillLimit || 12, signal, logger: localLog });
+      } catch (e) {
+        log(`Feedback backfill skipped: ${e.message}`);
+      }
+    }
     const finalStats = getStats();
     stats.totalSkills = finalStats.skills;
     stats.totalPosts = finalStats.posts;

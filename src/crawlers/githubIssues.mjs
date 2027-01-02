@@ -73,6 +73,42 @@ export async function crawlGithubIssues(signal, onLog = () => {}, _srcCtx = {}, 
       onLog(`GitHub issues query failed: ${String(e.message || e).slice(0, 140)}`);
     }
   }
+  // Fetch a small number of issue/discussion comments so non-link caveats
+  // (e.g. "broke on v2" or "works well for X") are not dropped.
+  const commentTargets = [...posts.values()]
+    .filter((p) => p.comments > 0 && (p.id.startsWith("ghissue:") || p.id.startsWith("ghdisc:")))
+    .sort((a, b) => (b.likes || 0) - (a.likes || 0))
+    .slice(0, 20);
+  for (const item of commentTargets) {
+    if (signal?.aborted) break;
+    try {
+      let endpoint = "";
+      if (item.id.startsWith("ghissue:")) {
+        const num = item.url.match(/\/issues\/(\d+)/)?.[1];
+        const repo = item.url.match(/github\.com\/([^/]+\/[^/]+)\//)?.[1];
+        if (num && repo) endpoint = `/repos/${repo}/issues/${num}/comments?per_page=15`;
+      } else {
+        continue;
+      }
+      if (!endpoint) continue;
+      const r = await gh(endpoint, false, signal);
+      if (r.status !== 200) continue;
+      const arr = JSON.parse(r.text);
+      if (Array.isArray(arr) && arr.length) {
+        item.replies = arr.filter((c) => !isBotAuthor(c.user?.login)).slice(0, 12).map((c) => ({
+          id: String(c.id || ""),
+          author: c.user?.login || "",
+          content: String(c.body || "").slice(0, 2000),
+          likes: Number(c.reactions?.total_count || 0) || 0,
+          created_at: c.created_at || null,
+          url: c.html_url || item.url,
+        }));
+      }
+    } catch (e) {
+      if (isAbortError(e, signal)) throw e;
+    }
+    await sleepFn(300, signal);
+  }
   const token = getGithubToken();
   if (token && !signal?.aborted) {
     const discQueries = [
@@ -88,7 +124,7 @@ export async function crawlGithubIssues(signal, onLog = () => {}, _srcCtx = {}, 
             ... on Discussion {
               id title body url createdAt
               upvoteCount
-              comments { totalCount }
+              comments(first: 12) { totalCount nodes { id body upvoteCount createdAt url author { login } } }
               author { login }
               repository { nameWithOwner stargazerCount }
             }
@@ -129,6 +165,10 @@ export async function crawlGithubIssues(signal, onLog = () => {}, _srcCtx = {}, 
               likes: Number(n.upvoteCount || 0),
               comments: Number(n.comments?.totalCount || 0),
               created_at: n.createdAt || null,
+              replies: (n.comments?.nodes || []).filter((c) => !isBotAuthor(c.author?.login)).map((c) => ({
+                id: String(c.id || ""), author: c.author?.login || "", content: String(c.body || "").slice(0, 2000),
+                likes: Number(c.upvoteCount || 0) || 0, created_at: c.createdAt || null, url: c.url || n.url,
+              })),
             });
           }
         }

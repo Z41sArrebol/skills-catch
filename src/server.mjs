@@ -214,6 +214,15 @@ function runMaintenanceSweep() {
   try { getCachedHealthReport(1000, { force: true }); } catch {}
   try { pruneSearchHistory(); } catch {}
   try {
+    if (process.env.NODE_ENV !== "test" && process.env.FEEDBACK_AUTO_BACKFILL !== "0") {
+      // Only run maintenance backfill when the pipeline is not actively running to avoid duplicate model work.
+      if (!crawlState.running) {
+        import("./pipeline/feedback.mjs").then(({ runFeedbackBackfill }) => runFeedbackBackfill({ limit: 8, logger: (m) => logEvent("feedback_backfill", { message: m }) }))
+          .catch((e) => logEvent("feedback_backfill_failed", { error: e.message }));
+      }
+    }
+  } catch {}
+  try {
     const rssMb = Math.round(process.memoryUsage().rss / 1048576);
     if (rssMb > config.alertMemoryRssMb) pushOpsAlert("memory_high", `进程内存 RSS ${rssMb}MB 超过阈值 ${config.alertMemoryRssMb}MB`);
     const st = fs.statfsSync(DATA_DIR);
@@ -1127,6 +1136,17 @@ function runDueSourcesSweep() {
   }
 }
 
+let auditSyncTimerRunning = false;
+function runBackgroundAuditSync(maxRepos = 40) {
+  if (auditSyncTimerRunning || process.env.NODE_ENV === "test" || process.env.AUDIT_AUTO_SYNC === "0") return;
+  auditSyncTimerRunning = true;
+  import("./audit-sync.mjs")
+    .then(({ runAuditSync }) => runAuditSync({ maxRepos }))
+    .then((r) => { if (r && !r.skipped && r.matched > 0) logEvent("audit_sync_ok", r); })
+    .catch((e) => logEvent("audit_sync_failed", { error: e.message }))
+    .finally(() => { auditSyncTimerRunning = false; });
+}
+
 export function startServer({ port = config.port, host = config.host } = {}) {
   const server = createAppServer();
   server.listen(port, host, () => {
@@ -1161,7 +1181,11 @@ export function startServer({ port = config.port, host = config.host } = {}) {
     startupSweepTimer.unref();
     const maintenanceTimer = setInterval(runMaintenanceSweep, 15 * 60 * 1000);
     maintenanceTimer.unref();
-    server.maintenanceTimers = [warmTimer, sourceScheduleTimer, initialDueTimer, startupSweepTimer, maintenanceTimer].filter(Boolean);
+    const auditSyncTimer = setInterval(() => runBackgroundAuditSync(30), 2 * 60 * 1000);
+    auditSyncTimer.unref();
+    const initialAuditTimer = setTimeout(() => runBackgroundAuditSync(60), 45_000);
+    initialAuditTimer.unref();
+    server.maintenanceTimers = [warmTimer, sourceScheduleTimer, initialDueTimer, startupSweepTimer, maintenanceTimer, auditSyncTimer, initialAuditTimer].filter(Boolean);
   });
   return server;
 }

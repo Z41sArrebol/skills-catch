@@ -154,8 +154,11 @@ function renderInstallVerificationBox(s, data) {
 
 function renderTrustAndRisk(s, data) {
   const risk = data.risk || { level: s.riskLevel || "unaudited", label: "未审计", findings: [] };
-  const tone = RISK_TONE[risk.level] || RISK_TONE.unaudited;
   const findings = risk.findings || [];
+  const bodyOnlyRisk = risk.level === "low"
+    && Number(risk.scriptScan?.repoFilesScanned || 0) === 0
+    && !findings.some((f) => f.source === "repo_file");
+  const tone = RISK_TONE[risk.level] || RISK_TONE.unaudited;
   const tp = risk.thirdPartyAudit;
   const renderFinding = (f) => `<div class="rf-item">
     <div class="rf-top">
@@ -183,6 +186,31 @@ function renderTrustAndRisk(s, data) {
   const mentions = data.mentions || [];
   const specificCount = mentions.filter((m) => m.scope !== "repo").length;
   const repoCount = mentions.length - specificCount;
+  const feedback = s.feedback || { thirdPartyRecommend: 0, thirdPartyCaveat: 0, selfPromo: 0, items: [] };
+  const fbItems = Array.isArray(feedback.items) ? feedback.items : [];
+  const tpParts = [];
+  if (Number(feedback.thirdPartyRecommend || 0) > 0) tpParts.push(`${feedback.thirdPartyRecommend} 人推荐`);
+  if (Number(feedback.thirdPartyCaveat || 0) > 0) tpParts.push(`${feedback.thirdPartyCaveat} 人反馈问题`);
+  const fbHeadline = tpParts.length
+    ? `第三方反馈：${tpParts.join(" · ")}${feedback.selfPromo ? " · 含作者自荐" : ""}`
+    : "作者自荐";
+  const STANCE_LABEL = { recommend: "推荐", caveat: "踩坑反馈", neutral: "使用经验" };
+  const renderFeedbackItem = (f) => {
+    const pm = PLATFORM_META[f.platform] || { short: f.platform || "社区", mark: "S" };
+    const stanceLabel = f.relation === "self_promo" && f.stance === "caveat" ? "作者说明限制" : (STANCE_LABEL[f.stance] || "提及");
+    const relLabel = f.relation === "self_promo" ? "作者本人" : "第三方用户";
+    const body = f.caveat && f.stance === "caveat" ? `「${f.caveat}」` : "";
+    return `<div class="fb-item">
+      <div class="fb-head">
+        <span class="fb-tag st-${esc(f.stance || "neutral")}">${stanceLabel}</span>
+        <span class="fb-rel">${relLabel}</span>
+        <span class="fb-src">${esc(pm.short)}${f.sourceKind === "reply" ? "回复" : "帖"}${f.author ? ` · @${esc(String(f.author).slice(0, 20))}` : ""}${f.likes ? ` · ${fmtNum(f.likes)} 赞` : ""}</span>
+        <a class="inline-link fb-link" href="${esc(safeUrl(f.url))}" target="_blank" rel="noopener noreferrer" title="${esc(f.title || "查看原帖")}">原帖 ${icon("arrow-up-right", 11)}</a>
+      </div>
+      <blockquote class="fb-quote">${esc(f.quote)}</blockquote>
+      ${f.scenario || body ? `<div class="fb-meta">${f.scenario ? `<span>场景：${esc(f.scenario)}</span>` : ""}${body ? `<span>${esc(body)}</span>` : ""}</div>` : ""}
+    </div>`;
+  };
   const renderMention = (m) => {
     const pm = PLATFORM_META[m.platform] || { short: m.platform, mark: "S" };
     const stats = [];
@@ -200,7 +228,7 @@ function renderTrustAndRisk(s, data) {
     <section class="detail-box" data-section="trust">
       <div class="db-head"><h2>${icon("shield", 16)} 安全与可信度</h2></div>
       <div class="risk-banner" style="color:${tone.color};background:${tone.bg};border-color:${tone.border}">
-        <div class="rb-top">${icon(risk.level === "low" ? "check-circle" : (risk.level === "high" ? "alert-triangle" : "info-circle"), 16)}<strong>${esc(risk.label || "未审计")}</strong><span class="rb-counts">高危 ${risk.counts?.high ?? 0} · 注意 ${risk.counts?.medium ?? 0}</span></div>
+        <div class="rb-top">${icon(risk.level === "low" ? "check-circle" : (risk.level === "high" ? "alert-triangle" : "info-circle"), 16)}<strong>${esc(risk.label || "未审计")}</strong>${bodyOnlyRisk ? `<span class="rb-scope-tag">仅正文初筛</span>` : ""}<span class="rb-counts">高危 ${risk.counts?.high ?? 0} · 注意 ${risk.counts?.medium ?? 0}</span></div>
         <div class="rb-desc">${esc(risk.desc || "")}</div>
       </div>
       ${tp ? `<div class="tp-audit">
@@ -214,6 +242,7 @@ function renderTrustAndRisk(s, data) {
           : `${icon("check", 13)} 正文未命中危险命令规则`}
         <span class="rq-muted">· 未做行为审计：二进制 ${unauditedBinaries.length}、外部依赖包 ${extPkgs.length}${unauditedScripts.length ? `、未扫脚本 ${unauditedScripts.length}` : ""}</span>
       </div>
+      ${Array.isArray(risk.allowedTools) && risk.allowedTools.length ? `<div class="us-note" style="margin-top:8px">frontmatter 预授权工具范围：${risk.allowedTools.slice(0, 10).map((t) => `<code>${esc(t)}</code>`).join(" ")}${risk.allowedTools.length > 10 ? ` 等 ${risk.allowedTools.length} 项` : ""}</div>` : ""}
 
       <details class="detail-fold">
         <summary>查看扫描命中证据与能力明细</summary>
@@ -239,7 +268,12 @@ function renderTrustAndRisk(s, data) {
         <div class="pv-item"><span>社区推荐</span><b>点名 ${specificCount} 条 · 仓库推荐 ${repoCount} 条</b></div>
       </div>
 
-      ${mentions.length ? `<div class="mc-list" style="margin-top:10px">${mentions.slice(0, 2).map(renderMention).join("")}</div>` : ""}
+      ${fbItems.length ? `<div class="fb-summary-line"><span>${fbHeadline}</span><span class="db-muted">下方原话均已与原文核对</span></div>` : ""}
+      ${fbItems.length ? `<div class="fb-list">${fbItems.slice(0, 4).map(renderFeedbackItem).join("")}</div>` : ""}
+      ${fbItems.length > 4 ? `<details class="detail-fold"><summary>查看其余 ${fbItems.length - 4} 条评价原话</summary><div class="fb-list" style="margin-top:8px">${fbItems.slice(4).map(renderFeedbackItem).join("")}</div></details>` : ""}
+
+      ${mentions.length ? `<div class="mc-list" style="margin-top:10px">${mentions.slice(0, fbItems.length ? 1 : 2).map(renderMention).join("")}</div>` : ""}
+      ${!mentions.length && !fbItems.length ? `<div class="us-note" style="margin-top:8px">暂无社区帖子点名讨论该技能（来源为官方仓库枚举或 GitHub 检索）。</div>` : ""}
 
       <details class="detail-fold">
         <summary>版本出处、合并关系与 SKILL.md 原文</summary>
@@ -253,7 +287,7 @@ function renderTrustAndRisk(s, data) {
           <span class="rel-type">${esc(r.label)}</span>
           ${r.id && r.id !== s.id ? `<button type="button" class="inline-link-btn" data-detail-open="${esc(r.id)}" title="${esc(r.detail || "")}">${esc(r.repo || r.title || r.id)}</button>` : (r.postUrl ? `<a class="inline-link" href="${esc(safeUrl(r.postUrl))}" target="_blank" rel="noopener noreferrer">${esc(r.repo || r.title || "查看原帖")}</a>` : `<span class="rel-repo">${esc(r.repo || "")}</span>`)}
         </div>`).join("")}</div>` : ""}
-        ${mentions.length > 2 ? `<div class="mc-list" style="margin-top:8px">${mentions.slice(2).map(renderMention).join("")}</div>` : ""}
+        ${mentions.length > (fbItems.length ? 1 : 2) ? `<div class="mc-list" style="margin-top:8px">${mentions.slice(fbItems.length ? 1 : 2).map(renderMention).join("")}</div>` : ""}
         <pre class="detail-md-pre">${esc((s.skillMd || "").slice(0, 30000))}</pre>
       </details>
     </section>

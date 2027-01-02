@@ -271,6 +271,7 @@ export function computeTrustScore(stars, repoPath = "") {
 
 export function computeSocialScore({
   socialAuthors = 0, socialPlatforms = 0, specificMentions = 0, weightedEngagement = 0, recencyWeight = 0, votesUp = 0, spreadBonus = 0,
+  feedback = null,
 } = {}) {
   const authorsPart = Math.min(100, Math.log2(Math.max(0, socialAuthors) + 1) * 32);
   const platsPart = Math.min(100, Math.max(0, socialPlatforms) * 34);
@@ -285,7 +286,15 @@ export function computeSocialScore({
   const concentrationCap = socialAuthors <= 1 && socialPlatforms <= 1
     ? 45
     : (socialAuthors <= 2 || socialPlatforms <= 1 ? 65 : 100);
-  return Math.round(Math.min(concentrationCap, 100, raw));
+  const base = Math.min(concentrationCap, 100, raw);
+  // Only independent third-party voices with verbatim evidence adjust the score.
+  // Self-promotion never boosts; a single negative report never lowers ranking.
+  const fbRec = Math.max(0, Number(feedback?.thirdPartyRecommend || 0));
+  const fbCav = Math.max(0, Number(feedback?.thirdPartyCaveat || 0));
+  const posAdjust = Math.min(10, Math.log2(fbRec + 1) * 5);
+  const negAdjust = fbCav >= 2 ? -Math.min(10, (fbCav - 1) * 3) : 0;
+  const feedbackAdjust = Math.max(-10, Math.min(10, posAdjust + negAdjust));
+  return Math.round(Math.max(0, Math.min(100, base + feedbackAdjust)));
 }
 
 export function computeMaintainScore(pushedAt, now = Date.now()) {

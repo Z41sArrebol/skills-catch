@@ -155,7 +155,7 @@ function addColumnIfMissing(table, column, definition) {
   }
 }
 
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 const TRUST_COLUMN_DEFS = [
   ["verification_state", "TEXT NOT NULL DEFAULT 'discovered'"],
@@ -596,6 +596,80 @@ function runMigrations() {
     });
     version = 13;
   }
+  if (version < 14) {
+    inTransaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS post_replies (
+          post_id TEXT NOT NULL,
+          reply_key TEXT NOT NULL,
+          author TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          likes INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT,
+          url TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (post_id, reply_key)
+        );
+        CREATE TABLE IF NOT EXISTS post_replies_stage (
+          run_id INTEGER NOT NULL,
+          post_id TEXT NOT NULL,
+          reply_key TEXT NOT NULL,
+          author TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          likes INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT,
+          url TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (run_id, post_id, reply_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_post_replies_post ON post_replies(post_id);
+        CREATE TABLE IF NOT EXISTS mention_feedback (
+          post_id TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          skill_hint TEXT NOT NULL DEFAULT '',
+          quote TEXT NOT NULL,
+          stance TEXT NOT NULL DEFAULT 'neutral',
+          relation TEXT NOT NULL DEFAULT 'third_party',
+          scenario TEXT NOT NULL DEFAULT '',
+          caveat TEXT NOT NULL DEFAULT '',
+          source_kind TEXT NOT NULL DEFAULT 'post',
+          feedback_key TEXT NOT NULL DEFAULT '',
+          content_hash TEXT NOT NULL DEFAULT '',
+          analyzed_at TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (post_id, repo, quote)
+        );
+        CREATE INDEX IF NOT EXISTS idx_mention_feedback_repo ON mention_feedback(repo);
+        CREATE INDEX IF NOT EXISTS idx_mention_feedback_post ON mention_feedback(post_id);
+        CREATE TABLE IF NOT EXISTS mention_feedback_stage (
+          run_id INTEGER NOT NULL,
+          post_id TEXT NOT NULL,
+          repo TEXT NOT NULL,
+          skill_hint TEXT NOT NULL DEFAULT '',
+          quote TEXT NOT NULL,
+          stance TEXT NOT NULL DEFAULT 'neutral',
+          relation TEXT NOT NULL DEFAULT 'third_party',
+          scenario TEXT NOT NULL DEFAULT '',
+          caveat TEXT NOT NULL DEFAULT '',
+          source_kind TEXT NOT NULL DEFAULT 'post',
+          feedback_key TEXT NOT NULL DEFAULT '',
+          content_hash TEXT NOT NULL DEFAULT '',
+          analyzed_at TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (run_id, post_id, repo, quote)
+        );
+        CREATE TABLE IF NOT EXISTS post_feedback_meta (
+          post_id TEXT PRIMARY KEY,
+          content_hash TEXT NOT NULL,
+          analyzed_at TEXT NOT NULL DEFAULT '',
+          opinion_count INTEGER NOT NULL DEFAULT 0,
+          source TEXT NOT NULL DEFAULT 'llm'
+        );
+        PRAGMA user_version = 14;
+      `);
+    });
+    version = 14;
+  }
+  addColumnIfMissing("skills", "third_party_audit", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing("skills_stage", "third_party_audit", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing("mention_feedback", "skill_hint", "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing("mention_feedback_stage", "skill_hint", "TEXT NOT NULL DEFAULT ''");
 
   // Idempotent additive columns for databases already at user_version = 8.
   addColumnIfMissing("llm_usage", "tokens", "INTEGER NOT NULL DEFAULT 0");

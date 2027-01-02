@@ -19,6 +19,12 @@ export {
 } from "./db/skills.mjs";
 
 export {
+  STANCES, RELATIONS, sanitizeReplies, upsertPostReplies, getPostReplies, getPostRepliesForRun, stagePostReplies,
+  sanitizeFeedbackEntries, savePostFeedback, stagePostFeedback, publishFeedbackStage,
+  getUnprocessedFeedbackPosts, getFeedbackBacklogCount, getSkillFeedbackMap, hashPostText, notifyFeedbackChanged,
+} from "./db/feedback.mjs";
+
+export {
   consumeLlmBudget, reserveLlmBudget, settleLlmTokenReservation, refundLlmHttpReservation, consumeDailyQuota, releaseDailyQuota, consumeRateLimitBucket, applyRateLimitBucketDelta,
   markStaleReceipts, peekReceipt, reserveReceipt, releaseReceiptHold, settleReceiptDispatch, rejectReceiptOutput,
 } from "./db/receipts.mjs";

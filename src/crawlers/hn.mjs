@@ -40,6 +40,7 @@ export async function crawlHN(signal, onLog = () => {}) {
           likes: hit.points || 0,
           comments: hit.num_comments ?? null,
           created_at: hit.created_at || null,
+          postType: isStory ? "story" : "comment",
         });
       }
     } catch (e) {

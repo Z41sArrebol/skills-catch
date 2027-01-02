@@ -5,6 +5,7 @@ import {
 } from "./skills.mjs";
 import { linkRepoMention, reconcileAllMentionEvidence } from "../repo-mentions.mjs";
 import { applyTaskOutcomes, enqueuePipelineTask } from "./tasks.mjs";
+import { publishFeedbackStage, stagePostReplies } from "./feedback.mjs";
 
 export function stageSkill(runId, s) {
   upsertSkillRow("skills_stage", { ...s, run_id: runId });
@@ -34,6 +35,7 @@ export function stageMerge(runId, loserId, winnerId) {
 
 export function stagePost(runId, p) {
   upsertPostToTable("posts_stage", runId, p);
+  if (Array.isArray(p.replies) && p.replies.length) stagePostReplies(runId, p.id, p.replies);
 }
 
 export function stageProcessedPost(runId, postId) {
@@ -194,6 +196,7 @@ export const STAGING_TABLES = [
   "skills_stage", "mentions_stage", "repo_mentions_stage", "dedup_stage", "posts_stage",
   "processed_posts_stage", "repo_cache_stage", "availability_stage",
   "source_health_stage", "pipeline_task_outcomes", "pipeline_task_stage",
+  "post_replies_stage", "mention_feedback_stage",
 ];
 
 export function clearRunStaging(runId) {
@@ -377,6 +380,7 @@ export function publishRunStaging(runId, { mentionProvenanceFilter = true, recon
       }
       reconcileAllMentionEvidence({ scopePostIds, scopeRepos });
     }
+    publishFeedbackStage(runId);
     const afterDupCount = db.prepare("SELECT COUNT(*) AS c FROM skills WHERE duplicate_of IS NOT NULL").get().c;
 
     for (const table of STAGING_TABLES) {

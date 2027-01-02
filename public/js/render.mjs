@@ -46,6 +46,28 @@ export function skillTrustBadges(skill, isSearch, compact = true) {
   return badges.length ? badges.slice(0, 3).join("") : "";
 }
 
+export function socialProofHtml(skill) {
+  const fb = skill.feedback || {};
+  const rec = Number(fb.thirdPartyRecommend || 0);
+  const cav = Number(fb.thirdPartyCaveat || 0);
+  const firstItem = (fb.items || []).find((i) => i.relation === "third_party" && i.stance !== "neutral") || (fb.items || [])[0];
+  const quoteTip = firstItem ? ` 代表原话：“${String(firstItem.quote || "").slice(0, 90)}”` : "";
+  if (rec > 0 || cav > 0) {
+    const parts = [];
+    if (rec > 0) parts.push(`<span class="sp-rec">${rec} 人推荐</span>`);
+    if (cav > 0) parts.push(`<span class="sp-cav">${cav} 人反馈问题</span>`);
+    return `<span class="card-social-proof has-data" title="${esc("独立第三方评价（去重后）" + quoteTip)}">${icon(cav > rec ? "message-circle" : "thumbs-up", 12)} ${parts.join('<span class="sp-sep">·</span>')}</span>`;
+  }
+  if (fb.selfPromo) {
+    return `<span class="card-social-proof is-self" title="当前口碑主要来自技能作者本人的自荐帖，尚无独立第三方使用评价">${icon("user", 12)} 作者自荐</span>`;
+  }
+  const mc = Number(skill.mentionsCount || 0);
+  if (mc > 0) {
+    return `<span class="card-social-proof" title="有社区帖子提及该技能或所在仓库，暂未提炼出带原话的独立评价">${icon("message-circle", 12)} ${mc} 条社区提及</span>`;
+  }
+  return `<span class="card-social-proof is-empty" aria-hidden="true"></span>`;
+}
+
 export function skillCardHtml(skill, idx, isSearch, ctx) {
   const { catByKey, saved } = ctx;
   const cat = catByKey(skill.category);
@@ -111,6 +133,7 @@ export function skillCardHtml(skill, idx, isSearch, ctx) {
       </a>
     </div>
     ${subLine}
+    <div class="card-social-line">${socialProofHtml(skill)}</div>
     <div class="card-foot">
       <div class="foot-left">
         <span class="foot-cat">${esc(cat.label)}</span>

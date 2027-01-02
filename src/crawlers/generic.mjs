@@ -37,6 +37,24 @@ export function htmlToReadableText(html) {
     .trim();
 }
 
+function discourseReplyItems(stream, { max = 25, baseUrl = "" } = {}) {
+  const out = [];
+  const origin = (() => { try { return new URL(baseUrl).origin; } catch { return ""; } })();
+  for (const p of (stream || []).slice(1, max)) {
+    const text = htmlToReadableText(String(p?.cooked || "").replace(/<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, inner) => `${inner} (${href})`));
+    if (text.length < 10) continue;
+    out.push({
+      id: String(p.id || ""),
+      author: String(p.username || p.name || ""),
+      content: text,
+      likes: Number(p.like_count ?? p.reactions?.reduce?.((s, r) => s + (r?.count || 0), 0) ?? 0) || 0,
+      created_at: p.created_at || null,
+      url: origin && p.topic_id ? `${origin}/t/${p.topic_id}${p.post_number ? "/" + p.post_number : ""}` : "",
+    });
+  }
+  return out;
+}
+
 function tagValue(block, names) {
   for (const name of names) {
     const re = new RegExp(`<${name}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${name}>`, "i");
@@ -360,6 +378,7 @@ export async function crawlGenericSource(rec, ctx = {}) {
             const t = htmlToReadableText(r.cooked);
             if (/github\.com|SKILL\.md|skills\s+add/i.test(t)) chunks.push(t);
           }
+          d.post.replies = discourseReplyItems(stream, { max: 25, baseUrl: d.post.url });
           const hrefs = extractGithubUrlsFromHtml(stream.slice(0, 25).map((p) => p.cooked || "").join("\n"));
           d.post.content = [chunks.join("\n\n"), [...new Set(hrefs)].slice(0, 30).join(" ")].filter(Boolean).join("\n\n").slice(0, 20000);
           d.post.author = op.username || d.post.author;
@@ -448,6 +467,7 @@ export async function crawlGenericSource(rec, ctx = {}) {
         const first = stream.find((p) => p.post_number === 1) || stream[0] || {};
         const chunks = [];
         const hrefs = [];
+        const replyItems = [];
         for (const p of stream.slice(0, 20)) {
           const cooked = p.cooked || "";
           for (const m of cooked.matchAll(/href=["']([^"']+)["']/gi)) {
@@ -456,8 +476,13 @@ export async function crawlGenericSource(rec, ctx = {}) {
           }
           const t = htmlToReadableText(cooked);
           if (p.post_number === 1 || /github\.com|skill/i.test(t)) chunks.push(t);
+          if (p.post_number !== 1) {
+            const withLinks = htmlToReadableText(cooked.replace(/<a\s[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, inner) => `${inner} (${href})`));
+            if (withLinks.length >= 10) replyItems.push({ id: String(p.id || ""), author: p.username || "", content: withLinks, likes: Number(p.like_count || 0) || 0, created_at: p.created_at || null });
+          }
           if (chunks.join("\n").length > 18000) break;
         }
+        if (replyItems.length) d.post.replies = replyItems.slice(0, 25);
         d.post.content = [...chunks, [...new Set(hrefs)].slice(0, 40).join(" ")].filter(Boolean).join("\n\n").slice(0, 24000);
         d.post.author = first.username || d.post.author;
         d.post.likes = first && discoursePostLikes(first, data) != null ? discoursePostLikes(first, data) : d.post.likes;

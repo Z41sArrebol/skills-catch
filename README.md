@@ -9,6 +9,15 @@
 3. **阅读实现并分类**：读取仓库 `SKILL.md` 原文，模型生成中文摘要、需求短语、依赖与分类，再经确定性合并与候选对语义去重。官方与核心仓库全量枚举子技能，拆为独立子任务按优先级进入持久队列逐轮消化；子目录安装命令统一生成 `tree/<branch>/<dir>` 精确链接，避免多插件同名时 CLI 静默装错。
 4. **按需求检索**：默认执行零 Token 本地混合检索；`claudeskills` / `claude skills` / `claudecode skills` / `codex skills` / `cursor skills` / `gemini skills` 等纯生态浏览查询单独走官方白名单仓库与目标客户端社区来源排序（结合 frontmatter `compatibility` 与目录证据，不含硬编码技能名加分），不改变普通功能查询的词法权重；只有用户显式点击「AI 深度精排」时才调用模型盲评候选相关度。
 
+## 社区真实评价与第三方安全审计
+
+- **评论与评价提炼**：GitHub Issues（官方 API）、V2EX（官方 Replies API）、Hacker News（Algolia Items API）、Reddit、Discourse 论坛抓取或后台评论同步保存结构化评论到 `post_replies`（评论同步带 12 小时冷却，仅针对已关联技能且有评论的帖子）。链接提炼与历史回填会把正文和评论中的真实评价拆分为 `recommend`（推荐）、`caveat`（踩坑/批评）、`neutral`（使用经验）与 `self_promo` / `third_party` 关系，写入 `mention_feedback`（随 `run_id` staging 原子发布，取消即回滚）。
+- **逐字引用防伪与防投毒**：模型返回的每条 `quote` 必须能在帖子正文或对应评论原文中按空白归一后逐字匹配，否则直接丢弃；`skill_hint` 只接受候选仓库已收录技能名；`post_feedback_meta.content_hash` 记录已分析正文版本，避免重复调用或正文未变时空结果反复重跑；单日回填上限由 `FEEDBACK_DAILY_BACKFILL_CAP`（默认 120 次）约束并共享全局模型预算与熔断。
+- **独立口碑去重与计分**：评论中的评价一律按第三方口径计算；楼主本人回复自荐按 `self_promo` 处理且永不加分，历史 Reddit 正文中未分离的他人评论在未经结构化评论核实前不计入第三方口碑；bot 与 `hot_signal` 来源不计入口碑；相同文案簇（`cluster_key`）或同一作者对同一技能的多次提及按净倾向合并（褒贬参半展示原话但不同时计入推荐或踩坑人数）。无明确 `skill_hint` 且仓库收录多个技能、帖子又未点名具体子技能时不向子技能扩散（单技能仓库可直接归属）。`self_promo` 永不加分；仅独立第三方推荐加分（`log2(n+1)×5`），`caveat` 至少 2 个不同独立第三方才扣分，口碑对社区分的总调整幅度限制在 `[-10, +10]`。
+- **卡片与详情展示**：卡片固定槽位展示「N 人推荐 / N 人反馈问题」「作者自荐」或「N 条社区提及」；详情页「社区推荐」区展示逐字核对的评价原话、来源平台、作者与赞数，作者自荐单独标注。
+- **风险规则 v4 与范围透明**：静态规则新增提示注入文本（高危）、运行时远程拉取指令文件（注意）、零宽隐藏字符、宽泛 `allowed-tools`（如 `Bash(*)`），并解析展示 frontmatter 预授权工具范围。只扫了 `SKILL.md` 正文而未扫同目录脚本时明确标注「仅正文初筛」，规则升级在保留已扫脚本证据的前提下原地重扫。
+- **第三方安全审计同步**：后台定时批量查询 `skills.sh` 公开审计接口（Gen Agent Trust Hub / Socket / Snyk），7 天冷却、拉取失败的仓库不写冷却时间，结果独立存入 `skills.third_party_audit` 并合并进 `risk_json`。单家非安全评级记为 `caution`，仅两家及以上 `critical` 才升为 `high`；详情页可直接跳转各审计方原始报告。
+
 ## 一致性、持久队列与原子发布
 
 - **跨表 staging 与单事务发布**：帖子、模型提炼结果与 `processed` 标记、仓库树缓存 `repo_cache`、技能可用性 `availability`、来源健康 `source_health`、技能与推荐关系、语义合并映射、任务入队与执行结果全部先写入按 `run_id` 隔离的 staging 表，最终由 `publishRunStaging()` 在单个 SQLite 事务内提交。运行失败、异常退出或主动中止时整批回滚并清理 staging，正式表不残留半次跑批的副作用（回执账本独立保留以防重复扣费）。
@@ -162,6 +171,9 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 | `POST_MAX_OFFSET` / `POST_RETENTION_DAYS` | `5000` / `90` | 分页最大偏移与帖子保留天数 |
 | `CRAWL_CRON` | `20 3 * * *` | 5 段 cron 定时表达式 |
 | `SOURCE_AUTO_SCHEDULE` | `1` | 按源自适应间隔每分钟巡检轻量采集开关（设 `0` 关闭，只保留 cron 与手动抓取） |
+| `FEEDBACK_AUTO_BACKFILL` / `FEEDBACK_DAILY_BACKFILL_CAP` | `1` / `120` | 自动回填历史帖子社区评价开关与每日模型分析上限（设 `0` 关闭自动回填） |
+| `AUDIT_AUTO_SYNC` | `1` | 后台自动同步 skills.sh 第三方安全审计结果开关（设 `0` 关闭） |
+| `COMMENT_SYNC_ENABLED` | `1` | 评价回填前通过公开 API 拉取 HN / V2EX / GitHub Issue 真实评论（设 `0` 关闭） |
 | `BACKUP_ENABLED` / `BACKUP_INTERVAL_MS` | `1` / `86400000` | 自动在线备份开关与间隔（毫秒），备份写入数据目录 `backups/` |
 | `SKILLS_CATCH_DATA_DIR` | `./data` | SQLite 数据目录、备份目录与安全盐文件目录 |
 | `SEMANTIC_SEARCH_ENABLED` | `1` | 本地 ONNX 向量召回开关（设 `0` 关闭，退回纯词法检索） |
@@ -191,9 +203,11 @@ CI（`.github/workflows/ci.yml`）使用固定提交 SHA 的 GitHub Actions，�
 ```text
 src/
   crawlers/           # 各平台抓取器与通用 Discourse/RSS/Sitemap 抓取器（统一 AbortSignal 与失败分类记录）
-  db/                 # SQLite 持久化模块：connection、schema、skills、receipts、tasks、staging、ops
+  db/                 # SQLite 持久化模块：connection、schema、skills、feedback、receipts、tasks、staging、ops
   db.mjs              # db 门面（re-export）与默认连接导出
-  pipeline/           # 流水线子模块：analyze、extract-posts、sources、dedup-stage
+  pipeline/           # 流水线子模块：analyze、extract-posts、feedback、sources、dedup-stage
+  audit-sync.mjs      # skills.sh 第三方安全审计批量同步与风险等级合并
+  comment-sync.mjs    # HN / V2EX / GitHub Issue 公开 API 评论同步（带冷却去重）
   pipeline.mjs        # 流水线调度、staging 汇总与原子发布
   dedup.mjs           # 确定性合并、跨仓溯源保留与路径规则
   skill-sections.mjs  # SKILL.md 正文区块提取与头尾压缩

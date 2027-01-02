@@ -82,8 +82,13 @@ export async function crawlV2ex(signal, onLog = () => {}) {
         const replies = await httpJson(`https://www.v2ex.com/api/replies/show.json?topic_id=${item.topicId}&page=1`, { proxy: true, timeoutMs: 12000, signal });
         tracker.ok();
         if (Array.isArray(replies) && replies.length) {
-          const extra = replies.slice(0, 20).map((r) => r.content || "").filter((c) => c.includes("github.com") || /skill/i.test(c));
-          if (extra.length) item.content = (item.content + "\n\n" + extra.join("\n")).slice(0, 22000);
+          item.replies = replies.slice(0, 30).map((r, idx) => ({
+            id: String(r.id || idx),
+            author: r.member?.username || "",
+            content: r.content || r.content_rendered || "",
+            likes: Number(r.thanks || 0) || 0,
+            created_at: r.created ? new Date(Number(r.created) * 1000).toISOString() : null,
+          }));
         }
       } catch (e) {
         tracker.fail(e);

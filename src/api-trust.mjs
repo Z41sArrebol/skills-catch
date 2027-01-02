@@ -20,6 +20,7 @@ import { CATEGORY_MAP } from "./categories.mjs";
 import { ROOT } from "./env.mjs";
 import { renderVersionedIndexHtml } from "./static-assets.mjs";
 import { recordHistoryFeedback } from "./search-history.mjs";
+import { getSkillSocialMetrics } from "./db/skills.mjs";
 
 function isSpdxLicense(value) {
   const s = String(value || "").trim();
@@ -116,6 +117,8 @@ export function buildDetailExtras(row, { monthlyIpHash = null, monthlyPrevIpHash
   const verification = computeVerificationState(row, { openCounts });
   const parseObj = (s, fb) => { try { return JSON.parse(s || "") ?? fb; } catch { return fb; } };
   const risk = parseObj(row.risk_json, null) || { level: row.risk_level || "unaudited", label: "未审计", findings: [], counts: { high: 0, medium: 0, total: 0 }, scopeNote: "尚未运行扫描" };
+  if (!risk.thirdPartyAudit && row.third_party_audit) risk.thirdPartyAudit = parseObj(row.third_party_audit, null);
+  if (!risk.allowedTools) risk.allowedTools = [];
   const caps = parseObj(row.capabilities_json, {});
   const fieldEvidence = parseObj(row.field_evidence_json, null) || buildFieldEvidence(row);
   const ioExample = parseObj(row.io_example_json, null) || extractIoExample(row, caps);
@@ -690,6 +693,10 @@ export async function handleTrustApi(req, res, url, ctx, { sendJson, readBody })
 
 export function buildFullSkillDetailPayload(row, { monthlyIpHash, monthlyPrevIpHash, ip, decorateSkills }) {
   const [decorated] = decorateSkills([row]);
+  try {
+    const cachedFb = getSkillSocialMetrics().map.get(row.id)?.feedback;
+    if (cachedFb) decorated.feedback = cachedFb;
+  } catch {}
   const mentions = getMentionsForSkill(row.id).map((m) => ({ ...m, snippet: (m.content || "").slice(0, 700) }));
   const relatedRows = db.prepare("SELECT * FROM skills WHERE category = ? AND id != ? AND duplicate_of IS NULL AND takedown_status != 'removed' ORDER BY stars DESC LIMIT 6").all(row.category, row.id);
   const extras = buildDetailExtras(row, { monthlyIpHash, monthlyPrevIpHash });

@@ -8,7 +8,8 @@ import {
   buildCanonicalInstallCmd, extractOriginalInstallCommand, VERIFICATION_STATES, STALE_DAYS,
   checkInstallCommandStatic,
 } from "../trust-model.mjs";
-import { summarizeRiskScan, normalizeStoredRiskScan, RISK_LEVEL_META, RISK_SCAN_VERSION } from "../risk-scan.mjs";
+import { summarizeRiskScan, normalizeStoredRiskScan, resolveRiskLevel, extractAllowedTools, scanTextFiles, RISK_LEVEL_META, RISK_SCAN_VERSION } from "../risk-scan.mjs";
+import { getSkillFeedbackMap, upsertPostReplies, hashPostText } from "./feedback.mjs";
 import { tweetCreatedAt } from "../crawlers/common.mjs";
 import { sharedClusterKeyForPost } from "../post-cluster.mjs";
 
@@ -63,7 +64,7 @@ export function bumpHistoryEpoch() {
 }
 
 function postContentHash(p) {
-  return crypto.createHash("sha1").update(String(p.title || "") + "\n" + String(p.content || "")).digest("hex").slice(0, 16);
+  return hashPostText(p.title, String(p.content || ""));
 }
 
 export function upsertPost(p) {
@@ -94,6 +95,7 @@ export function upsertPost(p) {
     createdAt, new Date().toISOString(), String(p.sourceKey || p.source_key || ""), String(contentHash),
     clusterKey,
   );
+  if (Array.isArray(p.replies) && p.replies.length) upsertPostReplies(p.id, p.replies, { replace: false });
 }
 
 export function upsertPostToTable(table, runId, p) {
@@ -169,15 +171,52 @@ export function computeInitialTrustFields(s, caps) {
   const skillMd = s.skill_md || "";
   const repo = String(s.repo || "").toLowerCase();
   const installCmd = s.install_cmd || extractOriginalInstallCommand(skillMd, repo)?.cmd || buildCanonicalInstallCmd(repo, s.path, skillMd);
-  const riskObj = normalizeStoredRiskScan(s.risk_json ? safeJson(s.risk_json, null) : null);
-  const risk = riskObj?.v === RISK_SCAN_VERSION
-    ? riskObj
-    : summarizeRiskScan({
-        skillMd,
-        skillPath: s.path || "SKILL.md",
-        externalPackages: caps?.externalPackages || extractReferencedAssets(skillMd).externalPackages,
-        repoReachable: s.availability !== "repo_missing" && s.availability !== "deleted",
-      });
+  const rawParsed = s.risk_json ? safeJson(s.risk_json, null) : null;
+  let thirdPartyAudit = s.thirdPartyAudit || rawParsed?.thirdPartyAudit || null;
+  if (!thirdPartyAudit && s.id) {
+    try {
+      const rawTp = db.prepare("SELECT third_party_audit FROM skills WHERE id = ?").get(s.id)?.third_party_audit;
+      if (rawTp) thirdPartyAudit = safeJson(rawTp, null);
+    } catch {}
+  }
+  let risk;
+  if (rawParsed?.v === RISK_SCAN_VERSION) {
+    risk = normalizeStoredRiskScan(rawParsed);
+  } else if (rawParsed && typeof rawParsed === "object" && Array.isArray(rawParsed.findings)) {
+    const mdFindings = scanTextFiles([], { skillMd, skillPath: s.path || "SKILL.md" });
+    const repoFindings = (rawParsed.findings || []).filter((f) => f.source === "repo_file");
+    const sorted = [...mdFindings, ...repoFindings].sort((a, b) => (a.severity === "high" ? 0 : 1) - (b.severity === "high" ? 0 : 1)).slice(0, 80);
+    const levelInfo = resolveRiskLevel({
+      highCount: sorted.filter((f) => f.severity === "high").length,
+      mediumCount: sorted.filter((f) => f.severity === "medium").length,
+      mdChecked: true,
+      unauditedCount: (rawParsed.unauditedScripts?.length || 0) + (rawParsed.unauditedBinaries?.length || 0),
+      pkgCount: rawParsed.externalPackages?.length || 0,
+      thirdPartyAudit,
+      suspiciousLinks: (rawParsed.externalLinks || []).filter((l) => l.suspicious).length,
+      repoReachable: rawParsed.repoReachable !== false,
+    });
+    const lowBodyOnly = levelInfo.level === "low" && Number(rawParsed.scriptScan?.repoFilesScanned || 0) === 0;
+    risk = {
+      ...rawParsed,
+      v: RISK_SCAN_VERSION,
+      level: levelInfo.level,
+      label: RISK_LEVEL_META[levelInfo.level].label,
+      desc: lowBodyOnly ? "仅扫描了 SKILL.md 正文（未扫描同目录脚本与外部依赖），未命中危险规则" : levelInfo.desc,
+      findings: sorted,
+      counts: { high: sorted.filter((f) => f.severity === "high").length, medium: sorted.filter((f) => f.severity === "medium").length, total: sorted.length },
+      thirdPartyAudit: thirdPartyAudit || null,
+    };
+  } else {
+    risk = summarizeRiskScan({
+      skillMd,
+      skillPath: s.path || "SKILL.md",
+      externalPackages: caps?.externalPackages || extractReferencedAssets(skillMd).externalPackages,
+      repoReachable: s.availability !== "repo_missing" && s.availability !== "deleted",
+      thirdPartyAudit,
+    });
+  }
+  risk.allowedTools = extractAllowedTools(skillMd);
   const rowForState = {
     ...s, repo, install_cmd: installCmd,
     deps: Array.isArray(s.deps) ? JSON.stringify(s.deps) : (s.deps || "[]"),
@@ -191,6 +230,7 @@ export function computeInitialTrustFields(s, caps) {
     verification_state: s.verification_state && s.verification_state !== "discovered" ? s.verification_state : stateInfo.state,
     risk_level: risk.level,
     risk_json: JSON.stringify(risk),
+    risk,
     field_evidence_json: s.field_evidence_json || JSON.stringify(buildFieldEvidence({ ...s, skill_md: skillMd })),
     io_example_json: s.io_example_json || JSON.stringify(extractIoExample({ ...s, skill_md: skillMd, name: s.name || "" }, caps)),
   };
@@ -202,7 +242,7 @@ export function backfillInitialTrustFields({ forceRisk = false } = {}) {
     : db.prepare("SELECT * FROM skills WHERE risk_json = '' OR CAST(COALESCE(json_extract(risk_json, '$.v'), 0) AS INTEGER) != ? OR io_example_json = '' OR field_evidence_json = '' OR verification_state = '' OR verification_state = 'discovered' OR install_origin = ''").all(RISK_SCAN_VERSION);
   const upd = db.prepare(`
     UPDATE skills SET
-      risk_level = @risk_level, risk_json = @risk_json,
+      risk_level = @risk_level, risk_json = @risk_json, third_party_audit = @third_party_audit,
       verification_state = @verification_state, install_origin = @install_origin,
       field_evidence_json = @field_evidence_json, io_example_json = @io_example_json
     WHERE id = @id
@@ -216,11 +256,13 @@ export function backfillInitialTrustFields({ forceRisk = false } = {}) {
       const needsRisk = forceRisk || !rawRisk || rawRisk.v !== RISK_SCAN_VERSION || row.risk_level === "unaudited";
       const needsOther = !row.verification_state || row.verification_state === "discovered" || !row.risk_json || !row.io_example_json;
       if (!needsRisk && !needsOther) continue;
-      const trust = computeInitialTrustFields({ ...row, risk_json: needsRisk ? "" : row.risk_json, verification_state: "" }, caps || {});
+      const trust = computeInitialTrustFields({ ...row, risk_json: needsRisk ? (forceRisk ? "" : row.risk_json) : row.risk_json, verification_state: "" }, caps || {});
+      const tpAuditJson = row.third_party_audit || (trust.risk?.thirdPartyAudit ? JSON.stringify(trust.risk.thirdPartyAudit) : "");
       upd.run({
         id: row.id,
         risk_level: trust.risk_level,
         risk_json: trust.risk_json,
+        third_party_audit: tpAuditJson,
         verification_state: trust.verification_state,
         install_origin: trust.install_origin,
         field_evidence_json: row.field_evidence_json || trust.field_evidence_json,
@@ -247,8 +289,8 @@ export function upsertSkillRow(table, s) {
   const targetTable = table === "skills_stage" ? "skills_stage" : "skills";
   const trust = computeInitialTrustFields(s, parsedCaps);
   db.prepare(`
-    INSERT INTO ${targetTable} (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, duplicate_of, updated_at, capabilities_json, md_quality, availability, last_verified_at, verification_state, repo_verified_at, install_verified_at, install_last_status, install_last_message, install_verify_json, install_origin, risk_level, risk_json, field_evidence_json, io_example_json, author_name, license_spdx, license_url, commit_sha, repo_fork, repo_archived, claim_status, takedown_status${table === "skills_stage" ? ", run_id" : ""})
-    VALUES (@id, @repo, @path, @name, @summary, @category, @tags, @needs, @install_cmd, @clients, @deps, @security, @runtime, @skill_md, @stars, @repo_desc, @pushed_at, @discovery, @duplicate_of, @updated_at, @capabilities_json, @md_quality, @availability, @last_verified_at, @verification_state, @repo_verified_at, @install_verified_at, @install_last_status, @install_last_message, @install_verify_json, @install_origin, @risk_level, @risk_json, @field_evidence_json, @io_example_json, @author_name, @license_spdx, @license_url, @commit_sha, @repo_fork, @repo_archived, @claim_status, @takedown_status${table === "skills_stage" ? ", @run_id" : ""})
+    INSERT INTO ${targetTable} (id, repo, path, name, summary, category, tags, needs, install_cmd, clients, deps, security, runtime, skill_md, stars, repo_desc, pushed_at, discovery, duplicate_of, updated_at, capabilities_json, md_quality, availability, last_verified_at, verification_state, repo_verified_at, install_verified_at, install_last_status, install_last_message, install_verify_json, install_origin, risk_level, risk_json, third_party_audit, field_evidence_json, io_example_json, author_name, license_spdx, license_url, commit_sha, repo_fork, repo_archived, claim_status, takedown_status${table === "skills_stage" ? ", run_id" : ""})
+    VALUES (@id, @repo, @path, @name, @summary, @category, @tags, @needs, @install_cmd, @clients, @deps, @security, @runtime, @skill_md, @stars, @repo_desc, @pushed_at, @discovery, @duplicate_of, @updated_at, @capabilities_json, @md_quality, @availability, @last_verified_at, @verification_state, @repo_verified_at, @install_verified_at, @install_last_status, @install_last_message, @install_verify_json, @install_origin, @risk_level, @risk_json, @third_party_audit, @field_evidence_json, @io_example_json, @author_name, @license_spdx, @license_url, @commit_sha, @repo_fork, @repo_archived, @claim_status, @takedown_status${table === "skills_stage" ? ", @run_id" : ""})
     ON CONFLICT(${table === "skills_stage" ? "run_id, id" : "id"}) DO UPDATE SET
       summary = excluded.summary, category = excluded.category, tags = excluded.tags, needs = excluded.needs,
       install_cmd = excluded.install_cmd, clients = excluded.clients, deps = excluded.deps,
@@ -261,6 +303,7 @@ export function upsertSkillRow(table, s) {
       install_origin = excluded.install_origin,
       risk_level = CASE WHEN COALESCE(json_extract(${targetTable}.risk_json, '$.scriptScan.repoFilesScanned'), 0) > 0 AND COALESCE(json_extract(excluded.risk_json, '$.scriptScan.repoFilesScanned'), 0) = 0 THEN ${targetTable}.risk_level ELSE excluded.risk_level END,
       risk_json = CASE WHEN COALESCE(json_extract(${targetTable}.risk_json, '$.scriptScan.repoFilesScanned'), 0) > 0 AND COALESCE(json_extract(excluded.risk_json, '$.scriptScan.repoFilesScanned'), 0) = 0 THEN ${targetTable}.risk_json WHEN excluded.risk_json != '' THEN excluded.risk_json ELSE ${targetTable}.risk_json END,
+      third_party_audit = CASE WHEN excluded.third_party_audit != '' THEN excluded.third_party_audit ELSE ${targetTable}.third_party_audit END,
       field_evidence_json = CASE WHEN excluded.field_evidence_json != '' THEN excluded.field_evidence_json ELSE ${targetTable}.field_evidence_json END,
       io_example_json = CASE WHEN excluded.io_example_json != '' THEN excluded.io_example_json ELSE ${targetTable}.io_example_json END,
       author_name = CASE WHEN excluded.author_name != '' THEN excluded.author_name ELSE ${targetTable}.author_name END,
@@ -296,6 +339,7 @@ export function upsertSkillRow(table, s) {
     install_origin: trust.install_origin || "",
     risk_level: trust.risk_level,
     risk_json: trust.risk_json,
+    third_party_audit: s.third_party_audit || (trust.risk.thirdPartyAudit ? JSON.stringify(trust.risk.thirdPartyAudit) : ""),
     field_evidence_json: trust.field_evidence_json,
     io_example_json: trust.io_example_json,
     author_name: s.author_name || "",
@@ -449,7 +493,7 @@ export function invalidateSkillCaches() {
 }
 
 const PUBLIC_SKILL_WHERE = "s.duplicate_of IS NULL AND s.availability NOT IN ('deleted', 'repo_missing') AND COALESCE(s.takedown_status, 'none') != 'removed'";
-const SKILL_LIST_COLUMNS = "s.id, s.repo, s.path, s.name, s.summary, s.category, s.tags, s.needs, s.install_cmd, s.clients, s.deps, s.security, s.runtime, s.stars, s.repo_desc, s.pushed_at, s.discovery, s.updated_at, s.capabilities_json, s.md_quality, s.availability, s.last_verified_at, s.verification_state, s.repo_verified_at, s.install_verified_at, s.install_last_status, s.install_origin, s.risk_level, s.license_spdx, s.repo_archived, s.takedown_status, COALESCE(LENGTH(s.skill_md), 0) AS skill_md_len";
+const SKILL_LIST_COLUMNS = "s.id, s.repo, s.path, s.name, s.summary, s.category, s.tags, s.needs, s.install_cmd, s.clients, s.deps, s.security, s.runtime, s.stars, s.repo_desc, s.pushed_at, s.discovery, s.updated_at, s.capabilities_json, s.md_quality, s.availability, s.last_verified_at, s.verification_state, s.repo_verified_at, s.install_verified_at, s.install_last_status, s.install_origin, s.risk_level, s.license_spdx, s.repo_archived, s.takedown_status, COALESCE(LENGTH(s.skill_md), 0) AS skill_md_len, CASE WHEN json_valid(s.risk_json) THEN COALESCE(json_extract(s.risk_json, '$.scriptScan.repoFilesScanned'), 0) ELSE 0 END AS risk_files_scanned, CASE WHEN s.third_party_audit != '' OR (json_valid(s.risk_json) AND s.risk_json LIKE '%\"thirdPartyAudit\":{%') THEN 1 ELSE 0 END AS has_tp_audit";
 
 function listTrustFields(r, openCounts) {
   const stateRow = { ...r, skill_md: (r.skill_md_len || 0) >= 120 ? "x".repeat(120) : "" };
@@ -537,6 +581,23 @@ export function recordAdminAudit({ requestId = "", actor = "", action = "", targ
 export function lightTrustFields(row, openCounts) {
   const v = computeVerificationState(row, openCounts ? { openCounts } : {});
   const rMeta = RISK_LEVEL_META[row.risk_level] || RISK_LEVEL_META.unaudited;
+  const hasTpAudit = row.has_tp_audit !== undefined
+    ? !!row.has_tp_audit
+    : (() => {
+        try {
+          if (row.third_party_audit) return true;
+          const rj = JSON.parse(row.risk_json || "{}");
+          return !!rj.thirdPartyAudit;
+        } catch { return false; }
+      })();
+  const repoScanned = row.risk_files_scanned !== undefined
+    ? Number(row.risk_files_scanned) > 0
+    : (() => {
+        try {
+          const rj = JSON.parse(row.risk_json || "{}");
+          return Number(rj?.scriptScan?.repoFilesScanned || 0) > 0 || (rj?.findings || []).some((f) => f.source === "repo_file");
+        } catch { return false; }
+      })();
   return {
     verification: { state: v.state, label: v.label, short: v.short, tone: v.tone, desc: v.desc },
     installVerified: v.state === "install_verified",
@@ -546,6 +607,8 @@ export function lightTrustFields(row, openCounts) {
     riskLevel: row.risk_level || "unaudited",
     riskLabel: rMeta.label,
     riskTone: rMeta.tone,
+    riskScopeLabel: (row.risk_level || "unaudited") === "low" && !repoScanned ? "仅正文初筛" : (row.risk_level ? rMeta.label : ""),
+    thirdPartyAuditChecked: hasTpAudit,
     license: /^(?:licence|license|copying)(?:\.(?:md|txt|rst))?$/i.test(row.license_spdx || "") ? "" : (row.license_spdx || ""),
   };
 }
@@ -692,6 +755,8 @@ export function listSkillsForSearch() {
 
 function rebuildSkillSocialMetrics() {
   const map = new Map();
+  let feedbackBySkill = new Map();
+  try { feedbackBySkill = getSkillFeedbackMap(); } catch {}
   const skillsByRepo = new Map();
   for (const sk of db.prepare("SELECT id, LOWER(repo) AS repoLow FROM skills WHERE duplicate_of IS NULL").all()) {
     if (!skillsByRepo.has(sk.repoLow)) skillsByRepo.set(sk.repoLow, []);
@@ -817,7 +882,17 @@ function rebuildSkillSocialMetrics() {
       recencyWeight: recencyWeight + Math.min(repoOnlyRecency, 12) * 0.18,
       spreadBonus: Math.min(5, Math.log2(1 + dupCount) * 2),
       repoMentionsCount: a.repoPostIds.size,
+      feedback: feedbackBySkill.get(skillId) || { thirdPartyRecommend: 0, thirdPartyCaveat: 0, selfPromo: 0, items: [] },
     });
+  }
+  for (const [skillId, fb] of feedbackBySkill) {
+    if (!map.has(skillId)) {
+      map.set(skillId, {
+        mentionsCount: 0, platformCount: 0, authorCount: 0, socialAuthors: 0, socialPlatforms: 0,
+        engagement: 0, weightedEngagement: 0, specificMentions: 0, recencyWeight: 0, spreadBonus: 0,
+        repoMentionsCount: 0, feedback: fb,
+      });
+    }
   }
   metricsCache = { at: Date.now(), map, platforms };
   return metricsCache;
@@ -863,6 +938,8 @@ export function saveSkillIndexCache(epoch, schemaVersion, entries) {
 
 export function rowToSkill(row, extra = {}) {
   const { trustOverride, ...restExtra } = extra;
+  const socialRaw = restExtra.feedback !== undefined ? null : safeFeedbackForRow(row.id);
+  const feedback = restExtra.feedback !== undefined ? restExtra.feedback : socialRaw;
   const rawSummary = String(row.summary || "").trim();
   let summary = rawSummary.length >= 8 && !/^[>|]+$/.test(rawSummary) ? rawSummary : (row.repo_desc || row.name);
   const cjkCount = (summary.match(/[一-龥]/g) || []).length;
@@ -892,9 +969,32 @@ export function rowToSkill(row, extra = {}) {
     availability: row.availability || "active",
     lastVerifiedAt: row.last_verified_at || null,
     ...(trustOverride || (row.skill_md || row.verification_state ? lightTrustFields(row) : {})),
+    ...(feedback !== undefined ? { feedback: compactFeedback(feedback) } : {}),
     capabilities: parseCapabilitiesField(row),
     githubUrl: `https://github.com/${row.repo}${row.path !== "SKILL.md" ? "/tree/HEAD/" + row.path.replace(/\/SKILL\.md$/i, "") : ""}`,
     ...restExtra,
+  };
+}
+
+function safeFeedbackForRow(skillId) {
+  try {
+    return getSkillSocialMetrics().map.get(skillId)?.feedback || { thirdPartyRecommend: 0, thirdPartyCaveat: 0, selfPromo: 0, items: [] };
+  } catch {
+    return { thirdPartyRecommend: 0, thirdPartyCaveat: 0, selfPromo: 0, items: [] };
+  }
+}
+
+export function compactFeedback(fb) {
+  if (!fb) return { thirdPartyRecommend: 0, thirdPartyCaveat: 0, selfPromo: 0, items: [] };
+  return {
+    thirdPartyRecommend: fb.thirdPartyRecommend || 0,
+    thirdPartyCaveat: fb.thirdPartyCaveat || 0,
+    selfPromo: fb.selfPromo ? 1 : 0,
+    items: (fb.items || []).slice(0, 2).map((i) => ({
+      stance: i.stance, relation: i.relation, platform: i.platform,
+      author: i.author, likes: i.likes, quote: String(i.quote || "").slice(0, 140),
+      caveat: i.caveat || "", scenario: i.scenario || "",
+    })),
   };
 }
 
