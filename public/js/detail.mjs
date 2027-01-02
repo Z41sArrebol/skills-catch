@@ -191,9 +191,10 @@ function renderTrustAndRisk(s, data) {
   const tpParts = [];
   if (Number(feedback.thirdPartyRecommend || 0) > 0) tpParts.push(`${feedback.thirdPartyRecommend} 人推荐`);
   if (Number(feedback.thirdPartyCaveat || 0) > 0) tpParts.push(`${feedback.thirdPartyCaveat} 人反馈问题`);
+  const hasThirdPartyItem = fbItems.some((f) => f.relation === "third_party");
   const fbHeadline = tpParts.length
     ? `第三方反馈：${tpParts.join(" · ")}${feedback.selfPromo ? " · 含作者自荐" : ""}`
-    : "作者自荐";
+    : (hasThirdPartyItem ? "第三方使用经验" : "作者自荐");
   const STANCE_LABEL = { recommend: "推荐", caveat: "踩坑反馈", neutral: "使用经验" };
   const renderFeedbackItem = (f) => {
     const pm = PLATFORM_META[f.platform] || { short: f.platform || "社区", mark: "S" };
